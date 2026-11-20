@@ -110,6 +110,7 @@
 #include "item_group_manager.h"
 #include "dynworld/dyn_continent.h"
 #include "dynworld/map_client.h"
+#include "game_share/dynworld/voxel_paging_stats.h"
 
 //
 // Only the define FINAL_VERSION can be defined on the project, not in this file
@@ -5341,10 +5342,49 @@ NLMISC_COMMAND(dyn_regenvoxels, "Regenerates dyn world voxels", "")
 	return true;
 }
 
+// Voxel paging instrumentation (docs/VoxelVolumePaging.md § 5): dump the voxel paging
+// lock/timing counters; optional "reset" argument clears them for a fresh window.
+NLMISC_COMMAND(dyn_paging_stats, "Dump voxel paging lock/timing stats", "[reset]")
+{
+	if (!args.empty() && args[0] == "reset")
+	{
+		voxelPagingStats().reset();
+		nlinfo("dyn_paging_stats: counters reset");
+		return true;
+	}
+	std::string dump = voxelPagingStats().dump();
+	// one nlinfo per line so the log stays readable
+	size_t pos = 0;
+	while (pos < dump.size())
+	{
+		size_t end = dump.find('\n', pos);
+		if (end == std::string::npos)
+			end = dump.size();
+		if (end > pos)
+			nlinfo("%.*s", int(end - pos), dump.c_str() + pos);
+		pos = end + 1;
+	}
+	return true;
+}
+
 extern bool g_forceRegenerateMesh;
 NLMISC_COMMAND(dyn_regenmesh, "Regenerates dyn world mesh", "")
 {
 	g_forceRegenerateMesh = true;
+	return true;
+}
+
+// collision-path probes (docs/VoxelTerrainCollision.md § 5): MVDBG/MVDBG2/3/4
+// in testCylinderMove. Off by default; MVDBG3's mirrored-column read pages in a
+// chunk at the mirrored location, so only enable it while debugging collisions.
+extern bool g_dynCollisionDebug;
+NLMISC_COMMAND(dyn_collisiondebug, "Toggle dyn world collision probes (MVDBG)", "[0|1]")
+{
+	if (args.empty())
+		g_dynCollisionDebug = !g_dynCollisionDebug;
+	else
+		g_dynCollisionDebug = (args[0] != "0" && args[0] != "off" && args[0] != "false");
+	nlinfo("dyn_collisiondebug: %s", g_dynCollisionDebug ? "on" : "off");
 	return true;
 }
 

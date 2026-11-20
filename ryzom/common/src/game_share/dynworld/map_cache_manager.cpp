@@ -21,6 +21,7 @@
 
 #include "game_share/dynworld/map_sector.h"
 #include "game_share/dynworld/disk_file_db.h"
+#include "game_share/dynworld/voxel_paging_stats.h"
 
 #include "seven_zip/seven_zip.h"
 
@@ -98,13 +99,22 @@ public:
 
 	bool readChunk(TLoadingSector::TId id, TVolume::Chunk* pChunk, SectorMetadata& outInfos)
 	{
+		CVoxelPagingStatScope readScope(voxelPagingStats().cacheReadChunk);
 		if (m_db.isValid())
 		{
 			sint64 leastBufLen = pChunk->getDataSizeInBytes() + sizeof(SectorMetadata) + sizeof(s_ChunkSaveVersion);
 			NLMISC::CMemStream stream(true, false);
 			uint8* streamPtr = stream.bufferToFill(leastBufLen);
 
-			if (!m_db.readData(id, streamPtr, leastBufLen))
+			bool readOk;
+			{
+				// I/O split (docs/VoxelVolumePaging.md § 5): separate the disk
+				// read from the LZMA decode so a dump says which one bounds the
+				// page-in cost
+				CVoxelPagingStatScope diskScope(voxelPagingStats().cacheDiskRead);
+				readOk = m_db.readData(id, streamPtr, leastBufLen);
+			}
+			if (!readOk)
 				return false;
 
 			uint8 chunkSaveVersion;
@@ -121,7 +131,12 @@ public:
 			size_t lzmaBufLen = leastBufLen - stream.getPos();
 			uint8* chunkData = (uint8*)pChunk->getData();
 			size_t chunkDataLen = pChunk->getDataSizeInBytes();
-			if (!unpackLZMA(lzmaBuf, lzmaBufLen, chunkData, chunkDataLen))
+			bool unpackOk;
+			{
+				CVoxelPagingStatScope decodeScope(voxelPagingStats().cacheLzmaDecode);
+				unpackOk = unpackLZMA(lzmaBuf, lzmaBufLen, chunkData, chunkDataLen);
+			}
+			if (!unpackOk)
 			{
 				return false;
 			}

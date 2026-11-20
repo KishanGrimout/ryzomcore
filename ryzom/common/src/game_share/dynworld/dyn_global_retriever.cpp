@@ -18,6 +18,8 @@
 
 #include "game_share/dynworld/map.h"
 #include "game_share/dynworld/map_sector.h"
+#include "game_share/dynworld/prefetch_region.h"
+#include "game_share/dynworld/voxel_paging_stats.h"
 
 #include "nel/misc/async_file_manager.h"
 #include "nel/misc/hierarchical_timer.h"
@@ -45,6 +47,122 @@ CDynGlobalRetriever::CDynGlobalRetriever(const CDynRetrieverBank *bank, CMapBase
 
 CVector g_prefetchBound(25.f, 25, 25); // to keep "hot" what is just around
 bool g_forceRegenerate = false;
+// Collision-path probes (MVDBG/MVDBG2/MVDBG3/MVDBG4 in testCylinderMove,
+// docs/VoxelTerrainCollision.md § 5). Off by default: besides ~100 warnings/s
+// while walking, MVDBG3 reads the point-mirrored voxel, which pages in (and can
+// generate) a chunk at the mirrored world location on the movement thread.
+// Toggled by the dyn_collisiondebug client command.
+bool g_dynCollisionDebug = false;
+
+// Movement prefetch (docs/VoxelVolumePaging.md § 6.7): the hot-neighborhood region for a
+// position, in global voxel coords (the frame getDoubleGlobalPosition feeds to
+// traceSegment). The radius is clamped to the hot box: callers pass the
+// static-PACS streaming radius (400 m), far beyond what the voxel cache should
+// ever hold.
+//
+// The box is dragged along the hot point's velocity so the prefetcher starts on
+// the chunks it is heading towards: a chunk absent entirely is generated
+// synchronously (~145 ms average, ~400 ms worst) by whichever query touches it
+// first, and without a lead the prefetch trails the player by exactly the
+// generation time. The lead is clamped inside the box by makePrefetchRegion, so
+// a teleport can never fling the prefetch across the world.
+static const float kPrefetchLeadSeconds = 0.5f;
+// Velocity smoothing time constant (s): short enough to follow a turn, long
+// enough that single-frame jitter does not swing the lead around.
+static const float kPrefetchVelocityTauSeconds = 0.25f;
+// Player requests are throttled: the collision service calls its entry points
+// several times per tick, the prefetch only needs a fresh target now and then.
+static const float kPlayerPrefetchIntervalSeconds = 0.1f;
+// Above this speed the displacement is a teleport / sector change, not motion:
+// drop the estimate instead of leading the prefetch somewhere unrelated.
+static const float kPrefetchMaxSpeedMps = 50.f;
+
+// Smoothed velocity of one hot point (camera or player). Positions are world
+// meters; the clock is the caller's (the camera moves with the render loop, the
+// player with the movement service).
+struct SHotPointTracker
+{
+	NLMISC::CVector m_lastPosition;
+	NLMISC::CVector m_velocity;
+	NLMISC::TTicks m_lastTime;
+	bool m_valid;
+
+	SHotPointTracker()
+		: m_lastPosition(NLMISC::CVector::Null)
+		, m_velocity(NLMISC::CVector::Null)
+		, m_lastTime(0)
+		, m_valid(false)
+	{}
+
+	NLMISC::CVector update(const NLMISC::CVector &position, NLMISC::TTicks now)
+	{
+		if (m_valid && now > m_lastTime)
+		{
+			const float dt = (float)NLMISC::CTime::ticksToSecond(now - m_lastTime);
+			if (dt > 0.f && dt < 1.f)
+			{
+				const NLMISC::CVector instantaneous = (position - m_lastPosition) * (1.f / dt);
+				if (instantaneous.norm() > kPrefetchMaxSpeedMps)
+					m_velocity = NLMISC::CVector::Null;
+				else
+				{
+					// exponential smoothing, weight of the new sample follows dt
+					const float alpha = std::exp(-dt / kPrefetchVelocityTauSeconds);
+					m_velocity = m_velocity * alpha + instantaneous * (1.f - alpha);
+				}
+			}
+			else
+			{
+				// first update after a long gap: no usable dt
+				m_velocity = NLMISC::CVector::Null;
+			}
+		}
+		m_lastPosition = position;
+		m_lastTime = now;
+		m_valid = true;
+		return m_velocity;
+	}
+};
+
+static TRegion s_hotRegionAround(const CVector &position, const CVector &velocity)
+{
+	return makePrefetchRegion(position, velocity, g_prefetchBound, kPrefetchLeadSeconds);
+}
+
+// Player hot point: movement/collision queries run at the *player* position,
+// which can sit far from the camera (zoom-out, free look). Requested from the
+// collision entry points themselves, which already receive the UGlobalPosition
+// (no client-side edit needed). Skipped for an unknown sector frame (tests,
+// teleporting entities), and throttled since these entry points run several
+// times per tick.
+static void s_prefetchPlayerHotPoint(CMapBase *map, const UGlobalPosition &startPos)
+{
+	if (map == NULL || startPos.InstanceId == TLoadingSector::InvalidId)
+		return;
+
+	static thread_local SHotPointTracker s_playerTracker;
+	static thread_local NLMISC::TTicks s_lastRequest = 0;
+
+	const NLMISC::TTicks now = NLMISC::CTime::getPerformanceTime();
+	if (s_lastRequest != 0)
+	{
+		const float elapsed = (float)NLMISC::CTime::ticksToSecond(now - s_lastRequest);
+		if (elapsed >= 0.f && elapsed < kPlayerPrefetchIntervalSeconds)
+			return;
+	}
+	s_lastRequest = now;
+
+	// the Estimation is SECTOR-LOCAL; convert to the world-meters frame the
+	// camera position and the region math use
+	const NLMISC::CVectorD world = map->getDoubleGlobalPosition(startPos.InstanceId, startPos.LocalPosition.Estimation);
+	const NLMISC::CVector meters((float)world.x, (float)world.y, (float)world.z);
+	if (!std::isfinite(meters.x) || !std::isfinite(meters.y) || !std::isfinite(meters.z))
+		return;
+
+	const NLMISC::CVector velocity = s_playerTracker.update(meters, now);
+	map->prefetchRegionAsync(s_hotRegionAround(meters, velocity), CMapBase::PrefetchSlotPlayer);
+}
+
 void CDynGlobalRetriever::refreshLrAroundNow(const CVector &position, float radius)
 {
 	refreshLrAroundMax(position, radius);
@@ -56,7 +174,7 @@ void CDynGlobalRetriever::refreshLrAroundMax(const CVector &position, float radi
 // 	CAABBox	box;
 // 	box.setCenter(position);
 // 	box.setHalfSize(g_prefetchBound);
-// 
+//
 // 	selectInstances(box, _InternalCST);
 
 	if (g_forceRegenerate)
@@ -68,28 +186,83 @@ void CDynGlobalRetriever::refreshLrAroundMax(const CVector &position, float radi
 		g_forceRegenerate = false;
 	}
 
-// 	uint emergeCount = _InternalCST.CollisionInstances.size();
-// 	uint sectorsLoaded = 0;
-
-	// load all possible sectors
-// 	for (uint i = 0; i < emergeCount; ++i)
-// 	{
-// 		// TODO: use map deferred command
-// 		if (m_map->emergeSector(_InternalCST.CollisionInstances[i]))
-// 			++sectorsLoaded;
-// 
-// 		if (sectorsLoaded == maxEmerge)
-// 			break;
-// 	}
+	// Movement prefetch (docs/VoxelVolumePaging.md § 6.7): keep the chunk neighborhood
+	// of the position hot. The stock selectInstances+emergeSector loop above
+	// was disabled, so movement/collision sweeps were the first to touch fresh
+	// chunks and blocked on their generation (pageInWaitChunk hitches, up to
+	// ~400 ms). This is the synchronous flavor (refreshLrAroundNow: load-time
+	// calls under a progress bar); the per-frame refreshLrAround path uses the
+	// async latest-wins prefetcher instead.
+	(void)radius;
+	(void)maxEmerge;
+	m_map->prefetchRegion(s_hotRegionAround(position, CVector::Null));
 }
 
 bool g_refresh = true;
 void CDynGlobalRetriever::refreshLrAround(const CVector &position, float radius)
 {
 	NLPACS_HAUTO_REFRESH_LR_AROUND
+
+	// Main-loop stall detector (docs/VoxelVolumePaging.md § 6.7): the client
+	// main loop calls this once per frame, so the interval between two calls is
+	// the frame time. A gap >= 100 ms is a user-visible hitch; the log line
+	// carries the paging deltas accumulated during the gap so the stall can be
+	// attributed to terrain work or ruled out.
+	{
+		struct SPagingSnapshot
+		{
+			uint32 pageIns, queryPageIns, generations, queryGenerations;
+			uint32 cacheFills, queryCacheFills, waits, queryWaits;
+		};
+		static thread_local NLMISC::TTicks s_lastFrameTime = 0;
+		static thread_local SPagingSnapshot s_previous = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+		const CVoxelPagingStats& stats = voxelPagingStats();
+		SPagingSnapshot current;
+		current.pageIns = stats.pageInChunk.m_count.load(std::memory_order_relaxed);
+		current.queryPageIns = stats.pageInChunkQuery.m_count.load(std::memory_order_relaxed);
+		current.generations = stats.mapGenMakeChunk.m_count.load(std::memory_order_relaxed);
+		current.queryGenerations = stats.mapGenMakeChunkQuery.m_count.load(std::memory_order_relaxed);
+		current.cacheFills = stats.cacheTryFill.m_count.load(std::memory_order_relaxed);
+		current.queryCacheFills = stats.cacheTryFillQuery.m_count.load(std::memory_order_relaxed);
+		current.waits = stats.pageInWaitChunk.m_count.load(std::memory_order_relaxed);
+		current.queryWaits = stats.pageInWaitChunkQuery.m_count.load(std::memory_order_relaxed);
+
+		const NLMISC::TTicks now = NLMISC::CTime::getPerformanceTime();
+		if (s_lastFrameTime != 0)
+		{
+			const double gapMs = NLMISC::CTime::ticksToSecond(now - s_lastFrameTime) * 1000.0;
+			if (gapMs >= 100.0)
+			{
+				voxelPagingStats().frameHitch.account(uint64(now - s_lastFrameTime));
+				// deltas guard against a mid-session dyn_paging_stats reset
+				auto delta = [](uint32 after, uint32 before) { return after >= before ? after - before : 0u; };
+				nlwarning("DYNHITCH: main loop gap %.0f ms pos=(%.1f,%.1f,%.1f) | paging during gap: pageIns=%u (on query thread %u), freshGen=%u (on query thread %u), cacheFill=%u (on query thread %u), pageInWaits=%u (on query thread %u)",
+					gapMs, position.x, position.y, position.z,
+					delta(current.pageIns, s_previous.pageIns),
+					delta(current.queryPageIns, s_previous.queryPageIns),
+					delta(current.generations, s_previous.generations),
+					delta(current.queryGenerations, s_previous.queryGenerations),
+					delta(current.cacheFills, s_previous.cacheFills),
+					delta(current.queryCacheFills, s_previous.queryCacheFills),
+					delta(current.waits, s_previous.waits),
+					delta(current.queryWaits, s_previous.queryWaits));
+			}
+		}
+		s_lastFrameTime = now;
+		s_previous = current;
+	}
+
 	if (g_refresh)
 	{
-		refreshLrAroundMax(position, radius, 1); // only emerge one at a time
+		// Per-frame path — async, latest-wins (never blocks the main
+		// loop; a query that outruns the prefetcher still blocks, since collision
+		// queries always block). The box
+		// is led by the camera's smoothed velocity; the player hot point is
+		// requested from the collision entry points into the other slot.
+		static thread_local SHotPointTracker s_cameraTracker;
+		const CVector cameraVelocity = s_cameraTracker.update(position, NLMISC::CTime::getPerformanceTime());
+		m_map->prefetchRegionAsync(s_hotRegionAround(position, cameraVelocity), CMapBase::PrefetchSlotCamera);
 	}
 	return;
 
@@ -427,6 +600,10 @@ CVectorD CDynGlobalRetriever::getDoubleGlobalPosition(const NLPACS::UGlobalPosit
 
 UGlobalPosition CDynGlobalRetriever::doMove(const UGlobalPosition &startPos, const CVector &delta, float t, CCollisionSurfaceTemp &cst, bool rebuildChains) const
 {
+	// attribute any page-in wait paid on this thread to the movement query
+	// cohort (dyn_paging_stats: pageInWaitChunkQuery, docs/VoxelVolumePaging.md § 6.7)
+	CVoxelPagingRoleScope pagingRole(EVoxelPagingRole::Query);
+
 	UGlobalPosition result = startPos;
 
 	// clamp factor.
@@ -451,6 +628,10 @@ UGlobalPosition CDynGlobalRetriever::doMove(const UGlobalPosition &startPos, con
 	// compute end with real delta position.
 	UGlobalPosition endPos(startPos);
 	endPos.LocalPosition.Estimation = start + delta * t;
+
+	// prefetch the player hot point (docs/VoxelVolumePaging.md § 6.7: the
+	// camera can sit behind/far from the player)
+	s_prefetchPlayerHotPoint(m_map, startPos);
 
 	float startHeight = getMeanHeight(startPos);
 	float endHeight = getMeanHeight(endPos);
@@ -694,10 +875,18 @@ static const sint g_BodySpanCount = 3;
 
 const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const UGlobalPosition &startPos, const CVector &delta, float /*radius*/, CCollisionSurfaceTemp &cst) const
 {
+	// attribute any page-in wait paid on this thread to the movement query
+	// cohort (dyn_paging_stats: pageInWaitChunkQuery, docs/VoxelVolumePaging.md § 6.7)
+	CVoxelPagingRoleScope pagingRole(EVoxelPagingRole::Query);
+
 	// real movement test on the voxel terrain. v1 note: the radius is ignored
 	// (the body is swept as a few sample points above the feet, not a true
 	// cylinder; a span-based approximation was the plan's step 2)
 	cst.CollisionDescs.clear();
+
+	// prefetch the player hot point (docs/VoxelVolumePaging.md § 6.7: the
+	// camera can sit behind/far from the player)
+	s_prefetchPlayerHotPoint(m_map, startPos);
 
 	const CVector &start = startPos.LocalPosition.Estimation;
 
@@ -724,12 +913,11 @@ const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const U
 		sectorOriginVoxelZ = sectorOz * TLoadingSector::SideSizeInVoxels;
 	}
 
-	// MVDBG (temporary, strip with the MVNAN set at B6/B5): identifies the
-	// sector-id <-> estimation frame mismatch that lands the body sweep on a
-	// mirrored/doubled column for nonzero sector ids (embedded t=0 hits on
-	// gentle slopes, confirmed in a client session with the debugger: id
-	// sector decodes negated against the true sector, and the converter
-	// scales the origin by SideSizeInVoxels instead of SideSize)
+	// MVDBG (temporary, plan B6): identifies the sector-id <-> estimation
+	// frame mismatch that lands the body sweep on a mirrored/doubled column
+	// for nonzero sector ids. Off by default (dyn_collisiondebug): it emits
+	// one warning per move query, i.e. ~100 lines/s while walking.
+	if (g_dynCollisionDebug)
 	{
 		const CVectorD dbgGlobal = m_map->getDoubleGlobalPosition(startPos.InstanceId, start);
 		nlwarning("MVDBG: id=%" NL_I64 "u sector=(%d,%d,%d) est=(%.3f,%.3f,%.3f) global=(%.3f,%.3f,%.3f)",
@@ -753,12 +941,15 @@ const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const U
 	const float startGroundZ = getMeanHeight(startPos);
 	const float endGroundZ = getMeanHeight(endPos);
 
-	// MVDBG (temporary, strip with the MVNAN set): the walkability inputs
-	// next to the frame trace — the stand z against the two grounds tells
-	// whether the snap itself is one voxel low (surface inside the next
-	// voxel up)
-	nlwarning("MVDBG2: startGround=%.3f endGround=%.3f est.z=%.3f",
-		startGroundZ, endGroundZ, startPos.LocalPosition.Estimation.z);
+	// MVDBG2 (temporary, plan B6): the walkability inputs next to the frame
+	// trace — the stand z against the two grounds tells whether the snap
+	// itself is one voxel low (surface inside the next voxel up). Off by
+	// default (dyn_collisiondebug): one warning per move query.
+	if (g_dynCollisionDebug)
+	{
+		nlwarning("MVDBG2: startGround=%.3f endGround=%.3f est.z=%.3f",
+			startGroundZ, endGroundZ, startPos.LocalPosition.Estimation.z);
+	}
 
 	// ground walkability: the destination ground may rise or fall by at most ONE
 	// voxel (climb up/down 1 voxel only, whatever the local slope or voxel
@@ -791,9 +982,14 @@ const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const U
 				// (found live at sector z=1: hitTop=33.0 against endGround=0.5)
 				const float hitTop = (float(hit.m_voxelPos.z - sectorOriginVoxelZ) + 1.f) * TLoadingSector::VoxelSize;
 
-				// MVDBG3 (temporary): is the hit voxel a real terrain lip at
-				// our own column, or a mirrored-volume sample? prints the
-				// hit cell's content and its point-mirrored counterpart's
+				// MVDBG3/MVDBG4 (temporary, plan B6): is the hit voxel a real
+				// terrain lip at our own column, or a mirrored-volume sample?
+				// prints the hit cell's content, its point-mirrored
+				// counterpart's, and the column profile. Off by default: the
+				// mirrored read pages in (and can generate) a chunk at the
+				// mirrored world location, i.e. the probe buys itself a
+				// movement-thread stall (docs/VoxelTerrainCollision.md § 5).
+				if (g_dynCollisionDebug)
 				{
 					const Voxel hitVoxel = m_map->getVoxelAt(hit.m_voxelPos);
 					TVoxelPos mirrorPos(-hit.m_voxelPos.x, -hit.m_voxelPos.y, hit.m_voxelPos.z);

@@ -21,6 +21,8 @@
 #include "nel/misc/aabbox.h"
 #include "nel/misc/mutex.h"
 
+#include <memory>
+
 #include "game_share/dynworld/polyvox_defs.h"
 #include "game_share/dynworld/map_sector.h"
 #include "game_share/dynworld/map_deferred_command.h"
@@ -69,6 +71,29 @@ public:
 
 	// returns true if it has been loaded, false if it was already loaded
 	bool emergeSector(TLoadingSector::TId sectorIndex);
+
+	// Movement prefetch (docs/VoxelVolumePaging.md § 6.7): page the
+	// region in on a background worker, latest request wins. Best-effort only:
+	// a query that outruns the prefetcher still blocks synchronously (collision
+	// queries always block, never fall back to the last-known state).
+	//
+	// Two hot points are tracked in independent slots: the camera and the player
+	// query the same volume (camera collisions vs entity collisions) and the
+	// camera can sit behind and far from the player, so a single latest-wins
+	// region would let one of them starve the other. The worker pages each
+	// pending slot, and merges the two regions into one pass when they are close.
+	enum EPrefetchSlot
+	{
+		PrefetchSlotCamera = 0,
+		PrefetchSlotPlayer = 1,
+		PrefetchSlotCount = 2
+	};
+
+	void prefetchRegionAsync(const TRegion& region, EPrefetchSlot slot = PrefetchSlotCamera);
+
+	// synchronous counterpart (refreshLrAroundNow / initial loads): blocks
+	// until every chunk of the region is paged in
+	void prefetchRegion(const TRegion& region);
 
 	void flushSectors(const TSectorsList &list);
 
@@ -130,6 +155,12 @@ public:
 protected:
 	mutable NLMISC::CMutex m_volumeLock; // TODO: find a better way to avoid concurrent accesses to volume
 	TVolume* m_volume;
+
+private:
+	// Async region prefetch worker (latest request wins); heap-held
+	// so the worker joins before m_volume is deleted (~CMapBase resets it first)
+	class CPrefetchWorker;
+	std::unique_ptr<CPrefetchWorker> m_prefetchWorker;
 
 	typedef std::map<TLoadingSector::TId, SectorMetadata> TSectorsContainer;
 	TSectorsContainer m_loadedSectors;
