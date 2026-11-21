@@ -106,6 +106,9 @@ typedef EGSPD::CMissionPD CMission;
 // Max number of pact character can be have
 #define NB_MAX_PACT				5
 
+// number of links that the database of a character shows (EXECUTE_PHRASE:LINK in database.xml)
+#define NB_LINK_SLOT			10
+
 static const uint8 MaxSoloMissionCount = 15;
 static const uint8 MaxGroupMissionCount = 4;
 static const uint8 MaxGuildMissionCount = 4;
@@ -1168,6 +1171,9 @@ public:
 
 	// check if the character is a newbie by checking the base of the position stack
 	virtual bool isNewbie() const NL_OVERRIDE;
+	// set newbie and return true when this shard loads the continent of the base of the position stack; false when
+	// it cannot tell (a Ring shard does not load the mainland continents)
+	bool findNewbie(bool &newbie) const;
 
 	// See in character_interface.h
 	void applyTopOfPositionStack() NL_OVERRIDE;
@@ -1847,8 +1853,8 @@ public:
 	/// update brick flags DB value
 	void updateBrickFlagsDBEntry();
 
-	// add a link cast by this player
-	virtual void addLink( CSLinkEffect * effect) NL_OVERRIDE;
+	// add a link cast by this player. A new static action cancels the one in progress, with the links it holds.
+	virtual void addLink( CSLinkEffect * effect, bool newStaticAction = true) NL_OVERRIDE;
 
 	// remove a link cast by this player
 	virtual void removeLink( CSLinkEffect * effect, float factorOnSurvivalTime) NL_OVERRIDE;
@@ -1885,6 +1891,9 @@ public:
 	void addWearMalus( float m );
 
 	float wearMalus();
+
+	/// write the equipment wear malus in the database of the client, as a percentage rounded to the nearest
+	void updateWearMalusDBEntry();
 
 	/// modify current dodge modifier
 	void incDodgeModifier(sint32 inc);

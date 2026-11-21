@@ -27,10 +27,15 @@
 #include <nel/misc/mem_stream.h>
 #include <nel/misc/i_xml.h>
 #include <nel/misc/o_xml.h>
+#include <nel/misc/sha1.h>
 #include <nel/ligo/primitive_utils.h>
 #include <nel/ligo/ligo_config.h>
+#include <nel/ligo/zone_region.h>
 
 #include <libxml/tree.h>
+
+// Qt includes
+#include <QtCore/QDir>
 
 namespace WorldEditor
 {
@@ -58,11 +63,31 @@ uint32 getUniqueId()
 
 std::string worldEditFilePath(const std::string &fileName, const std::string &worldEditFolder)
 {
-	// makePathAbsolute ends what it returns with a slash, which only a directory may have
+	// makePathAbsolute keeps the "." and ".." of a name relative to the folder, which a file dialog does
+	// not give, and ends what it returns with a slash, which only a directory may have; cleanPath
+	// resolves the first and takes off the second
 	std::string path = NLMISC::CPath::makePathAbsolute(fileName, worldEditFolder);
-	if (!path.empty() && path[path.size() - 1] == '/')
-		path.resize(path.size() - 1);
-	return path;
+	if (path.empty())
+		return path;
+	return QDir::cleanPath(QString::fromUtf8(path.c_str())).toUtf8().constData();
+}
+
+bool sameFilePath(const std::string &a, const std::string &b)
+{
+#ifdef NL_OS_WINDOWS
+	return NLMISC::compareCaseInsensitive(a, b) == 0;
+#else
+	return a == b;
+#endif
+}
+
+bool FilePathLess::operator()(const std::string &a, const std::string &b) const
+{
+#ifdef NL_OS_WINDOWS
+	return NLMISC::ltCaseInsensitive(a, b);
+#else
+	return a < b;
+#endif
 }
 
 bool readFile(const std::string &fileName, std::string &content)
@@ -83,14 +108,8 @@ bool readFile(const std::string &fileName, std::string &content)
 	return true;
 }
 
-bool writeFileIfChanged(const std::string &fileName, const std::string &content, std::string &error)
+bool writeFile(const std::string &fileName, const std::string &content, std::string &error)
 {
-	// a file that already has this content is not written again
-	std::string current;
-	if (NLMISC::CFile::fileExists(fileName) && NLMISC::CFile::getFileSize(fileName) == content.size()
-		&& readFile(fileName, current) && current == content)
-		return true;
-
 	try
 	{
 		// the temporary file replaces the file only when close() is reached
@@ -122,19 +141,54 @@ std::string primitivesFileContent(NLLIGO::CPrimitives &primitives, const std::st
 	return std::string((const char *)stream.buffer(), stream.length());
 }
 
-bool savePrimitivesFile(NLLIGO::CPrimitives &primitives, const std::string &fileName, std::string &error)
+std::string landFileContent(NLLIGO::CZoneRegion &zoneRegion)
 {
-	std::string content;
-	try
+	NLMISC::CMemStream stream;
 	{
-		content = primitivesFileContent(primitives, fileName);
+		NLMISC::COXml xml;
+		xml.init(&stream);
+		zoneRegion.serial(xml);
 	}
-	catch (const NLMISC::Exception &e)
-	{
-		error = "Error writing " + fileName + ": " + e.what();
-		return false;
-	}
-	return writeFileIfChanged(fileName, content, error);
+	return std::string((const char *)stream.buffer(), stream.length());
+}
+
+std::string fileContentKey(const std::string &content)
+{
+	return NLMISC::toString((uint64)content.size()) + ":"
+		+ NLMISC::getSHA1((const uint8 *)content.data(), (uint32)content.size()).toString();
+}
+
+const FileBaseline *findFileBaseline(const FileBaselines &baselines, const std::string &fileName)
+{
+	FileBaselines::const_iterator it = baselines.find(fileName);
+	return it == baselines.end() ? NULL : &it->second;
+}
+
+void setFileBaseline(FileBaselines &baselines, const std::string &fileName, const std::string &content)
+{
+	FileBaseline &baseline = baselines[fileName];
+	baseline.EditorKey = fileContentKey(content);
+	baseline.DiskKey = baseline.EditorKey;
+}
+
+FileAction fileAction(const std::string &fileName, const std::string &content, const FileBaseline *baseline)
+{
+	// the content the editor would write is compared with what it had for the file, not with the disk,
+	// so that a file another program changed or wrote in another layout stays as it is
+	if (baseline && fileContentKey(content) == baseline->EditorKey)
+		return FileUnchanged;
+
+	if (!NLMISC::CFile::fileExists(fileName))
+		return (baseline && !baseline->DiskKey.empty()) ? FileConflict : FileToWrite;
+
+	std::string current;
+	if (!readFile(fileName, current))
+		return FileConflict;
+	if (current == content)
+		return FileUpToDate;
+	if (baseline && fileContentKey(current) == baseline->DiskKey)
+		return FileToWrite;
+	return FileConflict;
 }
 
 bool loadWorldEditFile(const std::string &fileName, WorldEditList &worldEditList)

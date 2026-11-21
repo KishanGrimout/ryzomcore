@@ -116,6 +116,13 @@ void CEventsListener::removeFromServer (CEventServer& server)
 	server.removeListener(EventSetFocusId,		this);
 }// removeFromServer //
 
+/// Whether a master group of the interface (ui:login, ui:outgame, ui:interface) exists and is shown
+static bool isMasterGroupActive(const char *name)
+{
+	CInterfaceGroup *group = CWidgetManager::getInstance()->getMasterGroupFromId(name);
+	return group != nullptr && group->getActive();
+}
+
 static bool s_MouseFreeLookReady = false;
 static sint s_MouseFreeLookLastX;
 static sint s_MouseFreeLookLastY;
@@ -177,8 +184,24 @@ void CEventsListener::operator()(const CEvent& event)
 				CAHManager::getInstance()->runActionHandler("quit_ryzom", nullptr, "");
 			}
 		}
+		else if (!CInterfaceManager::getInstance()->isInGame() && isMasterGroupActive("ui:login"))
+		{
+			// The login screens have no quit dialog: the close request leaves as their exit button does
+			CAHManager::getInstance()->runActionHandler("login_quit", nullptr, "");
+		}
+		else if (!CInterfaceManager::getInstance()->isInGame() && isMasterGroupActive("ui:outgame"))
+		{
+			// Nor have the character selection and creation screens: the close request quits as their quit
+			// button does
+			CAHManager::getInstance()->runActionHandler("quit_ryzom", nullptr, "");
+		}
 		else
 		{
+			// A minimized window can be asked to close as well (from the task bar). The quit dialog is drawn in
+			// the window, where nobody would see the question, so the window is restored first.
+			// (out of game this branch has no dialog to show, see above)
+			if (CInterfaceManager::getInstance()->isInGame() && Driver != nullptr && Driver->isWindowMinimized())
+				Driver->restoreWindow();
 			CAHManager::getInstance()->runActionHandler("enter_modal", nullptr, "group=ui:interface:quit_dialog");
 		}
 	}

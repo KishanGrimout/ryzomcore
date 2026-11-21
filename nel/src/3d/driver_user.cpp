@@ -418,6 +418,22 @@ bool			CDriverUser::isActive()
 	return _Driver->isActive();
 }
 
+// ***************************************************************************
+bool			CDriverUser::isWindowMinimized() const
+{
+	NL3D_HAUTO_UI_DRIVER;
+
+	return _Driver->isWindowMinimized();
+}
+
+// ***************************************************************************
+void			CDriverUser::restoreWindow()
+{
+	NL3D_HAUTO_UI_DRIVER;
+
+	_Driver->restoreWindow();
+}
+
 
 // ***************************************************************************
 nlWindow		CDriverUser::getDisplay ()
@@ -425,6 +441,22 @@ nlWindow		CDriverUser::getDisplay ()
 	NL3D_HAUTO_UI_DRIVER;
 
 	return _Driver->getDisplay ();
+}
+
+// ***************************************************************************
+void			CDriverUser::setMinimizedWindowPictureSupplied(bool supplied)
+{
+	NL3D_HAUTO_UI_DRIVER;
+
+	_Driver->setMinimizedWindowPictureSupplied(supplied);
+}
+
+// ***************************************************************************
+bool			CDriverUser::isMinimizedWindowPictureWanted() const
+{
+	NL3D_HAUTO_UI_DRIVER;
+
+	return _Driver->isMinimizedWindowPictureWanted();
 }
 
 

@@ -360,7 +360,7 @@ void copyKeySet(const std::string &srcPath, const std::string &destPath)
 	srcStr.resize(CFile::getFileSize(srcPath));
 	if (srcStr.empty())
 	{
-		nlwarning("Can't copy keys from %s : file not found or empty");
+		nlwarning("Can't copy keys from %s : file not found or empty", srcPath.c_str());
 		return;
 	}
 	try
@@ -419,14 +419,20 @@ void impulseUserChars(NLMISC::CBitMemStream &impulse)
 
 	if (!NewKeysCharNameValidated.empty())
 	{
-		// if there's a new char for which a key set was wanted, create it now
+		// if there's a new char for which a key set was wanted, create it now: the character of that name on the
+		// mainland it was created for (the names are compared without the mainland in parentheses they may carry)
+		std::string newCharFileName = buildPlayerNameForSaveFile(NewKeysCharNameValidated);
 		for (uint k = 0; k < CharacterSummaries.size(); ++k)
 		{
-			if (toLower(CharacterSummaries[k].Name.toUtf8()) == toLower(NewKeysCharNameValidated))
+			if (buildPlayerNameForSaveFile(CharacterSummaries[k].Name.toUtf8()) == newCharFileName && CharacterSummaries[k].Mainland == MainlandSelected)
 			{
-				// first, stripes server name
-				copyKeySet(lookupSrcKeyFile(GameKeySet), "save/keys_" + buildPlayerNameForSaveFile(NewKeysCharNameValidated) + ".xml");
-				copyKeySet(lookupSrcKeyFile(RingEditorKeySet), "save/keys_r2ed_" + buildPlayerNameForSaveFile(NewKeysCharNameValidated) + ".xml");
+				// the file of the new character carries its home mainland (buildCharacterFileName)
+				std::string charFileName = buildCharacterFileName(NewKeysCharNameValidated, CharacterSummaries[k].Mainland);
+				copyKeySet(lookupSrcKeyFile(GameKeySet), "save/keys_" + charFileName + ".xml");
+				copyKeySet(lookupSrcKeyFile(RingEditorKeySet), "save/keys_r2ed_" + charFileName + ".xml");
+				// once: the list of characters comes again after a far TP or a return to the selection, and the
+				// keys of the character are its own by then
+				NewKeysCharNameValidated.clear();
 				break;
 			}
 		}
@@ -1531,6 +1537,7 @@ void impulseTPCommon2(NLMISC::CBitMemStream &impulse, bool hasSeason)
 	if (SoundMngr)
 	{
 		LoadingMusic.clear();
+		bool keepEventMusic = false;
 		switch (LoadingBackground)
 		{
 		case TeleportKamiBackground:
@@ -1542,6 +1549,9 @@ void impulseTPCommon2(NLMISC::CBitMemStream &impulse, bool hasSeason)
 		case ResurectKamiBackground:
 		case ResurectKaravanBackground:
 			// TODO: Resurrect music
+			// Until there is one, the death music keeps playing through the loading screen (an empty
+			// event music would stop it): CUserEntity::updatePreCollision stops it once the player is alive.
+			keepEventMusic = true;
 			break;
 		default:
 			LoadingMusic = ClientCfg.TeleportLoadingMusic;
@@ -1549,7 +1559,8 @@ void impulseTPCommon2(NLMISC::CBitMemStream &impulse, bool hasSeason)
 		}
 
 		// start to play
-		SoundMngr->playEventMusic(LoadingMusic, CSoundManager::LoadingMusicXFade, true);
+		if (!keepEventMusic)
+			SoundMngr->playEventMusic(LoadingMusic, CSoundManager::LoadingMusicXFade, true);
 	}
 
 	// Create the loading texture.
@@ -4003,6 +4014,30 @@ bool CNetManager::update()
 				node = &*m_ConnectionQualityLeaf;
 				if (node)
 					node->setValue32((sint32)getConnectionQuality());
+			}
+
+			if (!m_ConnectionTransportLeaf)
+				m_ConnectionTransportLeaf = NLGUI::CDBManager::getInstance()->getDbProp("UI:VARIABLES:CONNECTION_TRANSPORT", false);
+
+			if (m_ConnectionTransportLeaf)
+			{
+				// the values the interface has for them (config.xml, and the texts of the network page in game_config.xml)
+				sint32 connectionTransport = 0; // not connected
+				switch (transport())
+				{
+				case TransportUdp:
+					connectionTransport = 1;
+					break;
+				case TransportQuicDatagrams:
+					connectionTransport = 2;
+					break;
+				case TransportQuicStreams:
+					connectionTransport = 3;
+					break;
+				default:
+					break;
+				}
+				m_ConnectionTransportLeaf->setValue32(connectionTransport);
 			}
 		}
 	}

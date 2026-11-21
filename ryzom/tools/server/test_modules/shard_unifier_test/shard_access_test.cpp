@@ -19,6 +19,8 @@
 
 #include "nel/misc/types_nl.h"
 #include "shard_unifier_service/shard_access.h"
+// hasPrivilegeOfList, which the session manager uses for its session access privilege
+#include "game_share/utils.h"
 
 #include <gtest/gtest.h>
 
@@ -67,6 +69,63 @@ TEST(ShardAccess, AccessPrivilegeOfLevel)
 	EXPECT_EQ("", accessPrivilegeOfLevel("ds_"));
 	EXPECT_EQ("", accessPrivilegeOfLevel(""));
 	EXPECT_EQ("", accessPrivilegeOfLevel("invalid"));
+}
+
+TEST(PrivilegeList, PrivilegeOfList)
+{
+	const char *list = ":GM:SGM:";
+	EXPECT_TRUE(hasPrivilegeOfList(":GM:", list));
+	EXPECT_TRUE(hasPrivilegeOfList(":SGM:", list));
+	// one of several privileges of the account is enough
+	EXPECT_TRUE(hasPrivilegeOfList(":DEV:SGM:", list));
+	EXPECT_TRUE(hasPrivilegeOfList("GM", list));
+	// a name that is only a part of a name of the list gives nothing
+	EXPECT_FALSE(hasPrivilegeOfList(":G:", list));
+	EXPECT_FALSE(hasPrivilegeOfList(":M:", list));
+	EXPECT_FALSE(hasPrivilegeOfList(":SG:", list));
+	EXPECT_FALSE(hasPrivilegeOfList(":S:G:M:", list));
+	// nor does a name that a name of the list is a part of
+	EXPECT_FALSE(hasPrivilegeOfList(":SGMX:", list));
+	EXPECT_FALSE(hasPrivilegeOfList(":DEV:", list));
+	// the case counts, as it does where the privileges are compared elsewhere
+	EXPECT_FALSE(hasPrivilegeOfList(":gm:", list));
+	// no name on one side or the other
+	EXPECT_FALSE(hasPrivilegeOfList("", list));
+	EXPECT_FALSE(hasPrivilegeOfList(":", list));
+	EXPECT_FALSE(hasPrivilegeOfList("::", list));
+	EXPECT_FALSE(hasPrivilegeOfList(":GM:", ""));
+	EXPECT_FALSE(hasPrivilegeOfList(":GM:", "::"));
+	EXPECT_FALSE(hasPrivilegeOfList("", ""));
+	// a list of one name, with and without its colons
+	EXPECT_TRUE(hasPrivilegeOfList(":GM:", ":GM:"));
+	EXPECT_TRUE(hasPrivilegeOfList(":GM:", "GM"));
+}
+
+TEST(PrivilegeList, OnePrivilege)
+{
+	// the tests of the scenario service for one privilege among those of an account
+	EXPECT_TRUE(hasPrivilegeOfList(":TRIAL:", ":TRIAL:"));
+	EXPECT_TRUE(hasPrivilegeOfList(":R2A_a1:TRIAL:", ":TRIAL:"));
+	EXPECT_TRUE(hasPrivilegeOfList("TRIAL", ":TRIAL:"));
+	EXPECT_FALSE(hasPrivilegeOfList(":NOTRIAL:", ":TRIAL:"));
+	EXPECT_FALSE(hasPrivilegeOfList(":TRIAL_OVER:", ":TRIAL:"));
+	EXPECT_FALSE(hasPrivilegeOfList("", ":TRIAL:"));
+	EXPECT_TRUE(hasPrivilegeOfList(":DEV:", ":DEV:"));
+	EXPECT_TRUE(hasPrivilegeOfList(":GM:DEV:", ":DEV:"));
+	EXPECT_FALSE(hasPrivilegeOfList(":DEVELOPER:", ":DEV:"));
+	EXPECT_FALSE(hasPrivilegeOfList(":GM:", ":DEV:"));
+}
+
+TEST(PrivilegeList, OpenGroups)
+{
+	// the welcome service: the groups a shard is open for
+	EXPECT_TRUE(hasPrivilegeOfList(":GM:", ":GM:SGM:"));
+	EXPECT_TRUE(hasPrivilegeOfList(":SGM:GM:", ":GM:SGM:"));
+	EXPECT_TRUE(hasPrivilegeOfList(":GM:OTHER:", ":GM:SGM:"));
+	EXPECT_FALSE(hasPrivilegeOfList(":", ":GM:SGM:"));
+	EXPECT_FALSE(hasPrivilegeOfList(":G", ":GM:SGM:"));
+	EXPECT_FALSE(hasPrivilegeOfList(":GM:", ""));
+	EXPECT_FALSE(hasPrivilegeOfList("", ":GM:SGM:"));
 }
 
 TEST(ShardAccess, AllShardsRowIds)

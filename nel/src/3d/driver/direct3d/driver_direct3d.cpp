@@ -196,6 +196,9 @@ CDriverD3D::CDriverD3D()
 	_CurrentMaterialInfo = NULL;
 	_CurrentShader = NULL;
 	_BackBuffer = NULL;
+	m_ZeroAreaRenderTargetReported = false;
+	m_MinimizedPictureMode = false;
+	m_MinimizedPictureUnreadableReported = false;
 	_Maximized = false;
 	_HandlePossibleSizeChangeNextSize = false;
 	_WindowFocus = true;
@@ -515,7 +518,7 @@ void CDriverD3D::resetRenderVariables()
 
 // ***************************************************************************
 
-void CDriverD3D::initRenderVariables()
+bool CDriverD3D::initRenderVariables()
 {
 	H_AUTO_D3D(CDriver3D_initRenderVariables);
 	uint i;
@@ -624,7 +627,7 @@ void CDriverD3D::initRenderVariables()
 	_CurrentShader = NULL;
 
 	// Shaders
-	initInternalShaders();
+	bool shadersOk = initInternalShaders();
 
 	// Fog default values
 	_FogStart = 0;
@@ -652,6 +655,8 @@ void CDriverD3D::initRenderVariables()
 
 	// Flush caches
 	updateRenderVariablesInternal();
+
+	return shadersOk;
 }
 
 // ***************************************************************************
@@ -1163,6 +1168,17 @@ void CDriverD3D::updateClipPlanes()
 void D3DWndProc(CDriverD3D *driver, HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
 	H_AUTO_D3D(D3DWndProc);
+
+	// The pictures of the minimized window: the window declares that it supplies them when it is minimized, until
+	// it is restored, and the requests of the desktop compositor are recorded, for swapBuffers. The driver keeps
+	// the size the window had before it was minimized (see handlePossibleSizeChange).
+	// A fullscreen device is lost for as long as its window is minimized, and nothing is drawn with it: no picture
+	// can be supplied then. That minimize is not passed on, and the window keeps the pictures of the compositor
+	if (driver != NULL && hWnd == driver->_HWnd
+		&& !(driver->_FullScreen && message == WM_SIZE && wParam == SIZE_MINIMIZED))
+	{
+		driver->m_MinimizedPicture.processMessage(hWnd, message, wParam, lParam, driver->_CurrentMode.Width, driver->_CurrentMode.Height);
+	}
 
 	// Check this message in parents
 
@@ -1715,7 +1731,21 @@ bool CDriverD3D::setDisplay(nlWindow wnd, const GfxMode& mode, bool show, bool r
 	}
 
 	// Reset render state cache
-	initRenderVariables();
+	if (!initRenderVariables())
+	{
+		// Without its internal effects the driver cannot draw lightmaps, clouds or water
+		// d3dx9_42.dll and d3dx9_43.dll load the effect compiler from a DLL of its own when it is first needed;
+		// the versions before them have it built in.
+#if defined(D3DX_SDK_VERSION) && (D3DX_SDK_VERSION >= 42)
+		nlwarning("Can't create the internal effects of the Direct3D driver. d3dx9_%d.dll compiles them with D3DCompiler_%d.dll, which the DirectX end-user runtime installs: check that it is there", D3DX_SDK_VERSION, D3DX_SDK_VERSION);
+#elif defined(D3DX_SDK_VERSION)
+		nlwarning("Can't create the internal effects of the Direct3D driver (compiled by d3dx9_%d.dll)", D3DX_SDK_VERSION);
+#else
+		nlwarning("Can't create the internal effects of the Direct3D driver");
+#endif
+		release();
+		return false;
+	}
 
 	// *** Event init
 
@@ -1865,6 +1895,11 @@ bool CDriverD3D::release()
 		std::vector<NLMISC::CBitmap> bitmaps;
 		setWindowIcon(bitmaps);
 
+		// a window that lives on (one that was handed to the driver) has its pictures from the desktop
+		// compositor again
+		m_MinimizedPicture.release(_HWnd);
+		m_MinimizedPictureMode = false;
+
 		if (_DestroyWindow)
 			DestroyWindow (_HWnd);
 		_HWnd = NULL;
@@ -1941,6 +1976,70 @@ bool CDriverD3D::activate()
 bool CDriverD3D::isActive ()
 {
 	return (IsWindow(_HWnd) != 0);
+}
+
+// ***************************************************************************
+bool CDriverD3D::isWindowMinimized() const
+{
+	// the driver keeps the size the window had before it was minimized, so that getWindowSize does not tell
+	return _HWnd != NULL && IsIconic(_HWnd) != FALSE;
+}
+
+// ***************************************************************************
+void CDriverD3D::restoreWindow()
+{
+	// only a window of the driver's own, and only when it is minimized
+	if (_HWnd == NULL || !_DestroyWindow || !isWindowMinimized())
+		return;
+
+	ShowWindow(_HWnd, SW_RESTORE);
+	// the system decides whether a program may take the foreground; where it does not let it, the button of
+	// the window flashes in the task bar
+	SetForegroundWindow(_HWnd);
+}
+
+// ***************************************************************************
+void CDriverD3D::setMinimizedWindowPictureSupplied(bool supplied)
+{
+	m_MinimizedPicture.setSupplied(_HWnd, supplied);
+}
+
+// ***************************************************************************
+bool CDriverD3D::isMinimizedWindowPictureWanted() const
+{
+	return m_MinimizedPictureMode;
+}
+
+// ***************************************************************************
+void CDriverD3D::takeMinimizedPicture()
+{
+	// The back buffer keeps the size the window had before it was minimized, and the frames are drawn into it
+	// as for a window that is shown: the frame that ends is read from it when a picture is due
+
+	if (_HWnd == NULL || !m_MinimizedPicture.isPictureDue())
+		return;
+
+	// nothing was drawn with a lost device: the picture waits for a frame
+	if (_Lost)
+		return;
+
+	// The back buffer can only be locked without multisampling (see the presentation flags set for the
+	// device): with it there is no frame to read, and the window gets the pictures of the compositor again
+	if (_CurrentMode.AntiAlias != -1)
+	{
+		if (!m_MinimizedPictureUnreadableReported)
+		{
+			m_MinimizedPictureUnreadableReported = true;
+			nlinfo("3D: The picture of the minimized window is not available with antialiasing: the back buffer cannot be read");
+		}
+		m_MinimizedPicture.setSupplied(_HWnd, false);
+		return;
+	}
+
+	NLMISC::TTicks readStart = NLMISC::CTime::getPerformanceTime();
+	NLMISC::CBitmap picture;
+	getBuffer(picture);
+	m_MinimizedPicture.setPicture(_HWnd, picture, readStart);
 }
 
 // ***************************************************************************
@@ -2088,6 +2187,10 @@ bool CDriverD3D::swapBuffers()
 	// todo hulud volatile
 	//_DeviceInterface->SetStreamSource(0, _VolatileVertexBufferRAM[1]->VertexBuffer, 0, 12);
 
+	// The frame that ends is the picture of the minimized window, when the desktop compositor waits for one
+	if (m_MinimizedPicture.isSupplied())
+		takeMinimizedPicture();
+
 	// End now
 	if (!endScene())
 	{
@@ -2113,6 +2216,13 @@ bool CDriverD3D::swapBuffers()
 
 	// Check window size
 	handlePossibleSizeChange ();
+
+	// The end of the frame for the pictures of the minimized window: the desktop compositor is told when the
+	// last one is out of date, and whether it shows a picture is known for the next frame
+	if (m_MinimizedPicture.isSupplied())
+		m_MinimizedPictureMode = _HWnd != NULL && m_MinimizedPicture.endFrame(_HWnd);
+	else
+		m_MinimizedPictureMode = false;
 
 	// Reset the profiling counter.
 	_PrimitiveProfileIn.reset();
@@ -2467,6 +2577,20 @@ void CDriverD3D::setWindowIcon(const std::vector<NLMISC::CBitmap> &bitmaps)
 // ***************************************************************************
 void CDriverD3D::setWindowPos(sint32 x, sint32 y)
 {
+	// a position on no monitor (saved under another monitor layout) leaves the window out of reach. Only a top
+	// level window of the driver has a place of its own on the desktop, and a minimized one is nowhere (Windows
+	// reports it at -32000,-32000)
+	RECT frame;
+	if (_HWnd && _DestroyWindow && !_FullScreen && !IsIconic(_HWnd) && GetWindowRect(_HWnd, &frame))
+	{
+		std::vector<NLMISC::CRect> monitors;
+		getMonitorWorkAreas(monitors);
+		sint32 wantedX = x;
+		sint32 wantedY = y;
+		if (keepWindowOnMonitors(monitors, x, y, (uint32)(frame.right - frame.left), (uint32)(frame.bottom - frame.top)))
+			nlinfo("3D: The window position %d,%d is on no monitor: the window is centered on the primary monitor, at %d,%d", wantedX, wantedY, x, y);
+	}
+
 	_WindowX = x;
 	_WindowY = y;
 	SetWindowPos(_HWnd, NULL, _WindowX, _WindowY, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);

@@ -32,6 +32,7 @@
 
 #include "ais_user_models.h"
 #include "dyn_grp_inline.h"
+#include "ring_scenario_guard.h"
 
 using namespace MULTI_LINE_FORMATER;
 
@@ -117,6 +118,11 @@ void CSpawnBotNpc::processEvent(CCombatInterface::CEvent const& event)
 	++AISStat::BotTotalUpdCtr;
 	++AISStat::BotNpcUpdCtr;
 	
+	// The update raises events of the group (the hp triggers, the events of the fight profile). The
+	// handlers of an event are script, and a script can despawn this bot: the object, and with it
+	// the profile that is being updated, then lives until this function returns (CBot::releaseSpawnObj).
+	NLMISC::CSmartPtr<CSpawnBot> const keptForUpdate(this);
+
 	{
 		H_AUTO(AIHpTrig);
 		// Fix for HP triggers
@@ -128,6 +134,8 @@ void CSpawnBotNpc::processEvent(CCombatInterface::CEvent const& event)
 			if (_OldHpPercentage>=0.f && newHpPercentage!=_OldHpPercentage)
 			{
 				persGrp.hpTriggerCb(_OldHpPercentage, newHpPercentage);
+				if (isDespawned())
+					return;
 			}
 			_OldHpPercentage = newHpPercentage;
 		}
@@ -168,6 +176,8 @@ void CSpawnBotNpc::processEvent(CCombatInterface::CEvent const& event)
 		{
 			H_AUTO(BotNpcUpdateProfile);
 			updateProfile(ticks); // then we can update the current bot profile.
+			if (isDespawned())
+				return;
 		}
 	}
 	else
@@ -514,7 +524,7 @@ void CBotNpc::calcSpawnPos(RYAI_MAP_CRUNCH::CWorldMap const& worldMap)
 	}
 
 	if (!wp.isValid() && !isStuck())
-		nlwarning("Cannot generate a valid position for Npc %s", getFullName().c_str());
+		RYAI_GROUP_WARNING(getOwner(), NLMISC::toString("Cannot generate a valid position for Npc %s", getFullName().c_str()));
 }
 
 CGroupNpc& CBotNpc::grp() const
@@ -665,7 +675,7 @@ bool CBotNpc::spawn()
 {
 	if (!isSheetValid())
 	{
-		nlwarning("spawn() Aborted for bot '%s' due to bad sheet", getFullName().c_str());
+		RYAI_GROUP_WARNING(getOwner(), NLMISC::toString("spawn() Aborted for bot '%s' due to bad sheet", getFullName().c_str()));
 		return false;
 	}
 	
@@ -1224,7 +1234,7 @@ void CBotNpc::sheetChanged()
 		
 		// Delete old bot
 		CMirrors::removeEntity(getSpawnObj()->getEntityId());
-		setSpawn(NULL); // automatic smart pointer deletion
+		releaseSpawnObj();
 		notifyBotDespawn();
 		
 		// Finalize spawn object creation

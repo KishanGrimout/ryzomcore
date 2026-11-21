@@ -4403,8 +4403,14 @@ void CCharacter::fillCharInfo(CHARSYNC::TCharInfo &charInfo) const
 	std::pair<CHARSYNC::TCult, CHARSYNC::TCivilisation> charSyncAll = IShardUnifierEvent::convertAllegiance(allegiance);
 	charInfo.setCult(charSyncAll.first);
 	charInfo.setCivilisation(charSyncAll.second);
-	charInfo.setRespawnPoints(getRespawnPoints().buildRingPoints());
-	charInfo.setNewcomer(isNewbie());
+	// a shard that cannot find every respawn point (a Ring shard) says so, and the shard unifier keeps the ring access it has
+	bool respawnPointsKnown;
+	charInfo.setRespawnPoints(getRespawnPoints().buildRingPoints(respawnPointsKnown));
+	charInfo.setRespawnPointsKnown(respawnPointsKnown);
+	// a shard that cannot tell the newcomer flag says so, and the shard unifier keeps the flag it has
+	bool newcomer = true;
+	charInfo.setNewcomerKnown(findNewbie(newcomer));
+	charInfo.setNewcomer(newcomer);
 }
 
 //---------------------------------------------------
@@ -7847,17 +7853,24 @@ void CCharacter::setHomeMainlandSessionId(TSessionId homeSessionId)
 // check if the character is a newbie by checking the base of the position stack
 bool CCharacter::isNewbie() const
 {
-	// default to newbie in case of position stack error
+	// default to newbie when this shard cannot tell (position stack error, or a continent it does not load)
 	bool newbie = true;
-	if (!PositionStack.empty())
-	{
-		const COfflineEntityState& state = (PositionStack[0].SessionId == sessionId()) ? getState() : PositionStack[0].PosState;
-		CContinent *homeCont= CZoneManager::getInstance().getContinent(state.X, state.Y);
-		if (homeCont != NULL)
-			newbie = (((CONTINENT::TContinent)homeCont->getId()) == CONTINENT::NEWBIELAND) ? 1 : 0;
-	}
-
+	findNewbie(newbie);
 	return newbie;
+}
+
+// the character is a newbie while the base of its position stack is in Newbieland; only a shard that loads the
+// continent of that position can tell, and a Ring shard loads no mainland continent
+bool CCharacter::findNewbie(bool &newbie) const
+{
+	if (PositionStack.empty())
+		return false;
+	const COfflineEntityState& state = (PositionStack[0].SessionId == sessionId()) ? getState() : PositionStack[0].PosState;
+	CContinent *homeCont= CZoneManager::getInstance().getContinent(state.X, state.Y);
+	if (homeCont == NULL)
+		return false;
+	newbie = ((CONTINENT::TContinent)homeCont->getId()) == CONTINENT::NEWBIELAND;
+	return true;
 }
 
 //-----------------------------------------------
@@ -14161,13 +14174,15 @@ void CCharacter::memorize(uint8 memorizationSet, uint8 index, uint16 phraseId, c
 //-----------------------------------------------
 // addLink
 //-----------------------------------------------
-void CCharacter::addLink( CSLinkEffect * effect)
+void CCharacter::addLink( CSLinkEffect * effect, bool newStaticAction)
 {
 	if (!effect)
 		return;
 
-	// set the static action flag
-	staticActionInProgress(true,STATIC_ACT_TYPES::Casting);
+	// set the static action flag. The later links of a phrase join the static action of its first link:
+	// starting another one would cancel it and stop the links it holds.
+	if (newStaticAction)
+		staticActionInProgress(true,STATIC_ACT_TYPES::Casting);
 
 	const uint8 size = (uint8)_SEffectLinks.size();
 
@@ -14220,7 +14235,7 @@ void CCharacter::stopAllLinks(float factorOnSurvivalTime)
 {
 	CEntityBase::stopAllLinks(factorOnSurvivalTime);
 
-	for (uint i = 0; i < 10 ; ++i)
+	for (uint i = 0; i < NB_LINK_SLOT ; ++i)
 	{
 //		ICDBStructNode *node = _PropertyDatabase.getICDBStructNodeFromName( NLMISC::toString( "EXECUTE_PHRASE:LINK:%u", i ) );
 //		if ( node )
@@ -21178,8 +21193,17 @@ void CCharacter::updateBrickFlagsDBEntry()
 void CCharacter::addWearMalus( float m )
 {
 	_WearEquipmentMalus += m;
-//	_PropertyDatabase.setProp( _DataIndexReminder->Modifiers.TotalMalusEquip, (uint32)(_WearEquipmentMalus * 50) );
-	CBankAccessor_PLR::getMODIFIERS().setTOTAL_MALUS_EQUIP(_PropertyDatabase, checkedCast<uint8>(_WearEquipmentMalus * 50) );
+	updateWearMalusDBEntry();
+}
+
+
+//------------------------------------------------------------------------------
+
+void CCharacter::updateWearMalusDBEntry()
+{
+	// The client shows this value as it is, and takes it as a percentage for the cast time, range and costs of its
+	// action previews. It is rounded to the nearest, so that a piece with a sheet value of 0.05 reads 5.
+	CBankAccessor_PLR::getMODIFIERS().setTOTAL_MALUS_EQUIP(_PropertyDatabase, checkedCast<uint8>(_WearEquipmentMalus * 100.0f + 0.5f) );
 }
 
 

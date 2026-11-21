@@ -31,8 +31,11 @@
 #include "continent.h"
 #include "ai_grp.h"
 #include "service_dependencies.h"
+#include "ring_scenario_guard.h"
 
 #include "sheets.h"
+
+#include "game_share/r2_basic_types.h"
 
 class CBot;
 class CGroup;
@@ -186,6 +189,14 @@ public:
 	
 	void initInstance(std::string const& continentName, uint32 instanceNumber);
 	
+	/// The Ring session whose scenario is loaded in this instance, 0 for none. It is set when
+	/// the scenario service sends the scenario, and is what CRingScenarioGuard tests.
+	TSessionId getRingSession() const { return _RingSession; }
+	void setRingSession(TSessionId sessionId);
+	/// The operations of the script machine the scenario of the Ring session ran since the update
+	/// of this instance began (CScenarioWorkScope counts them, update() begins the count again)
+	CRingUpdateBudget &ringUpdateBudget() { return _RingUpdateBudget; }
+
 	/// Main squad family accessor
 	COutpostSquadFamily *getSquadFamily() { return _SquadFamily; }
 
@@ -243,6 +254,10 @@ private:
 	std::string _ContinentName;
 	/// The ai instance number (multi ai system)
 	uint32 _InstanceNumber;
+	/// The Ring session whose scenario is loaded in this instance, 0 for none
+	TSessionId _RingSession;
+	/// What the scripts of that scenario ran since the update of this instance began
+	CRingUpdateBudget _RingUpdateBudget;
 	
 	CAIEntity* tryToGetEntity(char const* str);
 	

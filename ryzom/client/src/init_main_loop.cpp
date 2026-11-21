@@ -661,7 +661,9 @@ void initMainLoop()
 		Scene->setGroupLoadMaxPolygon("Skin", ClientCfg.SkinNbMaxPoly);
 		Scene->setGroupLoadMaxPolygon("Fx", ClientCfg.FxNbMaxPoly);
 		Scene->setMaxSkeletonsInNotCLodForm(ClientCfg.NbMaxSkeletonNotCLod);
-		Scene->enableGPUSkinning(ClientCfg.GPUSkinning);
+		// (with a driver that has no GPU skinning the scene does without it, whatever the configuration says:
+		// the configuration is left as it is, for a driver that has it)
+		Scene->enableGPUSkinning(ClientCfg.GPUSkinning && Driver->supportGPUSkinning());
 		// separate group for mouse/target selection reticle
 		Scene->setGroupLoadMaxPolygon("SelectionFx", 10000);
 		// enable Scene Lighting
@@ -825,6 +827,9 @@ void initMainLoop()
 			Landscape = Scene->createLandscape(newLand);
 			if(Landscape == nullptr)
 				nlerror("initMainLoop : Cannot create a Landscape.");
+
+			// the new landscape has not seen the light of the light cycle yet
+			LightCycleManager.touch();
 
 			if (!ClientCfg.Light)
 			{
@@ -1443,8 +1448,6 @@ void initMainLoop()
 	}*/
 
 	SetMouseCursor ();
-	SetMouseSpeed (ClientCfg.CursorSpeed);
-	SetMouseAcceleration (ClientCfg.CursorAcceleration);
 
 	FPU_CHECKER_ONCE
 
@@ -1703,7 +1706,7 @@ void initHardwareCursor(bool secondCall)
 			if(ClientCfg.SaveConfig)
 			{
 				ClientCfg.writeBool("HardwareCursor", true);
-				ClientCfg.ConfigFile.save ();
+				ClientCfg.saveConfigFile ();
 				ClientCfg.IsInvalidated = true;
 			}
 			// else, only the first time after this patch, open popup to propose hardare cursor mode
@@ -1789,11 +1792,8 @@ void initGPUSkinningConfigUI()
 	CCtrlBaseButton *button = dynamic_cast<CCtrlBaseButton *>(
 		CWidgetManager::getInstance()->getElementFromId(
 			"ui:interface:game_config:content:char:gpu_skinning:c"));
+	// A driver that has no GPU skinning freezes the checkbox. The value of the setting is left as it is in the
+	// configuration, for a driver that has it; the scene is given the setting together with the driver's answer.
 	if (button)
 		button->setFrozen(!supported);
-
-	if (!supported)
-	{
-		ClientCfg.writeBool("GPUSkinning", false);
-	}
 }

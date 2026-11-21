@@ -15,7 +15,7 @@ class JoinSessionCb extends CRingSessionManagerWeb
 		if ($result != 0)
 		{
 			echo "<h1>Error ".htmlspecialchars($result, ENT_QUOTES)." : '".htmlspecialchars($shardAddr, ENT_QUOTES)."' while trying to join a session </h1>";
-			echo '<p><p><a href="web_start.php">Back to menu</a>';
+			echo '<p><p><a href="'.ringStartPage().'">Back to menu</a>';
 		}
 		else
 		{
@@ -25,7 +25,7 @@ class JoinSessionCb extends CRingSessionManagerWeb
 			if (!validShardAddr($shardAddr))
 			{
 				echo "<h1>Error: invalid shard address from session manager</h1>";
-				echo '<p><p><a href="web_start.php">Back to menu</a>';
+				echo '<p><p><a href="'.ringStartPage().'">Back to menu</a>';
 				return;
 			}
 			$cookie=convertCookieForActionHandler($_COOKIE["ryzomId"]);
@@ -99,7 +99,7 @@ function joinSessionFromId( $userId, $domainId, $destSessionId )
 
 //		$charSlot = getCharSlot(); // if ingame (!=15), the RSM will check if this character has the right to connect to the specified session
 //		$charId = ($userId<<4) + $charSlot;
-		echo htmlspecialchars($charId, ENT_QUOTES)." of user ".htmlspecialchars($userId, ENT_QUOTES)." joigning session ".htmlspecialchars($destSessionId, ENT_QUOTES)."<br>";
+		echo htmlspecialchars($charId, ENT_QUOTES)." of user ".htmlspecialchars($userId, ENT_QUOTES)." joining session ".htmlspecialchars($destSessionId, ENT_QUOTES)."<br>";
 		$joinSession->joinSession($charId, $destSessionId, $domainInfo["domain_name"]);
 		
 		// wait the the return message

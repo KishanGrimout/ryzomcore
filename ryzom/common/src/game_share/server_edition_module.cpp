@@ -105,7 +105,6 @@ CVariable<uint32> TimeBeforeAutoCloseAnimationSessionWithNoPlayer("DSS", "TimeBe
 CVariable<std::string>	DefaultCharRingAccess( "DSS", "DefaultCharRingAccess", "Default Access Ring for player eg 'f1:j1:l1:d1:p1:g1:a1:'", "a1", 0, true );
 CVariable<bool>	DontUseSU( "DSS", "DontUseSU", "If 1, allow running a shard with no Shard Unifier Service", false, 0, true );
 
-CVariable<bool> AcceptScenarioWithoutHeader("DSS", "AcceptScenarioWithoutHeader", "AcceptScenarioWithoutHeader", false, 0, true);
 CVariable<bool> MustVerifyRingAccessWhileLoadingAnimation("DSS", "MustVerifyRingAccessWhileLoadingAnimation", "MustVerifyRingAccessWhileLoadingAnimation", false, 0, true);
 CVariable<int> OverrideRoSValue("DSS", "OverrideRoSValue", "OverrideRoSValue", -1, 0, true);
 
@@ -117,6 +116,41 @@ namespace
 	{
 		if (ok) { nlinfo("Ed: %s", msg.c_str()); } else { nlwarning("Ed: %s", msg.c_str()); }
 	}
+
+	// The longest text of a client that goes into a line of the log (a header md5 has 32 characters)
+	const uint32 s_MaxClientTextInLog = 80;
+
+	// A text that a client sent, as it goes into a line of the log: its start, without control characters, so
+	// that it stays one line of a known length
+	static std::string clientTextForLog(const std::string &text)
+	{
+		std::string out;
+		uint32 size = (uint32)std::min((size_t)s_MaxClientTextInLog, text.size());
+		out.reserve(size + 3);
+		for (uint32 i = 0; i < size; ++i)
+		{
+			char c = text[i];
+			out += ((uint8)c < 0x20 || (uint8)c == 0x7f) ? '?' : c;
+		}
+		if (text.size() > size)
+			out += "...";
+		return out;
+	}
+
+	// The largest multi-part message taken from a client, in bytes of the whole message: the size that the head
+	// of the message announces, which is the length of the message the client cuts in parts.
+	// It is derived from what a client sends to this module (the methods of CShareServerEditionItf in
+	// r2_share_itf.xml, and SUCU and requestUpdateRtScenario in onProcessModuleMessage). No message carries more
+	// than one piece of bulk data. That piece is a tree (startScenario, onScenarioUploadAsked, onNodeSetAsked,
+	// onNodeInsertAsked, requestUpdateRtScenario), which the client compresses and which is read up to
+	// CObjectSerializer::MaxCompressedSize, or the body of a user component (SUCU), which is read up to
+	// CUserComponent::MaxUserComponentDataLength, the same size. The other fields are numbers and short texts
+	// (the header of a scenario, ids, names): the allowance for all of them is the longest single text a
+	// stream reads, CObjectSerializer::MaxStringLength.
+	// (A tree that the client cannot compress under MaxCompressedSize goes uncompressed and can be longer than
+	// this: that is far above a scenario within the quotas of this service, and its message is refused.)
+	const uint32 s_MaxMultiPartMsgTrees = 1;
+	const uint32 s_MaxMultiPartMsgSize = s_MaxMultiPartMsgTrees * R2::CObjectSerializer::MaxCompressedSize + R2::CObjectSerializer::MaxStringLength;
 }
 
 namespace R2
@@ -231,6 +265,19 @@ namespace R2
 		bool isLoaded() const;
 		void setLoaded(bool value);
 
+		// The entry position of a session is read from the scenario its authors sent, for each connection and
+		// teleport of its characters. A read that this scenario refuses is counted, and the 1st, 2nd, 4th, 8th...
+		// of the session is logged. Returns false.
+		bool refusePosition(const char *reason)
+		{
+			++RefusedPositions;
+			if ((RefusedPositions & (RefusedPositions - 1)) == 0)
+			{
+				nlwarning("R2Ed: session %u: no entry position is read from the scenario of the session: %s (refusal %u)", SessionId.asInt(), reason, RefusedPositions);
+			}
+			return false;
+		}
+
 	public:
 		NLMISC::CSmartPtr<CScenario> _Scenario;
 		TSessionId SessionId;
@@ -241,11 +288,18 @@ namespace R2
 		// true when the EGS was told that the animation of this session starts (animSessionStarted), for the
 		// start that was asked for last
 		bool AnimationStartAnnounced;
+		// true once the EGS was told of this animation session (animSessionStarted): it keeps its record until it
+		// is told of the end, which is only reported for a session it knows
+		bool AnimationKnownToEgs;
+		// true from the announce createSession makes for a linked animation session that has its scenario when it
+		// is created, to the start of that scenario (startScenario), which then does not announce it again
+		bool AnimationAnnouncedAtCreation;
 		// true when the file of this session could not be read and no copy of it could be kept: the session
 		// is not saved, so that the file stays as it is, until the file is read or is no longer there
 		bool SaveRefused;
 		sint32 InitialX, InitialY;
 		uint8 InitialSeason;
+		uint32 RefusedPositions; // reads of the entry position that the scenario of the session refused
 		std::set<TCharId> CharsToVerify;
 
 
@@ -482,7 +536,8 @@ namespace R2
 
 			std::string getSignature(const std::string& md5, const std::string& key) const;
 
-			bool verifyKey(const std::string& md5, const std::string& signature);
+			// whether a file with this header md5 and signature may be loaded; 'policy' names the policy that decided
+			bool verifyKey(const std::string& md5, const std::string& signature, std::string &policy);
 		public:
 			TKeys _Keys;
 			std::string	_CurrentKey;
@@ -534,7 +589,7 @@ std::string CKeysHolder::getSignature(const std::string& md5, const std::string&
 
 }
 
-bool CKeysHolder::verifyKey(const std::string& md5, const std::string& signature)
+bool CKeysHolder::verifyKey(const std::string& md5, const std::string& signature, std::string &policy)
 {
 
 	std::string key;
@@ -557,15 +612,19 @@ bool CKeysHolder::verifyKey(const std::string& md5, const std::string& signature
 
 	if (found == _Keys.end())
 	{
+		policy = "none (no policy for the key and no DEFAULT)";
 		return false;
 	}
 
+	// the policies are named as the addKeyPolicy command names them
+	policy = found->first.empty() ? std::string("EMPTY") : found->first;
 	switch(found->second.Policy)
 	{
-		case Accept: return true;
-		case Refuse: return false;
+		case Accept: policy += " ACCEPT"; return true;
+		case Refuse: policy += " REFUSE"; return false;
 		case Test:
 			{
+				policy += " TEST";
 				std::string wantedSignature = getSignature(md5, key);
 				return wantedSignature == signature;
 			}
@@ -764,6 +823,8 @@ _Scenario(scenario), SessionId(sessionId), _AiInstance(aiInstanceId),_EditSlotId
 
 	IsAnimationStopped = false;
 	AnimationStartAnnounced = false;
+	AnimationKnownToEgs = false;
+	AnimationAnnouncedAtCreation = false;
 	SaveRefused = false;
 	DateSinceNoPlayer = 0;
 	_LastSaveTime = 0;
@@ -771,6 +832,7 @@ _Scenario(scenario), SessionId(sessionId), _AiInstance(aiInstanceId),_EditSlotId
 	_OwnerCharId = ownerCharId;
 	InitialX = InitialY = 0;
 	InitialSeason = 0;
+	RefusedPositions = 0;
 	_Loaded = false;
 	nldebug("Creating new CEditionSession - ownerCharId=%u, aiInstanceId=%u, sessionId=%u", ownerCharId, aiInstanceId, sessionId.asInt());
 }
@@ -781,6 +843,8 @@ CEditionSession::CEditionSession(RSMGR::TSessionType sessionType, TSessionId ses
 {
 	IsAnimationStopped = false;
 	AnimationStartAnnounced = false;
+	AnimationKnownToEgs = false;
+	AnimationAnnouncedAtCreation = false;
 	SaveRefused = false;
 	DateSinceNoPlayer = 0;
 	_LastSaveTime = 0;
@@ -791,6 +855,7 @@ CEditionSession::CEditionSession(RSMGR::TSessionType sessionType, TSessionId ses
 	InitialX = edit->InitialX;
 	InitialY = edit->InitialY;
 	InitialSeason = edit->InitialSeason;
+	RefusedPositions = 0;
 	_Loaded = edit->_Loaded;
 	nldebug("Creating new CEditionSession - ownerCharId=%u, aiInstanceId=%u, sessionId=%u", _OwnerCharId, _AiInstance, sessionId.asInt());
 }
@@ -991,6 +1056,10 @@ CServerEditionModule::CPioneerInfo::CPioneerInfo()
 	Mode = TCharMode::Invalid;
 	Newcomer = false;
 	WaitingMsg = nullptr;
+	WaitingMsgSize = 0;
+	WaitingMsgReceived = 0;
+	WaitingMsgIsStart = false;
+	WaitingMsgRefused = false;
 }
 
 CServerEditionModule::CPioneerInfo::~CPioneerInfo()
@@ -1100,10 +1169,9 @@ public:
 			{
 				firstLoop = false;
 
-				uint32 fileVersion;
-				fromString(tokens[1], fileVersion);
-
-				if (tokens.size() != 2 || tokens[0] != "Version" || fileVersion != FileVersion)
+				// the first line is "Version", a tab and the version of the file
+				uint32 fileVersion = 0;
+				if (tokens.size() != 2 || tokens[0] != "Version" || !fromString(tokens[1], fileVersion) || fileVersion != FileVersion)
 				{
 					nlwarning("Obsolete File Discard '%s'", fileDescription.FileName.c_str());
 					return;
@@ -1127,7 +1195,10 @@ public:
 				}
 				else
 				{
-					nlstop;
+					// a line that is not a character id, a tab and an access: the line is left out and the others
+					// of the file are read
+					nlwarning("R2Ed: the file '%s' has a line of %u fields, where a character id, a tab and a ring access are expected: the line '%s' is left out",
+						fileDescription.FileName.c_str(), (uint)tokens.size(), clientTextForLog(*first).c_str());
 				}
 
 			}
@@ -1159,20 +1230,25 @@ void CServerEditionModule::init(NLNET::IModuleSocket* gateway, CDynamicMapServic
 	_KeysHolder = new CKeysHolder();
 	_MustUpdateOverrideRingAcess = false;
 
-	// Default dev policy: accept all scenario
+	// Every scenario file and every user component file is accepted, signed or not: the signing key is public in
+	// these sources, so a signature proves nothing, and the scenarios of the first editors (before June 2006) have
+	// none. Saved files still carry a signature. The body of a user component file is Lua that the editor runs; the
+	// files are the user's own, and only a development setting (R2EDLoadDynamicFeatures) shows their load buttons.
+	// An operator who wants the check sets a private key and TEST policies with the resetKeyPolicies, setDefaultKey
+	// and addKeyPolicy commands, as in the example below; scenario and user component files have the same policies.
 	resetKeyPolicies(nullptr);
 	setDefaultKey(nullptr, "DEV");
-	addKeyPolicy(nullptr, "DEFAULT", "EMPTY", "ACCEPT");  //Accept could come from live
-	addKeyPolicy(nullptr, "EMPTY", "EMPTY", AcceptScenarioWithoutHeader.get()?"ACCEPT":"REFUSE"); // Deprecated (scenario older than 22 juin 2006)
-	addKeyPolicy(nullptr, "DEV", "DEV:26289fe9502f4db1fa3229e4fb2d8803", "TEST");
+	addKeyPolicy(nullptr, "DEFAULT", "EMPTY", "ACCEPT");
+	addKeyPolicy(nullptr, "EMPTY", "EMPTY", "ACCEPT");
+	addKeyPolicy(nullptr, "DEV", "DEV:26289fe9502f4db1fa3229e4fb2d8803", "ACCEPT");
 
-	/* eg prod conf(value generated by cat /dev/random > toto; md5sum toto)
+	/* e.g. a shard that accepts only headers signed with its private key (the private value made with cat /dev/random >
+	toto; md5sum toto); only a client that checks the body against the header md5 (CheckR2ScenarioMD5) binds a body to it
 	setDefaultKey(0, "PROD");
 	addKeyPolicy(0, "DEFAULT", "EMPTY", "REFUSE");
-	addKeyPolicy(0, "EMPTY", "EMPTY", "REFUSE"); // Deprecated (scenario older than 22 juin 2006)
-	addKeyPolicy(0, "PROD", "PROD:098085b10aa27157d57587464e3b2390 ", "TEST");
-	addKeyPolicy(0, "DEV", "DEV:26289fe9502f4db1fa3229e4fb2d8803", "TEST"); // accept current dev key
-	addKeyPolicy(0, "DEVOBSOLETE", "DEVOBSOLETE:26289fe9502f4db1fa3229e4fb2d8803", "REFUSE");  // refuse obsolete dev key
+	addKeyPolicy(0, "EMPTY", "EMPTY", "REFUSE"); // no signature: the scenarios before 22 June 2006
+	addKeyPolicy(0, "PROD", "PROD:098085b10aa27157d57587464e3b2390", "TEST");
+	addKeyPolicy(0, "DEV", "DEV:26289fe9502f4db1fa3229e4fb2d8803", "REFUSE"); // the dev key is public: anyone signs with it
 	*/
 
 
@@ -1464,6 +1540,21 @@ void CServerEditionModule::connectChar(TSessionId sessionId, TCharId charId, TUs
 				}
 			}
 
+		}
+	}
+
+	// An override of the ring access that an operator saved for this character (setCharOverrideRingAccess)
+	// takes the place of the access the character has of its own, which is kept for the day the override
+	// is removed.
+	{
+		CPioneerInfo &info = _PioneersInfo[charId];
+		info.RingAccessWithoutOverride = info.RingAccess;
+		TOverrideRingAccess::const_iterator overridden = _OverrideRingAccess.find(charId);
+		if (overridden != _OverrideRingAccess.end())
+		{
+			// in lower case, as the access of the character itself is above: the accesses are compared as texts
+			// (an override saved before the command put it in lower case can have capitals)
+			info.RingAccess = toLowerAscii(overridden->second);
 		}
 	}
 
@@ -1923,11 +2014,36 @@ void CServerEditionModule::onMapConnectionAskedImpl( NLNET::IModuleProxy * clien
 			}
 
 			//(*) Remove animation Session and kill AI Instance
-			if (animationSessionExist)
+			// A test of this session is stopped, and the scenario is back in edition for every editor of the
+			// session: the one that connects, after a client that was lost during the test or as an editor that
+			// joins the others, and those that were in the test, who are told that it ended. (With the mode alone
+			// set back to edition, the animation kept running behind an editor in edition, and the stop of a test
+			// that nobody is in, which looks at the mode, never came.)
+			// The animation found can also be that of the animation session of the owner (getConnectedChars
+			// reaches it through getLinkedSessionId, as the stop would): that one is no test of this session and
+			// goes on, as it does for the stop of a test that nobody is in (onModuleUpdate). (The link is there
+			// for any animation session of the owner on this service: a test of this session that runs beside
+			// one is taken for it here and there, and is left running.)
+			bool testStarting = false;
+			if (animationSessionExist && getLinkedSessionId(sessionId).asInt() == 0)
 			{
-
-			//	stopTest(sessionId);
+				nlinfo("R2Ed: char %u connects to edit session %u while its test runs: the test is stopped", charId, sessionId.asInt());
+				stopTest(sessionId);
+			}
+			else if (animationSessionExist)
+			{
 				scenario->setMode(1);
+			}
+			else if (getAnimationModule()->isSessionStartingOrRunning(sessionId))
+			{
+				// The start of a test was accepted and its animation is not made yet (startScenario schedules
+				// it). The start is not taken back here and the mode of the scenario is left as it is: the test
+				// mode startScenario set, with which the test is stopped when nobody is in the session any more
+				// (unless the owner has an animation session, see above), or edition when a stop was asked for
+				// in the meantime. The character that connects is in edition until it asks for the test, which
+				// puts it in the one that runs.
+				nlinfo("R2Ed: char %u connects to edit session %u while a start of its test is pending: the start is left as it is", charId, sessionId.asInt());
+				testStarting = true;
 			}
 			else
 			{
@@ -1936,7 +2052,7 @@ void CServerEditionModule::onMapConnectionAskedImpl( NLNET::IModuleProxy * clien
 
 
 			editSlotId = session->connectChar(charId, TUserRole::ur_editor);
-			clientConnectBody.Mode = scenario->getMode();
+			clientConnectBody.Mode = testStarting ? 1 : scenario->getMode();
 			clientConnectBody.InitialActIndex = scenario->getInitialActIndex();
 			clientConnectBody.EditSessionLink = TSessionId(0);
 
@@ -2819,9 +2935,10 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, createSession)
 
 	if (args.size() > 2) fromString(args[2], sessionType);
 
-	if (args.size() != 3 || sessionType < 0 || sessionType > 2)
+	// the two types of session this service hosts (CServerEditionModule::createSession refuses the others)
+	if (args.size() != 3 || sessionType < 0 || sessionType > 1)
 	{
-		log.displayNL("3 Parameters needed: ownerCharId sessionId sessionType");
+		log.displayNL("3 Parameters needed: ownerCharId sessionId sessionType (0 for an edition session, 1 for an animation session)");
 		return false;
 	}
 
@@ -2845,6 +2962,16 @@ void CServerEditionModule::createSession(NLNET::IModuleProxy *sender, TCharId ow
 	// sender == NULL <=> test the command
 
 	nldebug("R2Ed: createSession char %u, session %u, %u", ownerCharId, sessionId.asInt(), static_cast<uint32>(type.getValue()) );
+
+	// This service hosts edition and animation sessions only; the shard unifier starts no other (on_startSession).
+	// Another type is not created and not reported as created.
+	if (type.getValue() != RSMGR::TSessionType::st_edit && type.getValue() != RSMGR::TSessionType::st_anim)
+	{
+		nlwarning("R2Ed: createSession: session %u of char %u is of type '%s', which this service does not host: not created",
+		    sessionId.asInt(), ownerCharId, type.toString().c_str());
+		return;
+	}
+
 	// create an aiInstanceId
 
 
@@ -2951,10 +3078,7 @@ void CServerEditionModule::createSession(NLNET::IModuleProxy *sender, TCharId ow
 		}
 
 	}
-	else // outland session are not implemented yet
-	{
-		nlstop;
-	}
+	// (no other type comes here, see the start of the function)
 
 	// send MSG to session manager
 	if (sender)
@@ -2963,19 +3087,6 @@ void CServerEditionModule::createSession(NLNET::IModuleProxy *sender, TCharId ow
 
 		// you need to report the creation to session manager :
 		RSMGR::CRingSessionManagerProxy rsm(_SessionManager);
-
-
-		if (type.getValue() == RSMGR::TSessionType::st_edit)
-		{
-		}
-		else if (type.getValue() == RSMGR::TSessionType::st_anim)
-		{
-		}
-		else
-		{
-			nlstop;
-			return;
-		}
 
 		RSMGR::TRunningSessionInfo sessionInfo;
 		sessionInfo.setInstanceId(aiInstanceId);
@@ -2997,7 +3108,13 @@ void CServerEditionModule::createSession(NLNET::IModuleProxy *sender, TCharId ow
 		}
 		else
 		{
+			// The header is the one a client sent with the start, and the class gives these two no value. Without
+			// a BodyMD5 that is an md5 the key is the one of all zeros; without Rules the scenario is masterless,
+			// as it is with every text but "Mastered" (or the translation of it an older client wrote, see
+			// CScenarioValidator::normalizeRules).
 			TRunningScenarioInfo info;
+			info.getScenarioKey().clear();
+			info.setDMLess(true);
 			TScenarioHeaderSerializer::TValueType::const_iterator first(values.begin()), last(values.end());
 			bool nevraxScenario = false;
 			bool trialAllowed = false;
@@ -3009,8 +3126,8 @@ void CServerEditionModule::createSession(NLNET::IModuleProxy *sender, TCharId ow
 				if (first->first == "BodyMD5" )
 				{
 					CHashKeyMD5 md5;
-					md5.fromString(first->second);
-					info.setScenarioKey(md5);
+					if (md5.fromString(first->second)) { info.setScenarioKey(md5); }
+					else { nlwarning("R2Ed: session %u: the BodyMD5 of the header of the start is no md5, the key of the scenario stays the one of all zeros", sessionId.asInt()); }
 				}
 
 				else if (first->first == "Title" )	{ info.setScenarioTitle(first->second); }
@@ -3024,7 +3141,7 @@ void CServerEditionModule::createSession(NLNET::IModuleProxy *sender, TCharId ow
 					info.setSessionLevel(level);
 				}
 				else if (first->first == "CreateBy" )	{ info.setScenarioAuthorName( first->second); }
-				else if (first->first == "Rules" ) { info.setDMLess( first->second != "Mastered"); }
+				else if (first->first == "Rules" ) { info.setDMLess(CScenarioValidator::normalizeRules(first->second) != "Mastered"); }
 				else if (first->first == "NevraxScenario" && first->second == "1") { nevraxScenario = true; }
 				else if (first->first == "TrialAllowed" && first->second == "1") { trialAllowed = true; }
 				else if (first->first == "MissionTag" && !first->second.empty()) { missionTag = first->second; }
@@ -3036,6 +3153,8 @@ void CServerEditionModule::createSession(NLNET::IModuleProxy *sender, TCharId ow
 				missionTag.clear();
 				trialAllowed = false;
 			}
+			// The session manager records it with the scenario: it lets a trial account in the session only then
+			info.setTrialAllowed(trialAllowed);
 
 
 
@@ -3052,9 +3171,14 @@ void CServerEditionModule::createSession(NLNET::IModuleProxy *sender, TCharId ow
 				getCharInfo(*ownerModule, charId, clientEid, userPriv, extendedPriv);
 			}
 
-			if (!trialAllowed && getIsCharRoS(ownerCharId) && extendedPriv.find("TRIAL") != std::string::npos)
+			if (!trialAllowed && getIsCharRoS(ownerCharId) && hasPrivilegeOfList(extendedPriv, ":TRIAL:"))
 			{
 				nlwarning("ERROR: A client %u(CharId) (RoS) try to launch an animation that is not RoS. That means that the client has not check the RoS Flags or that this user is trying to hack use. So we will close he animation session (%u) so he will be kicked back to edition.", ownerCharId, sessionId.asInt());
+				// The session was made above and the session manager was told that it is created. It is closed as
+				// any session of this service is: the animation it is linked to stops, which sends the editors of
+				// the edition session back to edition, the EGS is told that the two are no longer linked, and the
+				// session manager is told that the session closes. Nothing was announced for it as a running scenario.
+				closeSession(nullptr, sessionId);
 				return;
 			}
 
@@ -3065,6 +3189,12 @@ void CServerEditionModule::createSession(NLNET::IModuleProxy *sender, TCharId ow
 
 				CEditionSession* session = getSession(sessionId);
 				BOMB_IF(!session, "ERROR: session must exist", return);
+				// the start of this animation is announced to the EGS: a failure of its start tells it
+				// (animationSessionStartFailed), and the start of the scenario does not announce it again
+				// (startScenario). Without the EGS there is no announce to count on: the start makes it.
+				session->AnimationStartAnnounced = true;
+				session->AnimationKnownToEgs = true;
+				session->AnimationAnnouncedAtCreation = true;
 				// ie the animator and player that just arrived before the scenario has uploaded
 				CEditionSession::TCurrentChars::const_iterator first(session->getCurrentChars().begin()), last(session->getCurrentChars().end());
 				for (; first != last; ++first)
@@ -3080,7 +3210,6 @@ void CServerEditionModule::createSession(NLNET::IModuleProxy *sender, TCharId ow
 				rsm.scenarioStarted(this, sessionId, info);
 				nldebug("Scenario Started %d %s", sessionId.asInt(), info.getScenarioKey().toString().c_str());
 			}
-
 		}
 
 	}
@@ -3094,7 +3223,7 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, addCharacterInSession)
 {
 	if (args.size() <3  || args.size() > 5)
 	{
-		log.displayNL("addCharacterInSession.addCharacterInSession <sessionId> <clientId> <roleAsString> <[ringAcess]> <[isnewcomer]>");
+		log.displayNL("ServerEditionModule.addCharacterInSession <sessionId> <charId> <role> [<ringAccess> [<isNewcomer>]]");
 		return false;
 	}
 	uint32 id;
@@ -3113,8 +3242,9 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, addCharacterInSession)
 		return false;
 	}
 
+	// the ring access is the fourth argument, with or without the fifth
 	std::string ringAccess;
-	if (args.size() == 4 )
+	if (args.size() >= 4 )
 	{
 		ringAccess = args[3];
 	}
@@ -3274,6 +3404,8 @@ bool CServerEditionModule::closeSessionImpl(TSessionId sessionId,  std::string& 
 	TSessionId animationSessionId = 0;
 	bool isLinkedAnimSession = false;
 	TSessionId linkedSessionId = sessionId;
+	TSessionId unlinkedEditionSessionId = TSessionId(0);
+	TSessionId unlinkedAnimationSessionId = TSessionId(0);
 	// Closing edit session linked to animation close the animation.
 	if (session)
 	{
@@ -3295,7 +3427,8 @@ bool CServerEditionModule::closeSessionImpl(TSessionId sessionId,  std::string& 
 		}
 		if (session->getSessionType() == RSMGR::TSessionType::st_anim)
 		{
-			if (_CharacterControlProxy)
+			// (an animation session that closes before the EGS was told of its start has no record there)
+			if (_CharacterControlProxy && session->AnimationKnownToEgs)
 			{
 				CCharacterControlItfProxy proxy(_CharacterControlProxy);
 				uint32 score;
@@ -3328,11 +3461,11 @@ bool CServerEditionModule::closeSessionImpl(TSessionId sessionId,  std::string& 
 					linkedSessionId = it->second.EditionSessionId;
 				}
 
-				if (it->second.EditionSessionId && _CharacterControlProxy)
-				{
-					CCharacterControlItfProxy proxy(_CharacterControlProxy);
-					proxy.reportUnlinkedSession(this, it->second.EditionSessionId, oldAnimationSession);
-				}
+				// (the EGS is told that the two are no longer linked once the animation has stopped, below: the end
+				// of the scenario is reported for the edition session, and the characters of this one are found
+				// through the link)
+				unlinkedEditionSessionId = it->second.EditionSessionId;
+				unlinkedAnimationSessionId = oldAnimationSession;
 
 			}
 			if (it->second.EditionSessionId == TSessionId(0) && it->second.AnimationSessionId == TSessionId(0))
@@ -3375,6 +3508,12 @@ bool CServerEditionModule::closeSessionImpl(TSessionId sessionId,  std::string& 
 		{
 			stopTest(linkedSessionId);
 		}
+	}
+
+	if (unlinkedEditionSessionId && _CharacterControlProxy)
+	{
+		CCharacterControlItfProxy proxy(_CharacterControlProxy);
+		proxy.reportUnlinkedSession(this, unlinkedEditionSessionId, unlinkedAnimationSessionId);
 	}
 
 
@@ -3648,13 +3787,40 @@ void CServerEditionModule::verifyRingAccess(TSessionId sessionId, TCharId charId
 	{
 		return;
 	}
+	// The check is for a character that is connected to the session. One that left, or that is on its way back in
+	// and has no ring access here yet (connectChar sets it), is left alone: its client reports again when it has
+	// loaded the scenario.
+	TPioneersSessions::const_iterator connected = _PioneersSessions.find(charId);
+	if (connected == _PioneersSessions.end() || connected->second != sessionId) { return; }
+
 	TPionnerInfos::const_iterator found = _PioneersInfo.find(charId);
 
 	if (found != _PioneersInfo.end())
 	{
 		if (! CRingAccess::getInstance().verifyRight(session->RingAccess, found->second.RingAccess))
 		{
-			 resetSession(nullptr, sessionId, false); //TODO kick if invited, reset if owner
+			// what the scenario uses is the text the clients of the session reported; both go into the log as they are
+			// compared, cut to one line (removing the character below frees its entry)
+			const std::string scenarioAccess = clientTextForLog(session->RingAccess);
+			const std::string charAccess = clientTextForLog(found->second.RingAccess);
+			if (charId == session->getOwnerCharId())
+			{
+				// The scenario of the owner's own session is above the owner's ring access: the session is emptied
+				nlwarning("R2Ed: char %u owns session %u and has the ring access '%s', the scenario of the session uses '%s': the session is reset",
+					charId, sessionId.asInt(), charAccess.c_str(), scenarioAccess.c_str());
+				resetSession(nullptr, sessionId, false);
+			}
+			else
+			{
+				// A character that was invited leaves the session, and the scenario stays as it is for the others. Its
+				// client was told why when it reported the scenario (onScenarioRingAccessUpdated), and is told now that
+				// it is disconnected, as a client that is removed from a session is.
+				nlwarning("R2Ed: char %u has the ring access '%s', the scenario of session %u uses '%s': the character is removed from the session",
+					charId, charAccess.c_str(), sessionId.asInt(), scenarioAccess.c_str());
+				std::string msg;
+				bool ok = removeCharacterFromSessionImpl(sessionId, charId, msg);
+				debugInfo(ok, msg);
+			}
 		}
 	}
 }
@@ -3794,7 +3960,7 @@ bool CServerEditionModule::teleportOneCharacterToAnotherImpl(TSessionId sessionI
 	if (session) { scenario = session->getScenario(); }
 	if (!session || !scenario)
 	{
-		msg = toString("Try to teleport a character %u to another character %u but in a session  %u that do not exist", source, dest, session);
+		msg = toString("Try to teleport a character %u to another character %u but in a session  %u that do not exist", source, dest, sessionId.asInt());
 		return false;
 	}
 
@@ -3808,7 +3974,7 @@ bool CServerEditionModule::teleportOneCharacterToAnotherImpl(TSessionId sessionI
 		msg = toString("Try to teleport a character %u %sto another character %u %sin the session  %u",
 			source,  sourceCharOk?"":"that is not present in the current session ",
 			dest,  destCharOk?"":"that is not present in the current session ",
-			session);
+			sessionId.asInt());
 
 		if (srcClient)
 		{
@@ -3846,7 +4012,7 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, teleportOneCharacterToAnother)
 
 	if (args.size() != 3)
 	{
-		log.displayNL("Wrong parameters CServerEditionModule.teleportPioneer <sessionId> <sourceCharId> <destCharId>");
+		log.displayNL("Wrong parameters ServerEditionModule.teleportPioneer <sessionId> <sourceCharId> <destCharId>");
 		return false;
 	}
 
@@ -4033,6 +4199,39 @@ void CServerEditionModule::startScenario(NLNET::IModuleProxy *senderModuleProxy,
 
 	}
 
+	// A trial character (RoS) starts an animation only of a scenario of Nevrax that is open to trial accounts. The
+	// start of another is refused as the checks above refuse an upload, before anything of it is kept or scheduled:
+	// the session stays as it was before the request, and nothing is announced. A start that comes while the
+	// animation of the session starts or runs is not one: it is dropped below, and answered as the start in
+	// progress, whoever sent it.
+	if (ok)
+	{
+		CEditionSession* trialSession = getSessionByCharId(charId);
+		TPioneersSessions::const_iterator trialSessionIt = _PioneersSessions.find(charId);
+		bool animationStartingOrRunning = trialSessionIt != _PioneersSessions.end()
+			&& getAnimationModule()->isSessionStartingOrRunning(trialSessionIt->second);
+		if (trialSession && trialSession->getSessionType() == RSMGR::TSessionType::st_anim && !animationStartingOrRunning
+			&& getIsCharRoS(charId) && hasPrivilegeOfList(extendedPriv, ":TRIAL:"))
+		{
+			bool nevraxScenario = false;
+			bool trialAllowed = false;
+			TScenarioHeaderSerializer::TValueType::const_iterator first(header.Value.begin()), last(header.Value.end());
+			for (; first != last; ++first)
+			{
+				if (first->first == "NevraxScenario" && first->second == "1") { nevraxScenario = true; }
+				else if (first->first == "TrialAllowed" && first->second == "1") { trialAllowed = true; }
+			}
+			if (!nevraxScenario || !trialAllowed)
+			{
+				nlwarning("R2Ed: char %u (RoS, trial account) asked to start an animation of session %u whose scenario is not open to trial accounts: refused",
+				    charId, trialSession->SessionId.asInt());
+				errorReason = "uiR2EDRoSTryMainland";
+				rtData = nullptr;
+				ok = false;
+			}
+		}
+	}
+
 
 	if (ok)
 	{
@@ -4062,7 +4261,6 @@ void CServerEditionModule::startScenario(NLNET::IModuleProxy *senderModuleProxy,
 		}
 
 		scenario->setRtData(rtData);
-		session->AnimationStartAnnounced = false;
 
 
 		TPioneersSessions/*std::map<uint32, uint32>*/::const_iterator sessionIdIt = _PioneersSessions.find(charId);
@@ -4105,22 +4303,35 @@ void CServerEditionModule::startScenario(NLNET::IModuleProxy *senderModuleProxy,
 			body.ScenarioHeader = header;
 
 			getAnimationModule()->scheduleStartSession(body);
-			bool trialAllowed = false;
 			bool nevraxScenario = false;
 			std::string missionTag;
 
-			/*Informs EGS that the animation has started*/
-			if ( getLinkedSessionId(body.SessionId) == TSessionId(0) && session->getSessionType() == RSMGR::TSessionType::st_anim )
+			// The start of a linked animation session whose scenario was there when the session was created was
+			// announced then (createSession), once; any other start is announced below. AnimationStartAnnounced
+			// says whether the EGS was told of this start.
+			const bool announcedAtCreation = session->AnimationAnnouncedAtCreation;
+			session->AnimationAnnouncedAtCreation = false;
+			if (!announcedAtCreation)
+				session->AnimationStartAnnounced = false;
+
+			// Informs EGS that the animation has started: every animation session, the one launched at a terminal
+			// and the one an editor starts live (linked to its edit session; its scenario comes with this start, so
+			// createSession had nothing to announce), unless createSession announced this one
+			if ( session->getSessionType() == RSMGR::TSessionType::st_anim && !announcedAtCreation )
 			{
+				// no key and masterless when the header lacks them, as in createSession
 				TRunningScenarioInfo info;
+				info.getScenarioKey().clear();
+				info.setDMLess(true);
+				bool trialAllowed = false;
 				TScenarioHeaderSerializer::TValueType::const_iterator first(header.Value.begin()), last(header.Value.end());
 				for ( ; first != last; ++first)
 				{
 					if (first->first == "BodyMD5" )
 					{
 						CHashKeyMD5 md5;
-						md5.fromString(first->second);
-						info.setScenarioKey(md5);
+						if (md5.fromString(first->second)) { info.setScenarioKey(md5); }
+						else { nlwarning("R2Ed: session %u: the BodyMD5 of the header of the start is no md5, the key of the scenario stays the one of all zeros", body.SessionId.asInt()); }
 					}
 					else if (first->first == "Title" )	{ info.setScenarioTitle(first->second); }
 					else if (first->first == "ShortDescription" )	{ info.setScenarioDesc(first->second); }
@@ -4133,7 +4344,7 @@ void CServerEditionModule::startScenario(NLNET::IModuleProxy *senderModuleProxy,
 						info.setSessionLevel(level);
 					}
 					else if (first->first == "CreateBy" )	{ info.setScenarioAuthorName( first->second); }
-					else if (first->first == "Rules" ) { info.setDMLess( first->second != "Mastered"); }
+					else if (first->first == "Rules" ) { info.setDMLess(CScenarioValidator::normalizeRules(first->second) != "Mastered"); }
 					else if (first->first == "NevraxScenario" && first->second == "1") { nevraxScenario = true; }
 					else if (first->first == "TrialAllowed" && first->second == "1") { trialAllowed = true; }
 					else if (first->first == "MissionTag" && !first->second.empty()) { missionTag = first->second; }
@@ -4145,22 +4356,11 @@ void CServerEditionModule::startScenario(NLNET::IModuleProxy *senderModuleProxy,
 					missionTag.clear();
 					trialAllowed = false;
 				}
+				// (open to trial accounts as in createSession, and as the start of a trial character is checked above)
+				info.setTrialAllowed(trialAllowed);
 
 
-				bool isCharRoS = getIsCharRoS(charId);
-
-				if  ( isCharRoS )
-				{
-					if (extendedPriv.find("TRIAL") != std::string::npos && !trialAllowed)
-					{
-						errorReason = "uiR2EDRoSTryMainland";
-						ok = false;
-						nlwarning("ERROR: A client %u(CharId) (RoS) try to launch an animation (from the born) that is not RoS. That means that the client has not check the RoS Flags or that this user is trying to hack use. So we will close he animation session (%u) so he will be kicked back to edition.", charId, body.SessionId.asInt());
-					}
-
-				}
-
-
+				// (a trial character's start of a scenario that is not open to trial accounts was refused above)
 				if(ok &&_CharacterControlProxy)
 				{
 					CCharacterControlItfProxy proxy(_CharacterControlProxy);
@@ -4168,6 +4368,7 @@ void CServerEditionModule::startScenario(NLNET::IModuleProxy *senderModuleProxy,
 					CEditionSession* session = getSession(body.SessionId);
 					BOMB_IF(!session, "ERROR: session must exist", return);
 					session->AnimationStartAnnounced = true;
+					session->AnimationKnownToEgs = true;
 					// ie the animator and player that just arrived before the scenario has uploaded
 					CEditionSession::TCurrentChars::const_iterator first(session->getCurrentChars().begin()), last(session->getCurrentChars().end());
 					for (; first != last; ++first)
@@ -4176,7 +4377,7 @@ void CServerEditionModule::startScenario(NLNET::IModuleProxy *senderModuleProxy,
 					}
 				}
 
-				if (_SessionManager)
+				if (ok && _SessionManager)
 				{
 					RSMGR::CRingSessionManagerProxy rsm(_SessionManager);
 					rsm.scenarioStarted(this, body.SessionId, info);
@@ -4281,9 +4482,11 @@ bool CServerEditionModule::getPosition(TSessionId sessionId, double& x, double& 
 
 	} // Map selection (non tp)
 
+	// The scenario is what an author of the session sent: what this needs of it can be absent or of another type
+	CEditionSession* session = getSession(sessionId);
 	CObject* locations = hl->getAttr("Locations");
 
-	BOMB_IF(!locations || !locations->isTable(), "Invalid location.", return false);
+	if (!locations || !locations->isTable()) { return session->refusePosition("it has no table of locations"); }
 
 	uint32 locationId = 0;
 
@@ -4294,10 +4497,10 @@ bool CServerEditionModule::getPosition(TSessionId sessionId, double& x, double& 
 	}
 
 	CObject* acts = hl->getAttr("Acts");
-	BOMB_IF(!acts || !acts->isTable() || actIndex >= acts->getSize(), "Invalid acts.", return false);
+	if (!acts || !acts->isTable() || actIndex >= acts->getSize()) { return session->refusePosition("it has no table of acts, or not the act asked for"); }
 
 	CObject* selectedAct = acts->getValueAtPos(actIndex);
-	BOMB_IF(!selectedAct || !selectedAct->isString("LocationId"), "Invalid act.", return false);
+	if (!selectedAct || !selectedAct->isString("LocationId")) { return session->refusePosition("the act names no location"); }
 	std::string locationInstanceId = selectedAct->toString("LocationId");
 
 	uint32 firstLocationIndex = 0, lastLocationIndex = locations->getSize();
@@ -4313,24 +4516,27 @@ bool CServerEditionModule::getPosition(TSessionId sessionId, double& x, double& 
 
 
 
-	BOMB_IF(locationId >= locations->getSize(), "Invalid location.", return false);
+	if (locationId >= locations->getSize()) { return session->refusePosition("it has no location"); }
 
 
 
 	CObject* firstLocation = locations->getValueAtPos(locationId);
-	BOMB_IF(!firstLocation || !firstLocation->isTable(), "Invalid location.", return false);
+	if (!firstLocation || !firstLocation->isTable()) { return session->refusePosition("the location is no table"); }
 
+	// each of the three is a text or a number; a season that is no season name is the automatic one, and an entry
+	// point that the island does not have is its first one, below
 	CObject* entryPointObj = firstLocation->getAttr("EntryPoint");
 	CObject* islandName = firstLocation->getAttr("IslandName");
 	CObject* seasonObj = firstLocation->getAttr("Season");
-	bool locationInfo = !entryPointObj || !islandName || !seasonObj ||
-		islandName->isString() || !islandName->isString() || !seasonObj->isString();
-	BOMB_IF(!locationInfo, "Invalid Loction infos", return false);
+	if (!entryPointObj || entryPointObj->isTable() || !islandName || islandName->isTable() || !seasonObj || seasonObj->isTable())
+	{
+		return session->refusePosition("the location lacks its island, its entry point or its season");
+	}
 
 	CScenarioEntryPoints& epManager = CScenarioEntryPoints::getInstance();
 
 	CScenarioEntryPoints::CCompleteIsland * island = epManager.getIslandFromId(islandName->toString());
-	BOMB_IF(!island, NLMISC::toString("Session %u No Island '%s'.", sessionId.asInt(), islandName->toString().c_str()), return false);
+	if (!island) { return session->refusePosition("the island of the location is not known"); }
 
 	CScenarioEntryPoints::CShortEntryPoint *entryPoint = epManager.getEntryPointFromIds(islandName->toString(), entryPointObj->toString());
 
@@ -4339,7 +4545,7 @@ bool CServerEditionModule::getPosition(TSessionId sessionId, double& x, double& 
 		entryPoint = epManager.getEntryPointFromIds(islandName->toString(), island->EntryPoints[0].Location); //Evil Hack must be removed
 	}
 
-	BOMB_IF(!entryPoint, NLMISC::toString("Session %u: No EntryPoint '%s' '%s'.", sessionId.asInt(), islandName->toString().c_str(), entryPointObj->toString().c_str()), return false);
+	if (!entryPoint) { return session->refusePosition("the island of the location has no entry point"); }
 
 	x = entryPoint->X;
 	y = entryPoint->Y;
@@ -4436,7 +4642,25 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, listConnectedPioneers)
 {
 	if (args.size() != 0) return false;
 
-
+	// The characters whose client edition module is connected to this service, with the session they are in.
+	// A character is listed here before listPioneers has it: its module is up, and it is connected to its session
+	// once the backup service and the EGS are there (tryCharConnection).
+	typedef NLMISC::CTwinMap<TCharId, NLNET::TModuleProxyPtr>::TAToBMap TClientModules;
+	const TClientModules &clients = _ClientsEditionModule.getAToBMap();
+	log.displayNL("%u chars have a client edition module connected", (uint)clients.size());
+	TClientModules::const_iterator first(clients.begin()), last(clients.end());
+	for ( ; first != last ; ++first)
+	{
+		TPioneersSessions::const_iterator session = _PioneersSessions.find(first->first);
+		if (session != _PioneersSessions.end())
+		{
+			log.displayNL("Chars: %u, module '%s', Session: %u", first->first, first->second->getModuleName().c_str(), session->second.asInt());
+		}
+		else
+		{
+			log.displayNL("Chars: %u, module '%s', not connected to a session", first->first, first->second->getModuleName().c_str());
+		}
+	}
 	return true;
 }
 
@@ -4812,6 +5036,13 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, setCharMode)
 	fromString(args[0], charId);
 	TCharMode charMode(args[1]);
 
+	// the modes are named as the logs name them (TCharMode::toString); another text gives no mode
+	if (charMode == TCharMode::Invalid)
+	{
+		log.displayNL("'%s' is no mode: the modes are Player, Tester, Editer and Dm", args[1].c_str());
+		return false;
+	}
+
 
 	const NLNET::TModuleProxyPtr* clientEditionProxyPtr = getClientProxyPtr(charId);
 
@@ -4831,23 +5062,27 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, setCharRingAccess)
 {
 	if (args.size() != 2)
 	{
-		log.displayNL("wrong usage ServerEditionModule.setCharRingAccess <charId> <RingAccess>");
+		log.displayNL("wrong usage ServerEditionModule.setCharRingAccess <charId> <ringAccess> (the character must be connected to this Ring shard)");
 		return false;
 	}
 
 	TUserId charId;
 	fromString(args[0], charId);
-	std::string newRingAccess = args[1];
+	// in lower case, as connectChar has the access of a character: the accesses are compared as texts
+	std::string newRingAccess = toLowerAscii(args[1]);
 
 	TPionnerInfos::iterator found( _PioneersInfo.find(charId) );
 
 	if ( found == _PioneersInfo.end())
 	{
-		log.displayNL("Char not found");
+		log.displayNL("The character %u is not connected to this Ring shard: the ring access is known here only while the character is in the editor or in a session", charId);
 		return false;
 	}
 
+	// This is the access the character has of its own from now on: it is the one the character gets back when
+	// an override of its ring access is removed (removeCharOverrideRingAccess)
 	found->second.RingAccess =  newRingAccess;
+	found->second.RingAccessWithoutOverride = newRingAccess;
 
 	const NLNET::TModuleProxyPtr* clientEditionProxyPtr = getClientProxyPtr(charId);
 
@@ -4860,7 +5095,16 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, setCharRingAccess)
 
 	CShareClientEditionItfProxy proxy(*clientEditionProxyPtr);
 	proxy.onRingAccessUpdated(this, newRingAccess);
-	log.displayNL("Ring Access changed to '%s' for user %u", newRingAccess.c_str(),charId);
+	log.displayNL("Ring Access changed to '%s' for character %u", newRingAccess.c_str(),charId);
+
+	// An override of the character stays saved, and is listed, but is not what the character has now: the
+	// last command wins until the character connects again, when the override is applied anew
+	TOverrideRingAccess::const_iterator overridden = _OverrideRingAccess.find(charId);
+	if (overridden != _OverrideRingAccess.end())
+	{
+		log.displayNL("The char %u has the overridden ring access '%s' (setCharOverrideRingAccess), which is not in effect any more: it is applied again when the character connects next. To keep '%s' beyond that, remove the override (removeCharOverrideRingAccess).",
+		    charId, overridden->second.c_str(), newRingAccess.c_str());
+	}
 	return true;
 }
 
@@ -4868,7 +5112,7 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, displayCharRingAccess)
 {
 	if (args.size() != 1)
 	{
-		log.displayNL("wrong usage ServerEditionModule.displayCharRingAccess <charId>");
+		log.displayNL("wrong usage ServerEditionModule.displayCharRingAccess <charId> (the character must be connected to this Ring shard)");
 		return false;
 	}
 
@@ -4879,7 +5123,7 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, displayCharRingAccess)
 
 	if ( found == _PioneersInfo.end())
 	{
-		log.displayNL("Char not found");
+		log.displayNL("The character %u is not connected to this Ring shard: the ring access is known here only while the character is in the editor or in a session", charId);
 		return false;
 	}
 
@@ -5219,7 +5463,7 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, wakeUpSession)
 {
 	if (args.size() != 2)
 	{
-		log.displayNL("Wrong parameters: 1 parameter needed: the Session to hibernate");
+		log.displayNL("Wrong parameters: 2 parameters needed: the session to wake up and the character that owns it");
 		return false;
 	}
 
@@ -5239,7 +5483,7 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, listCharOverrideRingAccess)
 
 	if (args.size() != 0)
 	{
-		log.displayNL("Wrong parameters");
+		log.displayNL("Wrong parameters ServerEditionModule.listCharOverrideRingAccess (no parameter)");
 		return false;
 	}
 
@@ -5258,7 +5502,7 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, displayCharOverrideRingAccess)
 
 	if (args.size() != 1)
 	{
-		log.displayNL("Wrong parameters CServerEditionModule.displayCharOverrideRingAccess <charId>");
+		log.displayNL("Wrong parameters ServerEditionModule.displayCharOverrideRingAccess <charId>");
 		return false;
 	}
 
@@ -5284,14 +5528,15 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, setCharOverrideRingAccess)
 
 	if (args.size() != 2)
 	{
-		log.displayNL("Wrong parameters CServerEditionModule.removeCharOverrideRingAccess <charId> <newValue>");
+		log.displayNL("Wrong parameters ServerEditionModule.setCharOverrideRingAccess <charId> <ringAccess>");
 		return false;
 	}
 
 	TCharId charId;
 	fromString(args[0], charId);
 
-	std::string newRingAccess(args[1]);
+	// in lower case, as connectChar has the access of a character: the accesses are compared as texts
+	std::string newRingAccess(toLowerAscii(args[1]));
 
 	{
 		TOverrideRingAccess::iterator found = _OverrideRingAccess.find(charId);
@@ -5335,7 +5580,7 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, removeCharOverrideRingAccess)
 
 	if (args.size() != 1)
 	{
-		log.displayNL("Wrong parameters CServerEditionModule.removeCharOverrideRingAccess <charId>");
+		log.displayNL("Wrong parameters ServerEditionModule.removeCharOverrideRingAccess <charId>");
 		return false;
 	}
 
@@ -5348,6 +5593,17 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, removeCharOverrideRingAccess)
 		log.displayNL("The Overridden ring access charId %u, access='%s' has been removed", found->first, found->second.c_str());
 		_OverrideRingAccess.erase(found);
 
+		// A character that is connected gets back the access it has of its own, and its client is told, as
+		// setCharOverrideRingAccess tells it of the access it sets.
+		TPionnerInfos::iterator info(_PioneersInfo.find(charId));
+		const NLNET::TModuleProxyPtr *clientEditionProxyPtr = getClientProxyPtr(charId);
+		if (info != _PioneersInfo.end() && clientEditionProxyPtr)
+		{
+			info->second.RingAccess = info->second.RingAccessWithoutOverride;
+			CShareClientEditionItfProxy proxy(*clientEditionProxyPtr);
+			proxy.onRingAccessUpdated(this, info->second.RingAccess);
+			log.displayNL("The char %u is connected: its ring access is '%s' again", charId, info->second.RingAccess.c_str());
+		}
 	}
 	else
 	{
@@ -5686,6 +5942,12 @@ bool CServerEditionModule::hibernateSessionImpl  (TSessionId sessionId, std::str
 
 
 	TSessions::iterator found = _Sessions.find(sessionId);
+
+	if (found == _Sessions.end())
+	{
+		msg = NLMISC::toString("Try to hibernate a non existing session %u", sessionId.asInt());
+		return false;
+	}
 
 	CEditionSession* session = found->second;
 	nlassert(session);
@@ -6315,7 +6577,7 @@ void CServerEditionModule::saveScenarioFile(NLNET::IModuleProxy *sender, const s
 	{
 		volatile static bool override = false;
 
- 		if (value[i].first == "NevraxScenario" && value[i].second == "1" && userPriv.find("DEV") == std::string::npos && !override)
+		if (value[i].first == "NevraxScenario" && value[i].second == "1" && !hasPrivilegeOfList(userPriv, ":DEV:") && !override)
 		{
 			nlwarning("The client %u(CharId) try to save a scenario that is RoSOnly so it means that the gui has let the user the possibility to try or that the user is trying to hack us", charId);
 			ok = false;
@@ -6347,7 +6609,15 @@ void CServerEditionModule::loadScenarioFile(NLNET::IModuleProxy *senderModulePro
 
 	if (! checkSecurityInfo(senderModuleProxy, charId, clientEid, userPriv, extendedPriv) ) { return; }
 
-	bool ok = _KeysHolder->verifyKey(md5, signature);
+	std::string policy;
+	bool ok = _KeysHolder->verifyKey(md5, signature, policy);
+	if (!ok)
+	{
+		// the file stays on the client: the service knows it by the md5 and the signature of its header, which
+		// are texts of the client
+		nlinfo("R2Ed: char %u may not load a scenario file (header md5 '%s', signature '%s'): refused by the key policy %s",
+		    charId, clientTextForLog(md5).c_str(), clientTextForLog(signature).c_str(), policy.c_str());
+	}
 	CShareClientEditionItfProxy client(senderModuleProxy);
 	client.loadScenarioFileAccepted(this, md5, ok);
 }
@@ -6380,7 +6650,13 @@ void CServerEditionModule::loadUserComponentFile(NLNET::IModuleProxy *senderModu
 
 	if (! checkSecurityInfo(senderModuleProxy, charId, clientEid, userPriv, extendedPriv) ) { return; }
 
-	bool ok = _KeysHolder->verifyKey(md5, signature);
+	std::string policy;
+	bool ok = _KeysHolder->verifyKey(md5, signature, policy);
+	if (!ok)
+	{
+		nlinfo("R2Ed: char %u may not load a user component file (header md5 '%s', signature '%s'): refused by the key policy %s",
+		    charId, clientTextForLog(md5).c_str(), clientTextForLog(signature).c_str(), policy.c_str());
+	}
 	CShareClientEditionItfProxy client(senderModuleProxy);
 	client.loadUserComponentFileAccepted(this, md5, ok);
 }
@@ -6399,7 +6675,7 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, resetKeyPolicies)
 
 	if (args.size() != 0)
 	{
-		log.displayNL("Wrong parameters CServerEditionModule.resetKeyPolicies");
+		log.displayNL("Wrong parameters ServerEditionModule.resetKeyPolicies");
 		return false;
 	}
 	resetKeyPolicies(nullptr);
@@ -6420,7 +6696,7 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, setDefaultKey)
 
 	if (args.size() != 1)
 	{
-		log.displayNL("Wrong parameters CServerEditionModule.setDefaultKey <defaultKey>");
+		log.displayNL("Wrong parameters ServerEditionModule.setDefaultKey <defaultKey>");
 		return false;
 	}
 	setDefaultKey(nullptr, args[0]);
@@ -6470,7 +6746,7 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, addKeyPolicy)
 
 	if (args.size() != 3)
 	{
-		log.displayNL("Wrong parameters CServerEditionModule.addKeyPolicy <key|EMPTY|DEFAULT> <privatekey|EMPTY> <ACCEPT|REFUSE|TEST>");
+		log.displayNL("Wrong parameters ServerEditionModule.addKeyPolicy <key|EMPTY|DEFAULT> <privatekey|EMPTY> <ACCEPT|REFUSE|TEST>");
 		return false;
 	}
 	addKeyPolicy(nullptr, args[0], args[1], args[2]);
@@ -6498,7 +6774,7 @@ NLMISC_CLASS_COMMAND_IMPL(CServerEditionModule, setSessionStartParams)
 
 	if (args.size() != 5)
 	{
-		log.displayNL("Wrong parameters CServerEditionModule.setSessionStartParams charId, sessionId, initialIslandLocation, initialEntryPoint, initialSeason");
+		log.displayNL("Wrong parameters ServerEditionModule.setSessionStartParams charId, sessionId, initialIslandLocation, initialEntryPoint, initialSeason");
 		return false;
 	}
 
@@ -6778,10 +7054,23 @@ void CServerEditionModule::multiPartMsgHead(NLNET::IModuleProxy *sbs, uint32 cha
 		info->WaitingMsg = nullptr;
 	}
 
+	// What the head announces is kept for the parts that follow. The size is the length in bytes of the whole
+	// message, which the client cuts in parts; "RSS2" is the start of a scenario (startScenario).
+	info->WaitingMsgSize = size;
+	info->WaitingMsgReceived = 0;
+	info->WaitingMsgName = clientTextForLog(msgName);
+	info->WaitingMsgIsStart = msgName == "RSS2";
+	info->WaitingMsgRefused = false;
+
+	if (size > s_MaxMultiPartMsgSize)
+	{
+		nlwarning("R2Ed: char %u announced the multi-part message '%s' of %u bytes in %u parts, the largest message taken is %u bytes: the message is refused",
+			charId, info->WaitingMsgName.c_str(), size, nbPacket, s_MaxMultiPartMsgSize);
+		refuseMultiPartMsg(charId, *info);
+		return;
+	}
+
 	info->WaitingMsg = new NLNET::CMessage(); //Message name is directly in the data
-	//info->WaitingMsgCurrentSize = 0;
-	//info->WaitingMsgSize = size;
-	//info->WaitingMsgName = msgName;
 
 	const NLNET::TModuleProxyPtr* clientEditionProxyPtr = getClientProxyPtr(charId);
 	if (clientEditionProxyPtr)
@@ -6793,6 +7082,28 @@ void CServerEditionModule::multiPartMsgHead(NLNET::IModuleProxy *sbs, uint32 cha
 }
 
 
+void CServerEditionModule::refuseMultiPartMsg(TCharId charId, CPioneerInfo &info)
+{
+	delete info.WaitingMsg;
+	info.WaitingMsg = nullptr;
+	info.WaitingMsgRefused = true;
+
+	// The clients of a session wait for the answer to the start of a scenario, the one that sent it and the others
+	// that were told that it is being sent. A start that is not taken is answered as startScenario answers a
+	// scenario that is too large, so that they leave the wait and ask to be connected again. It is the answer
+	// to a request of an author, like the start itself.
+	if (info.WaitingMsgIsStart)
+	{
+		const NLNET::TModuleProxyPtr *clientEditionProxyPtr = getClientProxyPtr(charId);
+		if (clientEditionProxyPtr && isAuthor(charId, "startScenario"))
+		{
+			CMessage message;
+			replyToAll(*clientEditionProxyPtr, CShareClientEditionItfProxy::buildMessageFor_startScenario(message, false, 0, "uiR2EDTooManyElmements"));
+		}
+	}
+}
+
+
 void CServerEditionModule::multiPartMsgBody(NLNET::IModuleProxy *sbs, uint32 charId, uint32 partId, const std::vector<uint8> &data)
 {
 	nldebug("Received a multi-part message from %u (Body, part=%u, size=%u)", charId, partId, data.size());
@@ -6800,10 +7111,38 @@ void CServerEditionModule::multiPartMsgBody(NLNET::IModuleProxy *sbs, uint32 cha
 	CPioneerInfo* info = getPioneerInfo(charId);
 	if (!info) { nlwarning("Error: received a multipartMsgHead from a unknown char %u", charId); return;}
 
+	// the parts of a message that was refused are dropped: the refusal was logged once
+	if (info->WaitingMsgRefused) { return; }
+
 	if (!info->WaitingMsg) { nlwarning("Error: Char %u was ask to receive a multi-part message  part but the first part seems to have been lost.", charId) ;return;	}
 
+	// A part carries bytes of the message (the client cuts a message in parts of 512 bytes, and the last one has
+	// what is left). A part without any has nothing to add, and no first byte to take the address of.
+	if (data.empty())
+	{
+		nlwarning("R2Ed: char %u sent part %u of a multi-part message with %u bytes, the part is left out", charId, partId, (uint)data.size());
+		return;
+	}
+
+	// The parts of a message add up to the size its head announced, which was checked. A message that goes
+	// beyond it is given up: what was received of it is freed, and the parts that still come are dropped.
+	if (data.size() > info->WaitingMsgSize - info->WaitingMsgReceived)
+	{
+		nlwarning("R2Ed: char %u sent the multi-part message '%s' with more than the %u bytes its head announced (%u bytes received, then part %u of %u bytes): the message is given up",
+			charId, info->WaitingMsgName.c_str(), info->WaitingMsgSize, info->WaitingMsgReceived, partId, (uint)data.size());
+		refuseMultiPartMsg(charId, *info);
+		// the client was told of the head and of the parts so far: it is told that the message is over
+		const NLNET::TModuleProxyPtr* givenUpClientProxyPtr = getClientProxyPtr(charId);
+		if (givenUpClientProxyPtr)
+		{
+			CShareClientEditionItfProxy proxy( *givenUpClientProxyPtr );
+			proxy.multiPartMsgFoot(this);
+		}
+		return;
+	}
+
 	info->WaitingMsg->serialBuffer(const_cast<uint8*>(&data[0]), (uint)data.size());
-	//info->WaitingMsgCurrentSize += data.size();
+	info->WaitingMsgReceived += (uint32)data.size();
 
 	const NLNET::TModuleProxyPtr* clientEditionProxyPtr = getClientProxyPtr(charId);
 	if (clientEditionProxyPtr)
@@ -6822,26 +7161,71 @@ void CServerEditionModule::multiPartMsgFoot(NLNET::IModuleProxy *sbs, uint32 cha
 	CPioneerInfo* info = getPioneerInfo(charId);
 	if (!info) { nlwarning("Error: received a multipartMsgHead from a unknown char %u", charId); return;}
 
+	// the end of a message that was refused: nothing of it is kept, the next message starts with its head
+	if (info->WaitingMsgRefused)
+	{
+		info->WaitingMsgRefused = false;
+		return;
+	}
+
 	if (!info->WaitingMsg) { nlwarning("Error: Char %u was ask to receive a multi-part message end but the first part seems to have been lost.", charId) ;return;	}
 
-
-	info->WaitingMsg->invert();
-
 	const NLNET::TModuleProxyPtr* clientEditionProxyPtr = getClientProxyPtr(charId);
+
+	// A message is handed on when it is whole: all the bytes its head announced, and at least one. What a
+	// client ends before that is refused like a message that goes beyond its size.
+	if (info->WaitingMsgReceived == 0 || info->WaitingMsgReceived != info->WaitingMsgSize)
+	{
+		nlwarning("R2Ed: char %u ended the multi-part message '%s' with %u of the %u bytes its head announced: the message is refused",
+			charId, info->WaitingMsgName.c_str(), info->WaitingMsgReceived, info->WaitingMsgSize);
+		refuseMultiPartMsg(charId, *info);
+		// this is the end of the refused message: the next one starts with its head
+		info->WaitingMsgRefused = false;
+		if (clientEditionProxyPtr)
+		{
+			CShareClientEditionItfProxy proxy( *clientEditionProxyPtr);
+			proxy.multiPartMsgFoot(this);
+		}
+		return;
+	}
+
+	// The message leaves the entry of the character before it is read: whatever happens below (its header can
+	// be one no message has, and the read throws), nothing of it stays, and the entry is not used again (what
+	// the message asks for can remove the character).
+	CUniquePtr<NLNET::CMessage> waitingMsg(info->WaitingMsg);
+	info->WaitingMsg = nullptr;
+
+	try
+	{
+		waitingMsg->invert();
+	}
+	catch (const NLMISC::EStream &e)
+	{
+		nlwarning("R2Ed: char %u ended the multi-part message '%s' of %u bytes with a header that cannot be read (%s): the message is refused",
+			charId, info->WaitingMsgName.c_str(), info->WaitingMsgSize, e.what());
+		refuseMultiPartMsg(charId, *info);
+		info->WaitingMsgRefused = false;
+		if (clientEditionProxyPtr)
+		{
+			CShareClientEditionItfProxy proxy( *clientEditionProxyPtr);
+			proxy.multiPartMsgFoot(this);
+		}
+		return;
+	}
+	info = nullptr;
+
 	if (clientEditionProxyPtr)
 	{
-		CShareClientEditionItfProxy proxy( *clientEditionProxyPtr);
+		// (a copy: the pointer is into the list of the clients)
+		NLNET::TModuleProxyPtr clientEditionProxy = *clientEditionProxyPtr;
+		CShareClientEditionItfProxy proxy(clientEditionProxy);
 		proxy.multiPartMsgFoot(this);
-		onReceiveModuleMessage(*clientEditionProxyPtr, *info->WaitingMsg);
+		onReceiveModuleMessage(clientEditionProxy, *waitingMsg);
 	}
 	else
 	{
 		nlwarning("Error: Char %u was ask to receive the last part of  a multi-part message  part but the player seem to not be connected.", charId) ;
 	}
-
-	delete info->WaitingMsg;
-	info->WaitingMsg = nullptr;
-
 }
 // Simulate the dss
 void CServerEditionModule::forwardToDss(NLNET::IModuleProxy *senderModuleProxy, uint32 charId, const NLNET::CMessage& msg)

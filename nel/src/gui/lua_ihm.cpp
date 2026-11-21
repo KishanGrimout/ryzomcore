@@ -1628,7 +1628,8 @@ namespace NLGUI
 		ls.newTable();
 		for(uint k = 0; k < files.size(); ++k)
 		{
-			ls.push(k);
+			// keys from 1, the start of a Lua sequence: # and table.sort see only the sequence
+			ls.push(k + 1);
 			ls.push(files[k]);
 			ls.setTable(-3);
 		}
@@ -1775,8 +1776,11 @@ namespace NLGUI
 					}
 					return;
 				}
+			case CReflectedProperty::LuaMethod:
+				// a method of the element: a script that assigns to its name gets the error, with its own call stack
+				throw ELuaIHMException("Trying to set a value to '%s', which is a method of the UI element", property.Name.c_str());
 			default:
-				nlstop;
+				throw ELuaIHMException("Trying to set a value to UI property '%s', whose type cannot be set from Lua", property.Name.c_str());
 		}
 	}
 

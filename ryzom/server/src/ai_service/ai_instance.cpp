@@ -255,6 +255,19 @@ std::string CAIInstance::getManagerIndexString(CManager const* manager) const
 	return getIndexString()+NLMISC::toString(":m%u", manager->getChildIndex());
 }
 
+void CAIInstance::setRingSession(TSessionId sessionId)
+{
+	if (_RingSession.asInt() != 0 && _RingSession != sessionId)
+	{
+		// The edition session and the animation session of one owner have one instance, and the scenario
+		// of the one is unloaded when the other goes live: the instance is then of the session that
+		// goes live. This is the usual course, and is only noted.
+		nlinfo("RING: AI instance %u goes from the scenario of session %u to the scenario of session %u",
+		    _InstanceNumber, _RingSession.asInt(), sessionId.asInt());
+	}
+	_RingSession = sessionId;
+}
+
 void CAIInstance::initInstance(string const& continentName, uint32 instanceNumber)
 {
 	_ContinentName = continentName;
@@ -418,6 +431,11 @@ std::string const& CAIInstance::findMissionName(uint32 alias)
 
 void CAIInstance::update()
 {
+	// The scripts of the scenario of a Ring session have a number of operations from one update of
+	// the instance to the next: what they run in this update, and for the messages and the tasks
+	// that come before the next one
+	_RingUpdateBudget.reset();
+
 	// Call the player manager's updates
 	{
 		H_AUTO(PlayerMgrUpdate)

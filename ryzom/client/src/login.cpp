@@ -471,6 +471,9 @@ void loginMainLoop()
 		// Display
 		Driver->swapBuffers();
 
+		// This screen needs no more frames than a display shows
+		limitOutgameFrameRate();
+
 //		sint32 screen = NLGUI::CDBManager::getInstance()->getDbProp("UI:VARIABLES:SCREEN")->getValue32();
 		if (LoginSM.getCurrentState() == CLoginStateMachine::st_check_patch)
 //		if (screen == UI_VARIABLES_SCREEN_CHECKING) // If we are in checking mode
@@ -963,8 +966,6 @@ bool login()
 	Driver->showCursor (false);
 	SetMouseFreeLook ();
 	SetMouseCursor (false);
-	SetMouseSpeed (ClientCfg.CursorSpeed);
-	SetMouseAcceleration (ClientCfg.CursorAcceleration);
 	SetMousePosFirstTime = true;
 	InitMouseWithCursor (ClientCfg.HardwareCursor && !StereoDisplayAttached);
 
@@ -1967,9 +1968,13 @@ class CAHInitResLod : public IActionHandler
 		// If the client is in windowed mode, still in windowed mode and do not change anything
 		if (ClientCfg.Windowed)
 			CurrentMode = 0;
-		// If we have not found the mode so it can be an error or machine change, so propose the first available
+		// The configured mode is not in the list (a mode the list leaves out, another machine): it is listed
+		// as it is, so that leaving this screen keeps the configuration unless the player picks another mode
 		else if (CurrentMode == -1)
+		{
+			StringModeList.insert(StringModeList.begin() + 1, toString(ClientCfg.Width) + " x " + toString(ClientCfg.Height));
 			CurrentMode = 1;
+		}
 		// We inserted 'Windowed' as first mode, so index needs to move too
 		else
 			++CurrentMode;
@@ -2136,6 +2141,13 @@ class CAHUninitResLod : public IActionHandler
 		// If the mode requested is a windowed mode do nothnig
 		if (CurrentMode == 0)
 		{
+			if (!ClientCfg.Windowed)
+			{
+				// leaving fullscreen: the size of the screen is no size for a window
+				getWindowSizeLeavingFullscreen(ClientCfg.Width, ClientCfg.Height);
+				ClientCfg.writeInt("Width", ClientCfg.Width);
+				ClientCfg.writeInt("Height", ClientCfg.Height);
+			}
 			ClientCfg.Windowed = true;
 			ClientCfg.writeBool("FullScreen", false);
 		}
@@ -2180,7 +2192,7 @@ class CAHUninitResLod : public IActionHandler
 
 		// **** Save the config
 		if (ClientCfg.SaveConfig)
-			ClientCfg.ConfigFile.save ();
+			ClientCfg.saveConfigFile ();
 		ClientCfg.IsInvalidated = true;
 	}
 };

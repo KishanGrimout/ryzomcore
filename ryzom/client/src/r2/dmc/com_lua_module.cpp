@@ -1642,8 +1642,10 @@ sint CComLuaModule::luaLoadUserComponent(lua_State* state)
 	nlassert(this2);
 	std::string filename( lua_tostring(state, 1) );
 
-	this2->loadUserComponent(filename);
-	return 0;
+	// true: the load waits for the answer of the scenario service, and ends in r2.loadUserComponentCallback
+	// or r2.onUserComponentLoadEnded. false: the file is not loaded, and the author has been told why.
+	lua_pushboolean(state, this2->loadUserComponent(filename) ? 1 : 0);
+	return 1;
 }
 
 
@@ -2654,7 +2656,16 @@ sint CComLuaModule::luaGetFileHeader(lua_State* state)
 	CClientEditionModule::TScenarioHeader header;
 
 	R2::CScenarioValidator sv;
-	sv.setScenarioToLoad(scenarioName, header, md5, signature, false);
+	bool read = sv.setScenarioToLoad(scenarioName, header, md5, signature, false);
+	// a header without Rules (or no header): those of the body, as the launch at a Ring terminal takes them
+	bool hasRules = !read;
+	for (CClientEditionModule::TScenarioHeader::const_iterator it(header.begin()); it != header.end(); ++it)
+	{
+		if (it->first == "Rules")
+			hasRules = true;
+	}
+	if (!hasRules)
+		header.push_back(std::make_pair(std::string("Rules"), sv.getRulesOfBody()));
 
 	lua_newtable(state);
 
@@ -2760,8 +2771,8 @@ sint CComLuaModule::luaHasCharacterSameCharacterIdMd5(lua_State* state)
 
 sint CComLuaModule::luaGetScenarioSavePath(lua_State* state)
 {
-	CComLuaModule* this2 = getInstance(state);
-	nlassert(this2);
+	// (no instance of the module is used: the window of the Ring terminal calls this as well, without an
+	// editor, see CSessionBrowserImpl::luaGetScenarioSavePath)
 	sint args = lua_gettop(state);
 	CHECK_LUA_ARG_COUNT(0, "luaGetScenarioSavePath");
 

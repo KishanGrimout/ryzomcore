@@ -1006,6 +1006,19 @@
 
 		}
 
+		function closeAnimSessions($charId)
+		{
+			$msg = new CMessage;
+			$msg->setName("CLANSS");
+
+
+			$msg->serialUint32($charId);
+	
+			return parent::sendMessage($msg);
+
+
+		}
+
 		function addFriendCharacter($userId, $friendCharId)
 		{
 			$msg = new CMessage;
@@ -1528,6 +1541,7 @@
 		//         18 : Can't find session log to validate session access
 		//         19 : Can't find scenario info to validate session access
 		//         20 : Scenario is not allowed to free trial players
+		//         21 : Character is kicked from the session
 
 		function joinSessionResult($userId, $sessionId, $result, $shardAddr, $participantStatus)
 		{
@@ -1580,6 +1594,19 @@
 		{
 			$msg = new CMessage;
 			$msg->setName("GSL");
+
+
+			$msg->serialUint32($charId);
+	
+			return parent::sendMessage($msg);
+
+
+		}
+
+		function getEditSessionList($charId)
+		{
+			$msg = new CMessage;
+			$msg->setName("GESL");
 
 
 			$msg->serialUint32($charId);
@@ -1710,6 +1737,9 @@
 			case "SL":
 				$this->sessionList_skel($message);
 				break;
+			case "ESL":
+				$this->editSessionList_skel($message);
+				break;
 			case "CL":
 				$this->charList_skel($message);
 				break;
@@ -1742,6 +1772,14 @@
 				$message->serialUint32($sessions);
 	
 			$this->sessionList($charId, $sessions);
+		}
+
+		function editSessionList_skel(&$message)
+		{
+			$message->serialUint32($charId);
+				$message->serialUint32($sessions);
+	
+			$this->editSessionList($charId, $sessions);
 		}
 
 		function charList_skel(&$message)
@@ -1819,6 +1857,12 @@
 		// Return the list of available session
 
 		function sessionList($charId, $sessions)
+		{
+		}
+
+		// Return the list of the edit sessions the character is invited to
+
+		function editSessionList($charId, $sessions)
 		{
 		}
 

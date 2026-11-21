@@ -59,8 +59,10 @@
 
 // Client
 #include "init.h"
+#include "release.h"
 #include "input.h"
 #include "client_cfg.h"			// Configuration of the client.
+#include "global.h"				// ClientInstanceSuffix
 #include "actions_client.h"
 #include "color_slot_manager.h"
 #include "movie_shooter.h"
@@ -348,6 +350,15 @@ void ExitClientError (const char *format, ...)
 	*/
 #else
 	fprintf (stderr, "%s\n", str);
+
+	// A client started from a desktop launcher has no terminal to print to: the message is also shown in a
+	// window, by the crash report tool, as NeL shows its own reports. The tool is not waited for. As in the
+	// dialog on Windows, the title is the name of the game once the translations are loaded; before that the
+	// window keeps its own title.
+	std::string title;
+	if (CI18N::hasTranslation("TheSagaOfRyzom"))
+		title = CI18N::get("TheSagaOfRyzom");
+	NLMISC::report(title, std::string(), str, false, false, NLMISC::ReportAbort);
 #endif
 	// Exit
 	extern void quitCrashReport ();
@@ -573,7 +584,11 @@ void checkDriverDepth ()
 	{
 		nlassert (Driver);
 		UDriver::CMode mode;
-		Driver->getCurrentScreenMode(mode);
+
+		// a driver that cannot tell the mode of the screen has no display to check (no X server): the display
+		// setup that follows says so
+		if (!Driver->getCurrentScreenMode(mode))
+			return;
 #ifdef NL_OS_WINDOWS
 		if (mode.Depth != 32)
 #else
@@ -837,9 +852,14 @@ void initLog()
 	// Add a displayer for Debug Infos.
 	createDebug();
 
-	// Client.Log displayer
+	// Client.Log displayer: client.log for the first client of the directory, clientb.log and on for the others
+	// (ClientInstanceSuffix); the start erases the logs a log of this name grew into (client000.log, clientb000.log ...)
+	std::string clientLogFileName = getLogDirectory() + "client" + ClientInstanceSuffix + ".log";
 	nlassert( !ErrorLog->getDisplayer("CLIENT.LOG") );
-	CFileDisplayer *ClientLogDisplayer = new CFileDisplayer(getLogDirectory() + "client.log", true, "CLIENT.LOG");
+	CFileDisplayer *ClientLogDisplayer = new CFileDisplayer(clientLogFileName, true, "CLIENT.LOG");
+
+	// the log a crash report ends with: there is no log.log
+	setCrashReportLogFile(clientLogFileName);
 	DebugLog->addDisplayer (ClientLogDisplayer);
 	InfoLog->addDisplayer (ClientLogDisplayer);
 	WarningLog->addDisplayer (ClientLogDisplayer);
@@ -848,6 +868,8 @@ void initLog()
 
 	// Display the client version.
 	nlinfo("RYZOM VERSION: %s", getDebugVersion().c_str());
+	if (!ClientInstanceSuffix.empty())
+		nlinfo("Another client runs from this directory: this one holds client%s.lock and logs to %s", ClientInstanceSuffix.c_str(), clientLogFileName.c_str());
 	nlinfo("Memory: %s/%s", bytesToHumanReadable(CSystemInfo::availablePhysicalMemory()).c_str(), bytesToHumanReadable(CSystemInfo::totalPhysicalMemory()).c_str());
 	nlinfo("OS: %s", CSystemInfo::getOS().c_str());
 	nlinfo("Processor: %s", CSystemInfo::getProc().c_str());
@@ -910,7 +932,7 @@ static float getDisplayScale()
 // The default window size (the client area), 1024x768 scaled for the display, shrunk to the room a window has:
 // on Windows the work area (the screen without the taskbar) less the frame the driver adds around the client area,
 // elsewhere the screen
-static void getDefaultWindowSize(UDriver *driver, uint16 &width, uint16 &height)
+void getDefaultWindowSize(UDriver *driver, uint16 &width, uint16 &height)
 {
 	float scale = getDisplayScale();
 	float w = 1024.f * scale;
@@ -1145,6 +1167,7 @@ void prelogInit()
 		}
 
 		UDriver::CMode mode;
+		bool saveDetectedMode = false;
 		// first run (no client.cfg)
 		if (ClientCfg.Width == 0  || ClientCfg.Height == 0)
 		{
@@ -1184,7 +1207,8 @@ void prelogInit()
 			// enable auto UI scale for new install
 			ClientCfg.writeBool("InterfaceScaleAuto", true, true);
 
-			ClientCfg.ConfigFile.save();
+			// saved once the display is set up with it: a mode guessed without a display is not kept
+			saveDetectedMode = true;
 		}
 
 		// the mode of the configuration, as detected above on a first run
@@ -1237,6 +1261,14 @@ void prelogInit()
 			return;
 		}
 
+		if (saveDetectedMode)
+			ClientCfg.saveConfigFile();
+
+		// While the window is minimized and the desktop shows a picture of it (the thumbnail of the taskbar, the
+		// full-size preview shown from it), the driver takes that picture from the frames the client draws: every
+		// loop of the client goes on drawing while the window is minimized, at the rate it has then
+		Driver->setMinimizedWindowPictureSupplied(true);
+
 		// Enable or disable VSync
 		if (ClientCfg.WaitVBL)
 			Driver->setSwapVBLInterval(1);
@@ -1246,6 +1278,9 @@ void prelogInit()
 		// initialize system utils class
 		CSystemUtils::init();
 		CSystemUtils::setWindow(Driver->getDisplay());
+
+		// when the system shuts down or the user logs off, the client quits at once
+		CSystemUtils::setEndSessionCallback(quitAtEndOfSession);
 
 		CLoginProgressPostThread::getInstance().step(CLoginStep(LoginStep_VideoModeSetupHighColor, "login_step_video_mode_setup_high_color"));
 

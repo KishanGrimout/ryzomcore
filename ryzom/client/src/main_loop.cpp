@@ -589,6 +589,8 @@ void clearBuffers()
 void renderScene(bool forceFullDetail, bool bloom)
 {
 	CTextureUser *effectRenderTarget = nullptr;
+	// no effect render target is made for a window without area: the bloom has no picture to work on then
+	bool defaultRenderTarget = false;
 	if (bloom && Driver->supportBloomEffect())
 	{
 		// set bloom parameters before applying bloom effect
@@ -596,7 +598,7 @@ void renderScene(bool forceFullDetail, bool bloom)
 		CBloomEffect::getInstance().setDensityBloom((uint8)ClientCfg.DensityBloom);
 
 		// init effect render target
-		Driver->beginDefaultRenderTarget();
+		defaultRenderTarget = Driver->beginDefaultRenderTarget();
 	}
 	if (forceFullDetail)
 	{
@@ -609,7 +611,7 @@ void renderScene(bool forceFullDetail, bool bloom)
 	{
 		s_ForceFullDetail.restore();
 	}
-	if (bloom && Driver->supportBloomEffect())
+	if (defaultRenderTarget)
 	{
 		// apply bloom effect
 		CBloomEffect::getInstance().applyBloom();
@@ -678,8 +680,11 @@ void updateWeather()
 	// Update the weather manager
 	updateWeatherManager(MainCam.getMatrix(), ContinentMngr.cur());
 
-	// compute thunder color
-	ThunderColor.modulateFromui(WeatherManager.getCurrWeatherState().ThunderColor, (uint) (256.f * WeatherManager.getThunderLevel()));
+	// compute thunder color: the flash of a lightning, which the light cycle manager adds to the landscape light groups
+	if (ClientCfg.WeatherLightningFlash)
+		ThunderColor.modulateFromui(WeatherManager.getCurrWeatherState().ThunderColor, (uint) (256.f * WeatherManager.getThunderLevel()));
+	else
+		ThunderColor.set(0, 0, 0, 0);
 
 	// Update the lighting
 	LightCycleManager.setHour(DayNightCycleHour, WeatherManager, ThunderColor);
@@ -1030,8 +1035,7 @@ bool mainLoop()
 
 	updateLightDesc();
 
-	SetMouseFreeLook ();
-	SetMouseCursor ();
+	ResetMouseCursor();
 	// Set the cursor.
 	ContextCur.context("STAND BY");
 	UserControls.reset();
@@ -1739,8 +1743,11 @@ bool mainLoop()
 			bool stereoRenderTarget = StereoDisplay->beginRenderTarget();
 			if (!stereoRenderTarget && haveEffects && !defaultRenderTarget && StereoDisplay->wantClear())
 			{
-				Driver->beginDefaultRenderTarget();
-				defaultRenderTarget = true;
+				// No effect render target is made for a window without area (minimized, or resized down to its
+				// title bar): the frame has no effects then, there is no picture to apply them to
+				defaultRenderTarget = Driver->beginDefaultRenderTarget();
+				if (!defaultRenderTarget)
+					haveEffects = false;
 			}
 
 			if (StereoDisplay->wantClear())
@@ -2433,6 +2440,13 @@ bool mainLoop()
 				nlSleep(50);
 				nldebug("lost device");
 			}
+			// Nothing is shown of a window that is minimized or has no area (resized down to its title bar) either,
+			// and the swap may not wait then: the same time is left to other applications. Network, sound and game
+			// logic then run at the rate this leaves, about 20 frames per second
+			else if (isWindowMinimizedOrWithoutArea())
+			{
+				nlSleep(50);
+			}
 		}
 		else
 		{
@@ -2614,8 +2628,7 @@ bool mainLoop()
 				T1		= ryzomGetLocalTime();
 				TSend	= ((T1+DTSend)/DTSend)*DTSend;
 
-				SetMouseFreeLook ();
-				SetMouseCursor ();
+				ResetMouseCursor();
 				// Set the cursor.
 				ContextCur.context("STAND BY");
 				UserControls.reset();

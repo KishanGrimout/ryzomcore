@@ -129,7 +129,14 @@ public:
 class CRtUserTrigger
 {
 public:
+	CRtUserTrigger()
+	    : GrpAlias(0)
+	{
+	}
+
 	std::string FullName;
+	// the alias of the group that gets the event of the trigger: the AI service is given this, not a name
+	TAIAlias GrpAlias;
 	std::string Grp;
 	std::string Name;
 };
@@ -143,8 +150,8 @@ public:
 	typedef std::map<std::string, NLMISC::CSmartPtr<R2::CRtGrp> > TRtGrpsById;
 	typedef std::vector<CRtUserTrigger> TRtUserTriggers;
 	typedef uint32 TEggId;
-	typedef std::string TFullGrpName;
-	typedef std::map<TEggId, TFullGrpName> TActiveEasterEggs;
+	// an active easter egg, and the alias of the group of this act that gets the event when it is looted
+	typedef std::map<TEggId, TAIAlias> TActiveEasterEggs;
 
 public:
 	R2::CRtGrp* getRtGrpByName(const std::string& name) const;
@@ -162,7 +169,8 @@ public:
 			nlwarning("SAM: Error while activating easter egg. The controler grp is not valid.");
 			return false;
 		}
-		return ActiveEasterEggs.insert(std::make_pair(easterEggId, grpControler)).second;
+		// the group is one of this act: it is kept by its alias, the name the script gave is not used again
+		return ActiveEasterEggs.insert(std::make_pair(easterEggId, first->second->Alias)).second;
 	}
 	bool deactivateEasterEgg(uint32 easterEggId);
 
@@ -219,6 +227,7 @@ void CRtAct::addUserTrigger(const CRtUserTrigger& userTrigger)
 	{
 		UserTriggers.push_back(userTrigger);
 		UserTriggers.back().FullName = rtGrp->FullName;
+		UserTriggers.back().GrpAlias = rtGrp->Alias;
 	}
 	else
 	{
@@ -396,6 +405,8 @@ public:
 
 	TLocations Locations;
 	TActiveEasterEggs ActiveEasterEggs;
+	uint32 RefusedEasterEggs; // activations refused because the session has MaxActiveEasterEggs
+	std::set<uint32> EasterEggIds; // the ids of the chests the session activated since it began
 
 	CBotControler	IncarningBots;
 	CBotControler	TalkingAsBots;
@@ -429,6 +440,7 @@ public:
 
 		TimingIsFinished = false;
 		ScenarioScore = 0;
+		RefusedEasterEggs = 0;
 	}
 
 	void setStartParams(sint32 x, sint32 y, uint8 season) { InitialX = x; InitialY = y; InitialSeason = season; }
@@ -463,9 +475,10 @@ void CAnimationSession::easterEggLooted(uint32 easterEggId, TSessionId /* scenar
 
 	CRtAct::TActiveEasterEggs::const_iterator found2 = rtAct->ActiveEasterEggs.find(easterEggId);
 	DROP_IF(found2 == rtAct->ActiveEasterEggs.end(), "Error try to loot an unactive easter egg", return);
-	std::string fullname = found2->second;
-
-	CAiWrapper::getInstance().triggerUserTrigger(fullname, 2);
+	// The acts after the base act give out the same aliases, and one of them is loaded at a time:
+	// the alias of a group of another act would name a group of the current one
+	DROP_IF(actId != 0 && actId != CurrentAct, "Error try to loot an easter egg of an act that is not loaded", return);
+	CAiWrapper::getInstance().triggerUserTrigger(AiInstance, found2->second, 2);
 
 
 }
@@ -1308,7 +1321,9 @@ void CServerAnimationModule::startAct(TSessionId sessionId, uint32 actId)
 		}
 
 		nlwarning("ERROR: you must check the backup : session_%d_?.r2", sessionId.asInt());
-		BOMB( NLMISC::toString("BIG ERROR: Scenario was not found for session %u, it previously lead to dss crash", sessionId.asInt()), return);
+		// The two scenarios of a session are uploaded apart, and a session can have the run time one alone: the
+		// act is not started, and the service has nothing of its own to stop on
+		nlwarning("BIG ERROR: Scenario was not found for session %u, it previously lead to dss crash", sessionId.asInt());
 		return;
 	}
 
@@ -2225,8 +2240,10 @@ bool CServerAnimationModule::stopTestImpl(TSessionId sessionId, uint32 & lastAct
 		return false;
 	}
 	uint32 aiInstance = session->AiInstance;
-	requestUnloadTable(sessionId);
-	requestReleaseChannels(sessionId);
+	// (under the id the animation runs for, which the texts and the channels were given under: the id asked for
+	// can be that of an animation session linked to it)
+	requestUnloadTable(session->SessionId);
+	requestReleaseChannels(session->SessionId);
 
 	if ( !_CharacterControlProxy.isNull())
 	{
@@ -2452,6 +2469,12 @@ void CServerAnimationModule::stopAct(TSessionId sessionId)
 
 bool CServerAnimationModule::getPosition(TSessionId sessionId, double& x, double& y, double& orient, uint8& season, uint32 actIndex)
 {
+	// a caller that does not test the result has a defined position
+	x = 0;
+	y = 0;
+	orient = 0;
+	season = 0;
+
 	CAnimationSession *animSession = getSession( sessionId );
 
 	if(! animSession) { return false; } // normal case when getStart position while creating scenario
@@ -2631,7 +2654,14 @@ void CServerAnimationModule::addPioneer( TSessionId sessionId, TCharId charId)
 		}
 
 	}
-	nlinfo("R2An: Char %u is connected as animator", charId);
+	{
+		// with the role the character holds in the session it is connected to: a player, an animator, or an
+		// editor that tests its scenario ('invalid' when the edition module has the character in no session)
+		TSessionId roleSessionId;
+		TUserRole role;
+		getEditionModule()->isCharAnimator(charId, roleSessionId, role);
+		nlinfo("R2An: Char %u is connected to the animation of session %u as '%s'", charId, sessionId.asInt(), role.toString().c_str());
+	}
 	// update weather for that char
 	if ( !isLocal )
 	{
@@ -3546,17 +3576,45 @@ bool CServerAnimationModule::onProcessModuleMessage(IModuleProxy *senderModulePr
 		bool ok =  checkSecurityInfo(senderModuleProxy, charId, clientEid, userPriv, extendedPriv);
 		if (!ok) { return true; }
 
+		// "talk_as" (with the name of an NPC) and "stopTalk" (with nothing) are the requests of an earlier way to
+		// talk as an NPC. The string manager, which they were passed on to, has no message "talk_as", and reads the
+		// NPC of a "stopTalk" that these do not name. An animator talks as an NPC, and stops, with the action on
+		// its target (onDssTarget with TALK_AS and STOP_TALK, the buttons of the animation bar), which gives the
+		// string manager the NPC. These two are refused, and nothing is passed on.
+		if (operationName == "talk_as" || operationName == "stopTalk")
+		{
+			nlwarning("R2An: char %u sent '%s', a request that is not served any more (talking as an NPC is asked with the action on a target, TALK_AS and STOP_TALK), request refused",
+				charId, operationName.c_str());
+			return true;
+		}
+
 		// The requests that drive the animation are for the animators of the session. The string queries
 		// (requestStringValue, requestIdList, requestStringTable) stay open to every member.
 		if (operationName == "requestStartAct"
 			|| operationName == "requestStopAct"
 			|| operationName == "requestSetSeason"
 			|| operationName == "requestSetWeather"
-			|| operationName == "talk_as"
-			|| operationName == "stopTalk"
 			|| operationName == "requestSetValue")
 		{
 			if (!isAnimator(charId, operationName.c_str())) { return true; }
+		}
+
+		// The string manager keeps the texts of a scenario under the id of its animation session (requestLoadTable).
+		// A request about the texts acts on those of the animation the character is attached to.
+		TSessionId textsSessionId(0);
+		if (operationName == "requestStringValue"
+			|| operationName == "requestIdList"
+			|| operationName == "requestStringTable"
+			|| operationName == "requestSetValue")
+		{
+			CAnimationSession *textsSession = getSessionByCharId(charId);
+			if (!textsSession)
+			{
+				nlwarning("R2An: char %u sent '%s' but is attached to no running animation (session %u), request refused",
+					charId, operationName.c_str(), getSessionIdByCharId(charId).asInt());
+				return true;
+			}
+			textsSessionId = textsSession->SessionId;
 		}
 
 		if (operationName == "requestStartAct")
@@ -3658,7 +3716,7 @@ bool CServerAnimationModule::onProcessModuleMessage(IModuleProxy *senderModulePr
 
 		if(operationName == "requestStringValue")
 		{
-			TSessionId scenarioId=(TSessionId)1;
+			TSessionId scenarioId = textsSessionId;
 			std::string stringId;
 			TModuleId id = senderModuleProxy->getModuleProxyId();
 			nlRead(msgin,serial,stringId);
@@ -3672,7 +3730,7 @@ bool CServerAnimationModule::onProcessModuleMessage(IModuleProxy *senderModulePr
 
 		if(operationName == "requestIdList")
 		{
-			TSessionId scenarioId = (TSessionId)1;
+			TSessionId scenarioId = textsSessionId;
 			TModuleId id = senderModuleProxy->getModuleProxyId();
 			CMessage msg("requestIdList");
 			msg.serial(scenarioId);
@@ -3681,31 +3739,10 @@ bool CServerAnimationModule::onProcessModuleMessage(IModuleProxy *senderModulePr
 			return true;
 		}
 
-		if(operationName =="talk_as")
-		{
-			std::string name ;
-			nlRead(msgin,serial,name);
-			CMessage msg("talk_as");
-			TModuleId tmp = senderModuleProxy->getModuleProxyId();
-			msg.serial(tmp);
-			msg.serial(name);
-			_StringManagerProxy->sendModuleMessage(this,msg);
-			return true;
-		}
-
-		if(operationName == "stopTalk")
-		{
-			CMessage msg("stopTalk");
-			TModuleId id = senderModuleProxy->getModuleProxyId();
-			msg.serial(id);
-			_StringManagerProxy->sendModuleMessage(this,msg);
-			return true;
-		}
-
 		if(operationName == "requestStringTable")
 		{
 			CMessage msg("requestStringTable");
-			TSessionId scenarioId = (TSessionId)1;
+			TSessionId scenarioId = textsSessionId;
 			TModuleId id = senderModuleProxy->getModuleProxyId();
 			nlwarning("string table requested!!");
 			msg.serial(scenarioId);
@@ -3716,15 +3753,17 @@ bool CServerAnimationModule::onProcessModuleMessage(IModuleProxy *senderModulePr
 
 		if(operationName=="requestSetValue")
 		{
-			TSessionId scenarioId = (TSessionId)1;
+			TSessionId scenarioId = textsSessionId;
 			std::string stringId;
 			std::string value;
 			nlRead(msgin,serial,stringId);
 			nlRead(msgin,serial,value);
+			// the character is named for the string manager, which says for whom it refuses a text
 			CMessage msg("requestSetValue");
-			nlRead(msg,serial,scenarioId);
-			nlRead(msg,serial,stringId);
-			nlRead(msg,serial,value);
+			msg.serial(scenarioId);
+			msg.serial(charId);
+			msg.serial(stringId);
+			msg.serial(value);
 			_StringManagerProxy->sendModuleMessage(this,msg);
 			return true;
 		}
@@ -4109,6 +4148,11 @@ void CServerAnimationModule::deactivateEasterEgg(class NLNET::IModuleProxy * /* 
 	proxy.deactivateEasterEgg(this,  easterEggId, scenarioId);
 }
 
+// The most chests a session has active at a time. A chest takes one unit of the quota of the editor, which the
+// base act and one other act share (MaxNpcs of the edition module, 100 by default); the editor has 10 other
+// acts, and the chests of an act stay active when another act is started: 10 * 100, with some room.
+static const uint32 MaxActiveEasterEggs = 1024;
+
 void CServerAnimationModule::activateEasterEgg(class NLNET::IModuleProxy * /* aisControl */, uint32 easterEggId, TSessionId scenarioId, uint32 actId ,const std::string & items, float x, float y, float z, float heading, const std::string& grpControler, const std::string& name, const std::string& look)
 {
 	DROP_IF(_CharacterControlProxy.isNull(), "No CharacterControlProxy", return);
@@ -4150,6 +4194,33 @@ void CServerAnimationModule::activateEasterEgg(class NLNET::IModuleProxy * /* ai
 
 
 	DROP_IF(actId >= session->Acts.size(), "Error in activateEasterEgg ", return );
+
+	// A chest that is not active in its act is one more. The chests are counted in the acts: the session has
+	// one entry for an id, in whatever number of acts the id is active.
+	uint32 nbActive = 0;
+	for (uint32 i = 0; i < session->Acts.size(); ++i)
+	{
+		nbActive += (uint32)session->Acts[i]->ActiveEasterEggs.size();
+	}
+	// The ids are counted too: a chest has the id the translation gave its group, so a scenario of the
+	// editor uses the ids of its chests again and again. The service that makes the chest can keep one
+	// this module no longer counts as active (a chest removed before it was there); with a largest
+	// number of ids, the chests a session leaves there have that number at most.
+	const bool knownId = session->EasterEggIds.count(easterEggId) != 0;
+	if ((nbActive >= MaxActiveEasterEggs && session->Acts[actId]->ActiveEasterEggs.count(easterEggId) == 0)
+	    || (!knownId && session->EasterEggIds.size() >= MaxActiveEasterEggs))
+	{
+		// the 1st, 2nd, 4th, 8th... refusal of the session is logged
+		++session->RefusedEasterEggs;
+		if ((session->RefusedEasterEggs & (session->RefusedEasterEggs - 1)) == 0)
+		{
+			nlwarning("R2An: session %u: the chest %u is not activated, the session has %u active chests and has used %u chest ids, %u is the most of each (refusal %u)",
+			    scenarioId.asInt(), easterEggId, nbActive, (uint32)session->EasterEggIds.size(), MaxActiveEasterEggs, session->RefusedEasterEggs);
+		}
+		return;
+	}
+	session->EasterEggIds.insert(easterEggId);
+
 	bool ok = session->Acts[actId]->activateEasterEgg(easterEggId, grpControler);
 
 	if (!ok)
@@ -4210,10 +4281,19 @@ void CServerAnimationModule::triggerUserTrigger( TSessionId sessionId, uint32 ac
 {
 	CAnimationSession* animationSession = getSession(sessionId);
 
+	// The acts after the base act give out the same aliases, and one of them is loaded at a time: a
+	// trigger of an act that is not loaded has no group to trigger, and its alias would name a group
+	// of the current act
+	if (animationSession && actId < animationSession->Acts.size() && actId != 0 && actId != animationSession->CurrentAct)
+	{
+		nlwarning("R2An: session %u: user trigger %u of act %u asked while act %u is the current one, nothing is triggered",
+		    sessionId.asInt(), triggerId, actId, animationSession->CurrentAct);
+		return;
+	}
+
 	if (animationSession && actId < animationSession->Acts.size() && triggerId < animationSession->Acts[actId]->UserTriggers.size())
 	{
-		std::string groupName  = animationSession->Acts[actId]->UserTriggers[triggerId].FullName;
-		CAiWrapper::getInstance().triggerUserTrigger(groupName, 1);
+		CAiWrapper::getInstance().triggerUserTrigger(animationSession->AiInstance, animationSession->Acts[actId]->UserTriggers[triggerId].GrpAlias, 1);
 	}
 	else
 	{
@@ -4488,7 +4568,21 @@ NLMISC_CLASS_COMMAND_IMPL(CServerAnimationModule, stopTest)
 	uint32 dummyLastAct = 0;
 	uint32 id;
 	fromString(args[0], id);
-	stopTest(TSessionId(id), dummyLastAct );
+	TSessionId sessionId(id);
+	// The animation that runs for a session of the edition module is stopped through that module, as every other
+	// stop is: it puts the scenario of the session back in edition, stops the animation here and tells the clients
+	// of the session. Stopped from here alone, the session stays in test mode and its clients in a test that is gone.
+	// (the id given can be that of an animation session linked to the session the animation runs for: the stop is
+	// made for that one, whose clients are in the test)
+	CAnimationSession *running = getSession(sessionId);
+	if (running && getEditionModule()->getScenarioById(running->SessionId))
+	{
+		TSessionId runningId = running->SessionId;
+		getEditionModule()->stopTest(runningId);
+		log.displayNL("The animation of session %u is stopped, the clients of the session are told", runningId.asInt());
+		return true;
+	}
+	stopTest(sessionId, dummyLastAct );
 	return true;
 }
 

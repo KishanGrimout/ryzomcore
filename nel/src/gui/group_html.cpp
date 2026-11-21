@@ -2575,8 +2575,11 @@ namespace NLGUI
 		viewText->setModulateGlobalColor(ErrorColorGlobalColor);
 		viewText->setMultiLine (true);
 		getParagraph()->addChild (viewText);
-		if(!_TitlePrefix.empty())
-			setTitle (_TitlePrefix);
+		// The error has taken the place of the page: the window has its prefix alone (setTitle would put
+		// the prefix before the prefix), as after a page that gives no title (endBuild). Without a prefix
+		// that is no title, and not the wait text of the request that failed.
+		_TitleString = _TitlePrefix;
+		setContainerTitle (_TitleString);
 
 		updateRefreshButton();
 		invalidateCoords();
@@ -3853,11 +3856,13 @@ namespace NLGUI
 		releaseDownloads();
 		updateRefreshButton();
 
-		// Reset the title
+		// The title bar says that the page is on its way. That text is not the title of a page and is not
+		// kept as one (_TitleString): a page that gives no title would leave it in the title bar for good,
+		// and an answer that is not a page puts the title of the page that stays back.
 		if(_TitlePrefix.empty())
-			setTitle (CI18N::get("uiPleaseWait"));
+			setContainerTitle (CI18N::get("uiPleaseWait"));
 		else
-			setTitle (_TitlePrefix + " - " + CI18N::get("uiPleaseWait"));
+			setContainerTitle (_TitlePrefix + " - " + CI18N::get("uiPleaseWait"));
 
 		url = upgradeInsecureUrl(url);
 
@@ -4211,7 +4216,8 @@ namespace NLGUI
 		}
 		else if (_TrustedDomain && type.find("text/lua") == 0)
 		{
-			setTitle(_TitleString);
+			// the page stays, and its title comes back in place of the wait text
+			setContainerTitle(_TitleString);
 
 			_LuaScript = "\nlocal __CURRENT_WINDOW__=\""+this->_Id+"\" \n"+content;
 			CLuaManager::getInstance().executeLuaScript(_LuaScript, true);
@@ -4403,6 +4409,9 @@ namespace NLGUI
 	void CGroupHTML::beginBuild ()
 	{
 		_Browsing = true;
+
+		// a new page: it has no title until it gives one (htmlTITLE)
+		_TitleString.clear();
 	}
 
 	void CGroupHTML::endBuild ()
@@ -4411,11 +4420,12 @@ namespace NLGUI
 		_Browsing = false;
 		updateRefreshButton();
 
-		// check that the title is set, or reset it (in the case the page
-		// does not provide a title)
+		// The page gave no title: the window has its prefix alone, in place of the title of the page
+		// before or of the wait text (setTitle would put the prefix before the prefix).
 		if (_TitleString.empty())
 		{
-			setTitle(_TitlePrefix);
+			_TitleString = _TitlePrefix;
+			setContainerTitle(_TitleString);
 		}
 
 		invalidateCoords();
@@ -6947,11 +6957,24 @@ namespace NLGUI
 
 		_Cells.back()->NewLine = getTR();
 
+		// The grid of <table border> is drawn in the border colours of the table (its bordercolor attribute or
+		// the default grey, or its own CSS border colour), side by side. Without that grid a border the cell
+		// sets through CSS takes the text colour unless the CSS gives one.
 		CSSRect<CSSBorder> border;
-		border.Top.set(   table->CellBorder ? 1 : 0, CSS_LINE_STYLE_INSET, _Style.Current.TextColor);
-		border.Right.set( table->CellBorder ? 1 : 0, CSS_LINE_STYLE_INSET, _Style.Current.TextColor);
-		border.Bottom.set(table->CellBorder ? 1 : 0, CSS_LINE_STYLE_INSET, _Style.Current.TextColor);
-		border.Left.set(  table->CellBorder ? 1 : 0, CSS_LINE_STYLE_INSET, _Style.Current.TextColor);
+		if (table->CellBorder)
+		{
+			border.Top.set(1, CSS_LINE_STYLE_INSET, table->Border->getTopColor());
+			border.Right.set(1, CSS_LINE_STYLE_INSET, table->Border->getRightColor());
+			border.Bottom.set(1, CSS_LINE_STYLE_INSET, table->Border->getBottomColor());
+			border.Left.set(1, CSS_LINE_STYLE_INSET, table->Border->getLeftColor());
+		}
+		else
+		{
+			border.Top.set(0, CSS_LINE_STYLE_INSET, _Style.Current.TextColor);
+			border.Right.set(0, CSS_LINE_STYLE_INSET, _Style.Current.TextColor);
+			border.Bottom.set(0, CSS_LINE_STYLE_INSET, _Style.Current.TextColor);
+			border.Left.set(0, CSS_LINE_STYLE_INSET, _Style.Current.TextColor);
+		}
 
 		if (_Style.hasStyle("border-top-width"))	border.Top.Width = _Style.Current.Border.Top.Width;
 		if (_Style.hasStyle("border-right-width"))	border.Right.Width = _Style.Current.Border.Right.Width;
