@@ -364,14 +364,14 @@ void	CLandscapeUser::setupStaticLight (const CRGBA &diffuse, const CRGBA &ambian
 void CLandscapeUser::setLightScale(float scale)
 {
 	NL3D_HAUTO_UI_LANDSCAPE;
-	_Landscape->Landscape.setLightScale(scale);
+	_Landscape->getLandscape().setLightScale(scale);
 }
 
 // ****************************************************************************
 float CLandscapeUser::getLightScale() const
 {
 	NL3D_HAUTO_UI_LANDSCAPE;
-	return _Landscape->Landscape.getLightScale();
+	return _Landscape->getLandscape().getLightScale();
 }
 
 

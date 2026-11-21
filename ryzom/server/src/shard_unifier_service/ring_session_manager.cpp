@@ -3564,6 +3564,14 @@ endOfWelcomeUserResult:
 			_joinSessionCommon(from, charId, sessionId, clientApplication,false);
 		}
 
+		// A character asks to join a dynamic world shard.
+	    // Will return a joinSessionResult.
+	    virtual void on_joinDynamicWorld(NLNET::TSockId from, uint32 charId, TSessionId sessionId, const std::string &clientApplication)
+	    {
+		    // TODO: implement dynamic world shard join
+		    nlassert(false);
+	    }
+
 		/** \param mainlandFallback for a join of the mainland that goes to the shard of the last played character: the
 		 *	mainland session to join when the welcome service of that shard refuses the entry (0 for none)
 		 */
