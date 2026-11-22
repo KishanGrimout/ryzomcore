@@ -1270,11 +1270,13 @@ void CDynLandscape::dumpVegetableData() const
 		for (uint envId = 0; envId <= materialLibrary.getMaxEnvironmentId(); ++envId)
 		{
 			const CMaterialTextureSet* textureSet = matDef->getTextureSet(envId);
-			if (textureSet == nullptr || textureSet->m_textures.empty())
+			if (textureSet == nullptr || textureSet->m_variationPool.empty())
 				continue;
 
 			const CTileVegetableDesc* resolved = resolveVegetDescForGroup((Voxel::BiomeType)envId, (Voxel::MaterialType)matId);
-			const uint16 renderTile = textureSet->m_textures[0].pickVariation(0);
+			// Representative bound tile: head of the merged variation pool
+			// (same pool the terrain variation slots index into).
+			const uint16 renderTile = textureSet->m_variationPool[0];
 			if (resolved != nullptr)
 			{
 				nlinfo("DYNVEGET: material '%s' env=%u -> biome-bank vegetDesc OK (main-bank tile %u)",

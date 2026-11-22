@@ -142,7 +142,13 @@ uint CRegionMesh::s_getSubMeshIndex(Voxel voxel)
 	return voxel.getBiome() * maxMatCount + voxel.getMaterial();
 }
 
-uint CRegionMesh::s_variationGroups = 16;
+uint CRegionMesh::s_variationGroups = 32;
+// 32 (not the historical 16): the slot cap must cover the MERGED pick pool
+// of a texture set (all cfg base names of a biome concatenated, in cfg
+// order), e.g. the Desert SawDust family holds ~25 distinct 256px tiles
+// across f-desert + f-desertalternatif -- with the old 16 cap only the
+// first base name's bank-ordered head would ever render. The
+// dyn_texturevariations knob shares the same 32 max.
 // Variation cell side, in lod-0 voxel units. 2 voxels = 1 m: the fragment
 // stage maps the world-aligned diffuse with a 1 m repeat, so a 1 m cell
 // shows EXACTLY one full texture occurrence, cell borders coincide with the
@@ -679,13 +685,13 @@ void CRegionMesh::initMesh(const TDecodedMesh& decodedMesh, uint meshLod, const 
 			count = 1;
 			const CMaterialDefinition* matDef = CMaterialLibrary::instance().getMaterialDef(mat.getMaterial());
 			const CMaterialTextureSet* textSet = (matDef != NULL) ? matDef->getTextureSet(mat.getBiome()) : NULL;
-			if (textSet != NULL && !textSet->m_textures.empty())
+			if (textSet != NULL)
 			{
-				const CMaterialTextureDef& def = textSet->m_textures[0];
-				// Same-pool invariant: count the pool pickVariation draws
-				// from (pickPool: 256px tiles preferred, full pool when the
-				// family has no 256px tiles).
-				const std::vector<uint16>& candidates = def.pickPool();
+				// Same-pool invariant: count the pool the variation slots
+				// draw from -- the MERGED pool over every bound cfg base
+				// name of the set (256px preferred per name), see
+				// CMaterialTextureSet::m_variationPool.
+				const std::vector<uint16>& candidates = textSet->m_variationPool;
 				if (!candidates.empty())
 					count = candidates.size() > 255 ? 255 : (uint8)candidates.size();
 			}

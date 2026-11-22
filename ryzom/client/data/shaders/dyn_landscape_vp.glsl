@@ -45,7 +45,7 @@ void main()
 	// bindRegionMeshTexture, -1 = unbound) to the FP's variation-index debug
 	// view (landscapeParams.w == 9); the production path never reads .w.
 	// A per-submesh mirror-variety scheme that used .w was reverted
-	// 2026-11-22, see DYNWORLD_TEXTURE_VARIATIONS_PLAN.md — debug use only.
+	// 2026-11-22 (see docs/DynLandscapeTextureVariations.md) — debug use only.
 	texCoord0 = vec4(position.xyz * landscapeParams.y, empty.y);
 
 	// o[TEX2] = (object normal, w = per-vertex alpha).

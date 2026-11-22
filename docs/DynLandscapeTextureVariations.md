@@ -19,18 +19,31 @@ is the canonical reference).
 - `CMaterialTextureSet::bindSet` (`ryzom/common/src/game_share/dynworld/material_definition.cpp`):
   - clears both pools first (the rebind-accumulation bug fix),
   - pushes every bank tile whose diffuse filename starts with the base name
-    into `m_variations`,
+    into `m_variations`, **with a name-boundary check** (the character after
+    the base name must be a delimiter `-`/`_`/`.` or end of name) — nested
+    base names both occur in the desert bank (`f-desert` vs
+    `f-desertalternatif`); the historical loose prefix match let the shorter
+    name swallow the longer one's tiles,
   - keeps **one pool entry per distinct diffuse bitmap** (bank re-declares the
     same diffuse once per alpha-noise transition variant; first bank index
     wins) — e.g. `j-terrejungle` 124 → 14 distinct,
   - classifies 256-tiles into `m_variations256` by `CTileBank::getTileXRef`
     type, with a `-256-` filename-token fallback (desert bank tiles have no
     256 XRef type).
-- Pool pick: `CMaterialTextureDef::pickPool()` = 256-subset when non-empty,
-  else the full pool (128px tiles read blurry next to 256px); `pickVariation(seed)`
-  = `pickPool()[seed % size]`. Same-pool invariant: `pickVariation`, the
-  carve-time fold count (`variantCountOf`) and the debug-view identity
-  (`m_variationIndex`) all read `pickPool()`.
+- **Merged pick pool** (`m_variationPool` / `m_variationSidesPool`, built by
+  `bindMaterials`): the `pickPool()` of EVERY bound base name of the set
+  concatenated in cfg order. The terrain variation slots index this pool
+  directly, so all cfg base names participate in the surface variety (the
+  legacy renderer only ever rendered `m_textures[0]`, the first cfg name).
+  Cfg order also decides which tiles participate when the merged total
+  exceeds the slot cap (§ 2). The Desert SawDust family renders
+  `f-desert` + `f-desertalternatif` (~25 distinct 256px tiles).
+- 256-classification per def: `CMaterialTextureDef::pickPool()` = 256-subset
+  when non-empty, else the full pool (128px tiles read blurry next to 256px);
+  `pickVariation(seed)` = `pickPool()[seed % size]` (per-def helper, unit
+  tested). Same-pool invariant: the carve-time fold count (`variantCountOf`)
+  and the debug-view identity both read the merged pool the bind indexes
+  into.
 
 ## 2. Extraction: variation cells and slot fields (`ryzom/client/src/dynworld/region_mesh.cpp`)
 
@@ -46,10 +59,11 @@ worldOrigin)` receives the LOD-stable world origin
   used to cut occurrences mid-pattern was removed). A whole triangle joins one
   cell — boundaries follow the triangulation, visible only as tiny edge
   serrations.
-- **Per-family slot count.** `W = min(groupCount, variantCountOf(family))`,
-  `groupCount = s_variationGroups = 16` on lod 0/1. `bindRegionMeshTexture`
-  is unchanged: slot < W ≤ pool size ⇒ `pickVariation` indexes the pool
-  directly, distinct slots ⇒ distinct tiles.
+- **Per-set slot count.** `W = min(groupCount, variantCountOf(family))`,
+  `groupCount = s_variationGroups = 32` on lod 0/1 (the cap must cover the
+  merged pool; the historical 16 cut the tail of every set whose merged pool
+  exceeded 16, hiding whole base names behind bank order). Slots 0..W-1
+  index `m_variationPool` directly — distinct slots ⇒ distinct tiles.
 - **Steepness gate (per triangle).** The normal from the decoded positions
   gates which slot field the triangle uses, threshold `|n.z| < 0.7·|n|`
   (~45.6°); degenerate normals count as flat. The regimes meet at cliff lips
@@ -139,8 +153,8 @@ they are never reintroduced:
 
 | Command | Effect |
 |---|---|
-| `dyn_texturevariations [<groups> [<cellVoxels>]]` | inspect/tune the split (default 16 groups, cellVoxels 2); `0` disables; applies to newly generated meshes |
-| `dyn_variationdebug` | toggles shader debug mode 9: colors each patch by the bound tile's index in its pool — **two adjacent patches with the same color render the same image** (fold collision / floor case); dark gray = unbound |
+| `dyn_texturevariations [<groups> [<cellVoxels>]]` | inspect/tune the split (default 32 groups, cellVoxels 2; max 32); `0` disables; applies to newly generated meshes |
+| `dyn_variationdebug` | toggles shader debug mode 9: colors each patch by the bound tile's index in its set's merged pool (32-hue cos palette — **two adjacent patches with the same color render the same image**); dark gray = unbound |
 | `dyn_variationpools` | dumps per (material, biome) family: base name, pool size, 256-subset size, pick order (to `client.log`; NeL truncates long lines) |
 
 Also `dyn_landscape.cpp`'s vegetable dump reports the *rendered* tile, so it

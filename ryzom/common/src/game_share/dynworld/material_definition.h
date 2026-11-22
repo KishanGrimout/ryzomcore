@@ -59,10 +59,20 @@ class CMaterialTextureSet
 {
 	void bindSet(std::vector<CMaterialTextureDef>& matSet, const NL3D::CTileBank& tileBank);
 
-public:	
+public:
 	std::vector<CMaterialTextureDef> m_textures;
 	std::vector<CMaterialTextureDef> m_texturesSides;
 	std::vector<CMaterialTextureDef> m_texturesTop;
+
+	/// Merged variation pick pool: the pickPool() of EVERY bound base name of
+	/// this set (m_textures, in cfg order) concatenated. This is the pool the
+	/// terrain variation slots index into, so every cfg base name participates
+	/// in the surface variety (the legacy renderer only ever rendered the
+	/// first). Slot s < W <= size() maps to m_variationPool[s] directly.
+	std::vector<uint16> m_variationPool;
+	/// Same merge for the side-face list (the slot count comes from the top
+	/// pool, so bind-time folding applies when the sides pool is smaller).
+	std::vector<uint16> m_variationSidesPool;
 
 	uint m_biomeId;
 

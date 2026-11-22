@@ -197,3 +197,69 @@ TEST(DynworldMaterialDefinition, BindClassifies256ByNameTokenWithoutXRef)
 	EXPECT_TRUE(def.pickPool() == def.m_variations256);
 	EXPECT_EQ(def.pickVariation(0), def.m_variations256[0]);
 }
+
+// Every cfg base name of a biome must participate in the variation pool:
+// the merged pool concatenates the pick pools (256-preferred per name) of
+// ALL defs in cfg order. Regression for the "only m_textures[0] renders"
+// legacy behavior (e.g. Desert SawDust: f-desert + f-desertalternatif).
+TEST(DynworldMaterialDefinition, BindsMergedPoolAcrossBaseNames)
+{
+	CTileBank bank;
+	const sint tileSetIndex = bank.addTileSet("test");
+	CTileSet* tileSet = bank.getTileSet(tileSetIndex);
+	ASSERT_NE(tileSet, nullptr);
+
+	// f-desert simile: 256 tiles; f-desertalternatif simile: 256 tiles too.
+	addTile256(bank, *tileSet, "f-desert-256-a-01.tga");
+	addTile256(bank, *tileSet, "f-desert-256-a-02.tga");
+	addTile256(bank, *tileSet, "f-desertalternatif-256-a-01.tga");
+	addTile256(bank, *tileSet, "f-desertalternatif-256-a-02.tga");
+	// 128 tiles of the second name must NOT enter a 256-capable merged pool.
+	addTile128(bank, *tileSet, "f-desertalternatif-128-a-01.tga");
+	bank.computeXRef();
+
+	CMaterialTextureSet set;
+	set.m_biomeId = 0;
+	set.m_textures.push_back(CMaterialTextureDef("f-desert"));
+	set.m_textures.push_back(CMaterialTextureDef("f-desertalternatif"));
+	set.bindMaterials(bank);
+
+	ASSERT_EQ(set.m_textures.size(), 2u);
+	ASSERT_EQ(set.m_textures[0].m_variations256.size(), 2u);
+	ASSERT_EQ(set.m_textures[1].m_variations256.size(), 2u);
+
+	// Merged pool = [f-desert 256s..., f-desertalternatif 256s...] in cfg
+	// order: every slot below its size reaches a distinct tile, spanning
+	// both base names.
+	ASSERT_EQ(set.m_variationPool.size(), 4u);
+	EXPECT_EQ(set.m_variationPool[0], set.m_textures[0].m_variations256[0]);
+	EXPECT_EQ(set.m_variationPool[1], set.m_textures[0].m_variations256[1]);
+	EXPECT_EQ(set.m_variationPool[2], set.m_textures[1].m_variations256[0]);
+	EXPECT_EQ(set.m_variationPool[3], set.m_textures[1].m_variations256[1]);
+
+	// Second name 128-only family: its full pool joins the merge.
+	CTileBank bank2;
+	const sint ts2 = bank2.addTileSet("test2");
+	CTileSet* tileSet2 = bank2.getTileSet(ts2);
+	ASSERT_NE(tileSet2, nullptr);
+	addTile128(bank2, *tileSet2, "f-desert-256-a-01.tga");
+	addTile128(bank2, *tileSet2, "f-soldesert-128-a-01.tga");
+	addTile128(bank2, *tileSet2, "f-soldesert-128-a-02.tga");
+	bank2.computeXRef();
+
+	CMaterialTextureSet set2;
+	set2.m_biomeId = 0;
+	set2.m_textures.push_back(CMaterialTextureDef("f-desert"));
+	set2.m_textures.push_back(CMaterialTextureDef("f-soldesert"));
+	set2.bindMaterials(bank2);
+
+	// f-desert (128 only) contributes its full pool; f-soldesert too.
+	ASSERT_EQ(set2.m_variationPool.size(), 3u);
+	EXPECT_EQ(set2.m_variationPool[0], set2.m_textures[0].m_variations[0]);
+	EXPECT_EQ(set2.m_variationPool[1], set2.m_textures[1].m_variations[0]);
+	EXPECT_EQ(set2.m_variationPool[2], set2.m_textures[1].m_variations[1]);
+
+	// Rebind rebuilds the merged pool without accumulation.
+	set2.bindMaterials(bank2);
+	EXPECT_EQ(set2.m_variationPool.size(), 3u);
+}

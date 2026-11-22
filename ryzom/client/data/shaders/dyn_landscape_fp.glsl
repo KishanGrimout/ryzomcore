@@ -65,8 +65,8 @@
 // per-submesh mirror variety feature, reverted 2026-11-22: the mirror-orientation
 // junctions stayed visible wherever two near-identical variant tiles met,
 // producing triangle-shaped sampling seams. The variation scheme now relies on
-// the slot lattice + doubled variant pool only — see
-// DYNWORLD_TEXTURE_VARIATIONS_PLAN.md.)
+// the world-cell torus slot tables only — system reference:
+// docs/DynLandscapeTextureVariations.md.)
 
 void main()
 {
@@ -131,15 +131,17 @@ void main()
 	if (dbg == 9)
 	{
 		// Variation index as color (per-submesh bound-tile identity staged
-		// in texCoord0.w; see header). cos-palette: 16 slots spread over the
-		// hue wheel (22.5 deg per index), constant per patch since the index
-		// is uniform within a submesh. vid < 0 = unbound (dark gray).
+		// in texCoord0.w; see header). cos-palette: the slot cap is 32, so
+		// 32 slots spread over the hue wheel (11.25 deg per index) and the
+		// same-color = same-image law holds up to the cap; constant per
+		// patch since the index is uniform within a submesh.
+		// vid < 0 = unbound (dark gray).
 		float vid = floor(texCoord0.w + 0.5);
 		vec3 palette;
 		if (vid < 0.0)
 			palette = vec3(0.08);
 		else
-			palette = 0.5 + 0.5 * cos(6.28318 * (vid / 16.0 + vec3(0.0, 0.33, 0.67)));
+			palette = 0.5 + 0.5 * cos(6.28318 * (vid / 32.0 + vec3(0.0, 0.33, 0.67)));
 		fragColor = vec4(palette, 1.0);
 		return;
 	}

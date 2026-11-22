@@ -486,39 +486,33 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 			const CMaterialTextureSet* textSet = matDef->getTextureSet(submesh->m_materialBiome);
 			CTileBank& tileBank = _Landscape->getLandscape().TileBank;
 			const uint variationSlot = subIdx % groupCount;
-			if (!textSet->m_textures.empty())
+			// Merged pick pool: the pickPool() of EVERY bound cfg base name
+			// of the set concatenated (cfg order). The slot indexes it
+			// directly: slot < W <= pool size, so distinct slots never show
+			// the same tile. The variation index = the merged-pool position
+			// (the FP debug view's identity).
+			if (!textSet->m_variationPool.empty())
 			{
-				const CMaterialTextureDef& textDef = textSet->m_textures[0];
-				uint16 tileID = textDef.pickVariation(variationSlot);
+				uint16 tileID = textSet->m_variationPool[variationSlot];
 				if (tileID != 0xFFFFu)
 				{
-					// Position of the picked tile inside the family's pick
-					// pool = the bound image's identity: equal indices on
-					// adjacent patches mean the same texture is rendered
-					// twice (the FP variation-index debug view colors by
-					// this). Same-pool invariant: scan pickPool(), the pool
-					// pickVariation drew from.
-					sint variantIdx = -1;
-					const std::vector<uint16>& pickPool = textDef.pickPool();
-					for (uint v = 0; v < pickPool.size(); ++v)
-					{
-						if (pickPool[v] == tileID)
-						{
-							variantIdx = (sint)v;
-							break;
-						}
-					}
-					submesh->m_variationIndex = (float)variantIdx;
+					// The merged-pool position of the tile IS the slot
+					// (position == variationSlot, no search needed).
+					submesh->m_variationIndex = (float)variationSlot;
 					CTile* tile = tileBank.getTile(tileID);
 					const std::string& textName = tile->getRelativeFileName(CTile::diffuse);
 					submesh->DiffuseTop = _Landscape->getLandscape().findTileTexture(tileBank.getAbsPath() + textName, false);
 				}
 			}
 
-			if (!textSet->m_texturesSides.empty())
+			if (!textSet->m_variationSidesPool.empty())
 			{
-				const CMaterialTextureDef& textDef = textSet->m_texturesSides[0];
-				uint16 tileID = textDef.pickVariation(variationSlot);
+				// The slot count is fixed by the top pool; fold the slot
+				// when the sides pool is smaller.
+				const uint sideSlot = (variationSlot < textSet->m_variationSidesPool.size())
+					? variationSlot
+					: (variationSlot % textSet->m_variationSidesPool.size());
+				uint16 tileID = textSet->m_variationSidesPool[sideSlot];
 				if (tileID != 0xFFFFu)
 				{
 					CTile* tile = tileBank.getTile(tileID);
@@ -769,7 +763,24 @@ NLMISC_COMMAND(dyn_variationpools, "Dump the bound texture-variation pools per (
 			for (uint pass = 0; pass < 2; ++pass)
 			{
 				const std::vector<CMaterialTextureDef>& defs = (pass == 0) ? textSet->m_textures : textSet->m_texturesSides;
+				const std::vector<uint16>& mergedPool = (pass == 0) ? textSet->m_variationPool : textSet->m_variationSidesPool;
 				const char* passName = (pass == 0) ? "top" : "side";
+				if (!mergedPool.empty())
+				{
+					std::string picks;
+					for (uint s = 0; s < mergedPool.size(); ++s)
+					{
+						const NL3D::CTile* tile = tileBank.getTile(mergedPool[s]);
+						if (tile == nullptr)
+							continue;
+						if (!picks.empty())
+							picks += ", ";
+						picks += tile->getRelativeFileName(NL3D::CTile::diffuse);
+					}
+					nlinfo("DYNSHADER: mat=%s(%u) biome=%u %s MERGED-POOL=%u picks=[%s]",
+						matDef->getName(), matId, biomeId, passName,
+						(uint)mergedPool.size(), picks.c_str());
+				}
 				for (uint t = 0; t < defs.size(); ++t)
 				{
 					const CMaterialTextureDef& def = defs[t];
