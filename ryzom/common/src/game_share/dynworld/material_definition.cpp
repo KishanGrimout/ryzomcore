@@ -222,14 +222,13 @@ void CMaterialTextureSet::bindSet(std::vector<CMaterialTextureDef>& matSet, cons
 			const std::string& tileFilename = tile->getRelativeFileName(CTile::diffuse);
 			if (tileFilename.compare(0, matDef.m_baseName.size(), matDef.m_baseName) == 0)
 			{
-				// Boundary check: the character after the base name must be a
-				// name delimiter (or end of name), so a nested base name
-				// does not swallow a longer one's tiles ("f-desert" vs
-				// "f-desertalternatif" both occur in the desert bank).
+				// Boundary check: the base name must extend to a '-' (or the
+				// end of the filename), so "f-desert" does not match
+				// "f-desertalternatif" (nested base names in one bank).
 				const char next = matDef.m_baseName.size() < tileFilename.size()
 					? tileFilename[matDef.m_baseName.size()]
 					: '\0';
-				if (next != '\0' && next != '-' && next != '_' && next != '.')
+				if (next != '\0' && next != '-')
 					continue;
 				if (!seenDiffuse.insert(tileFilename).second)
 					continue;
@@ -251,31 +250,9 @@ void CMaterialTextureSet::bindSet(std::vector<CMaterialTextureDef>& matSet, cons
 	}
 }
 
-namespace
-{
-	// Merged variation pick pool: concatenate the pick pool (256px preferred,
-	// full pool as fallback) of every bound base name, in cfg order. The
-	// terrain variation slots draw from this, so ALL cfg base names of a
-	// biome participate in the surface variety instead of just the first
-	// (cfg order decides which tiles participate when the total exceeds the
-	// slot cap). Base names are distinct filename prefixes, so no cross-def
-	// dedup is needed (bindSet already dedups within a def).
-	void buildVariationPool(const std::vector<CMaterialTextureDef>& defs, std::vector<uint16>& out)
-	{
-		out.clear();
-		for (uint i = 0; i < defs.size(); ++i)
-		{
-			const std::vector<uint16>& pool = defs[i].pickPool();
-			out.insert(out.end(), pool.begin(), pool.end());
-		}
-	}
-}
-
 void CMaterialTextureSet::bindMaterials(const CTileBank& tileBank)
 {
 	bindSet(m_textures, tileBank);
 	bindSet(m_texturesSides, tileBank);
 	bindSet(m_texturesTop, tileBank);
-	buildVariationPool(m_textures, m_variationPool);
-	buildVariationPool(m_texturesSides, m_variationSidesPool);
 }

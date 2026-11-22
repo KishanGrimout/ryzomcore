@@ -19,31 +19,20 @@ is the canonical reference).
 - `CMaterialTextureSet::bindSet` (`ryzom/common/src/game_share/dynworld/material_definition.cpp`):
   - clears both pools first (the rebind-accumulation bug fix),
   - pushes every bank tile whose diffuse filename starts with the base name
-    into `m_variations`, **with a name-boundary check** (the character after
-    the base name must be a delimiter `-`/`_`/`.` or end of name) — nested
-    base names both occur in the desert bank (`f-desert` vs
-    `f-desertalternatif`); the historical loose prefix match let the shorter
-    name swallow the longer one's tiles,
+    into `m_variations`, **with a name-boundary check**: the base name must
+    extend to the next `-` (or the end of the filename), so `f-desert` does
+    not match `f-desertalternatif` (nested base names in the desert bank).
   - keeps **one pool entry per distinct diffuse bitmap** (bank re-declares the
     same diffuse once per alpha-noise transition variant; first bank index
     wins) — e.g. `j-terrejungle` 124 → 14 distinct,
   - classifies 256-tiles into `m_variations256` by `CTileBank::getTileXRef`
     type, with a `-256-` filename-token fallback (desert bank tiles have no
     256 XRef type).
-- **Merged pick pool** (`m_variationPool` / `m_variationSidesPool`, built by
-  `bindMaterials`): the `pickPool()` of EVERY bound base name of the set
-  concatenated in cfg order. The terrain variation slots index this pool
-  directly, so all cfg base names participate in the surface variety (the
-  legacy renderer only ever rendered `m_textures[0]`, the first cfg name).
-  Cfg order also decides which tiles participate when the merged total
-  exceeds the slot cap (§ 2). The Desert SawDust family renders
-  `f-desert` + `f-desertalternatif` (~25 distinct 256px tiles).
-- 256-classification per def: `CMaterialTextureDef::pickPool()` = 256-subset
-  when non-empty, else the full pool (128px tiles read blurry next to 256px);
-  `pickVariation(seed)` = `pickPool()[seed % size]` (per-def helper, unit
-  tested). Same-pool invariant: the carve-time fold count (`variantCountOf`)
-  and the debug-view identity both read the merged pool the bind indexes
-  into.
+- Pool pick: `CMaterialTextureDef::pickPool()` = 256-subset when non-empty,
+  else the full pool (128px tiles read blurry next to 256px); `pickVariation(seed)`
+  = `pickPool()[seed % size]`. Same-pool invariant: `pickVariation`, the
+  carve-time fold count (`variantCountOf`) and the debug-view identity
+  (`m_variationIndex`) all read `pickPool()`.
 
 ## 2. Extraction: variation cells and slot fields (`ryzom/client/src/dynworld/region_mesh.cpp`)
 

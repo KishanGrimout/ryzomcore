@@ -685,13 +685,13 @@ void CRegionMesh::initMesh(const TDecodedMesh& decodedMesh, uint meshLod, const 
 			count = 1;
 			const CMaterialDefinition* matDef = CMaterialLibrary::instance().getMaterialDef(mat.getMaterial());
 			const CMaterialTextureSet* textSet = (matDef != NULL) ? matDef->getTextureSet(mat.getBiome()) : NULL;
-			if (textSet != NULL)
+			if (textSet != NULL && !textSet->m_textures.empty())
 			{
-				// Same-pool invariant: count the pool the variation slots
-				// draw from -- the MERGED pool over every bound cfg base
-				// name of the set (256px preferred per name), see
-				// CMaterialTextureSet::m_variationPool.
-				const std::vector<uint16>& candidates = textSet->m_variationPool;
+				const CMaterialTextureDef& def = textSet->m_textures[0];
+				// Same-pool invariant: count the pool pickVariation draws
+				// from (pickPool: 256px tiles preferred, full pool when the
+				// family has no 256px tiles).
+				const std::vector<uint16>& candidates = def.pickPool();
 				if (!candidates.empty())
 					count = candidates.size() > 255 ? 255 : (uint8)candidates.size();
 			}
