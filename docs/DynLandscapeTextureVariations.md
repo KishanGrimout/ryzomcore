@@ -1,0 +1,169 @@
+# DynLandscapeTextureVariations
+
+Texture-variation system of the dyn landscape: it binds the full variant pool of
+each (material, biome) tile family instead of a single tile, and spreads the
+variants across terrain triangles deterministically so the 1 m world-aligned
+texture grid does not read as tiling. Finalized 2026-11-22; the decision
+history lives in `docs/DYNWORLD_TEXTURE_VARIATIONS_PLAN.md` (closed; this doc
+is the canonical reference).
+
+## 1. Data & binding path
+
+- Material configs `ryzom/common/data_leveldesign/dynworld/materials/*.cfg`
+  list texture base names per biome (first entry is used: `m_textures[0]`;
+  the Jungle entry order in `bark.cfg` is the knob for which family renders).
+- Seasons are applied **before** binding: `CDynContinent::select` post-fixes
+  the bank filenames (`_Sp/_Su/_Au/_Wi`) and flushes tiles, so `bindSet` sees
+  season-postfixed names — every pick inside a bound pool is season-safe and
+  cannot cross seasons.
+- `CMaterialTextureSet::bindSet` (`ryzom/common/src/game_share/dynworld/material_definition.cpp`):
+  - clears both pools first (the rebind-accumulation bug fix),
+  - pushes every bank tile whose diffuse filename starts with the base name
+    into `m_variations`,
+  - keeps **one pool entry per distinct diffuse bitmap** (bank re-declares the
+    same diffuse once per alpha-noise transition variant; first bank index
+    wins) — e.g. `j-terrejungle` 124 → 14 distinct,
+  - classifies 256-tiles into `m_variations256` by `CTileBank::getTileXRef`
+    type, with a `-256-` filename-token fallback (desert bank tiles have no
+    256 XRef type).
+- Pool pick: `CMaterialTextureDef::pickPool()` = 256-subset when non-empty,
+  else the full pool (128px tiles read blurry next to 256px); `pickVariation(seed)`
+  = `pickPool()[seed % size]`. Same-pool invariant: `pickVariation`, the
+  carve-time fold count (`variantCountOf`) and the debug-view identity
+  (`m_variationIndex`) all read `pickPool()`.
+
+## 2. Extraction: variation cells and slot fields (`ryzom/client/src/dynworld/region_mesh.cpp`)
+
+All of the following is a pure function of world position: identical at every
+LOD and on re-extraction. `IRegionMesh::initMesh(decodedMesh, meshLod,
+worldOrigin)` receives the LOD-stable world origin
+(`CSectorLod::idToWorldPos`); far LODs (meshLod ≥ 2) keep 1 slot (no split).
+
+- **Cells (quantization).** Triangles are grouped per world-space cell of
+  `s_variationCellVoxels = 2` voxels = 1 m: **one cell = one 1 m × 1 m
+  world-aligned square = exactly one full occurrence of the bound texture**
+  (cell borders coincide with the texture grid; the value-noise jitter that
+  used to cut occurrences mid-pattern was removed). A whole triangle joins one
+  cell — boundaries follow the triangulation, visible only as tiny edge
+  serrations.
+- **Per-family slot count.** `W = min(groupCount, variantCountOf(family))`,
+  `groupCount = s_variationGroups = 16` on lod 0/1. `bindRegionMeshTexture`
+  is unchanged: slot < W ≤ pool size ⇒ `pickVariation` indexes the pool
+  directly, distinct slots ⇒ distinct tiles.
+- **Steepness gate (per triangle).** The normal from the decoded positions
+  gates which slot field the triangle uses, threshold `|n.z| < 0.7·|n|`
+  (~45.6°); degenerate normals count as flat. The regimes meet at cliff lips
+  only, where DiffuseTop ≠ DiffuseSide already differ — no new seams:
+  - **Flat triangle** (all walkable terrain): **z-free 2D torus**
+    `T2D[x mod 64][y mod 64]`, 8-neighborhood proper (wraparound included).
+    No z-dependence ⇒ z-domain contour lines are not representable.
+  - **Steep triangle** (wall faces): **3D torus**
+    `T3D[x mod 32][y mod 32][z mod 32]` (vertical anti-banding). Solver
+    ladder: full 26-neighborhood (W ≥ 12), then a corner-diagonal-free
+    18-neighborhood (W = 8..11), **each attempt verified before claiming**
+    (full clean rescan) — a wrong threshold degrades gracefully, never
+    incorrectly.
+  - **Hash floor:** solver failure or W ≤ 7 (pigeonhole: the 2×2×2 block is
+    an 8-clique; W < 8 admits no proper coloring) →
+    `variationCellHash(x, y, z) mod W`, a structureless integer hash:
+    adjacent same-slot probability ~1/W, scattered uniformly — no readable
+    pattern, no domains. W = 8..11 sit between ceiling and floor (solved on
+    the 18-neighborhood).
+- **Solver.** Deterministic LCG (seeded per slot count / neighborhood /
+  attempt); seed = the proper 2×2×2 (3D) / 2×2×2-block-style (2D) pattern
+  with a random palette permutation per block; min-conflicts repair with a
+  ~15% random-walk escape, 80-pass cap; verify scan. Measured convergence:
+  26-nbr W ≥ 12 in 2–55 passes; 2D W ≥ 12 in ~2 passes.
+- **Threading law.** Mesh carving runs on `CMapDeferredCommandManager`
+  worker threads → per-W tables are built via `std::call_once` and immutable
+  afterwards; the carve threads read without locking. Tables are deliberately
+  never freed (destruction-order safe). Same lesson pattern as
+  `docs/VoxelVolumePaging.md`.
+
+## 3. Guarantees and honest limits
+
+| Case | Guarantee |
+|---|---|
+| Flat, W ≥ 8 | adjacent cells (8-neighborhood) always render different tiles |
+| Steep, W ≥ 12 | adjacent cells (26-neighborhood) always render different tiles |
+| Steep, W = 8..11 | 18-neighborhood guaranteed; corner diagonal may repeat |
+| W ≤ 7 (rare small pools, cliff walls) | no guarantee; ~1/W scattered adjacent duplicates, uniform (unavoidable: pigeonhole) |
+| All cases | long-range repeats at the table arrangement period (32 m 3D / 64 m 2D); non-adjacent single-tile repeats always possible (finite pool) |
+
+User's standing expectation: no same texture on adjacent patches **by
+design** for regular pools; no readable repetition patterns. Both validated
+in the sandbox 2026-11-22 (mode-9 debug view + production view): floor clean,
+walls random; the only accepted residue is the W ≤ 7 wall case above.
+
+## 4. Runtime artifact history (what each defect looked like)
+
+Each of these was produced by a specific retired construction — recorded so
+they are never reintroduced:
+
+- **Diagonal same-slot stripes** (v2 lattice, random coefficients): level sets
+  of a linear lattice are planes ⇒ contiguous diagonal bands.
+- **Readable argyle + same-color diagonal chains** (signed `{2,3,4}` lattice,
+  K = 16): a linear function of cell coords tiles a periodic diamond motif;
+  its exact-zero lattice vector `(-3,2,0)` (~7 m) chained same-color cells.
+- **Smooth "key lines" following the terrain** (any z-dependent slot field on
+  slopes): z-cell boundaries follow the height contours and the whole
+  in-plane arrangement re-phases across each one. Even a **fully random** 3D
+  table shows them — the eye segments the z-domains. Conclusion: flat
+  surfaces must be z-free, no exceptions.
+- **Woven period-2/3 checkerboard on cliff walls** (proven-proper lattice at
+  small W ≈ 6): y-period-2/z-period-3 structure of a linear lattice mod 6. A
+  guaranteed-proper but periodic arrangement loses to a random imperfect one.
+- **Cut repeats + saw-shaped patch contours** (2 m cells + noise jitter):
+  cell border cutting a 1 m texture occurrence mid-pattern.
+- **128px-only cycling** (fold memo counting the 256 subset while picking
+  from the full pool) and **duplicate-heavy pools** (bank re-declares
+  diffuses) — both fixed in the binding path (§ 1).
+- **Triangle-shaped sampling seams** (per-cell mirror UV variety): mirrored
+  near-identical variant tiles read as seams; the whole mirror mechanism was
+  stripped. No sampling transform exists in the current system.
+
+## 5. Standing laws from this system
+
+- **No `uint` and no integer precision statements in dyn GLSL programs**
+  (GLSL 300 es / ANGLE rejects `precision highp uint` with C1151; the FP
+  failed to compile and the terrain rendered black). Hash work belongs
+  CPU-side and travels as per-vertex float attributes.
+- **`dyn_shaderdebug`'s range guard in shared `commands.cpp` stays
+  untouched** — the variation debug view (`mode 9`) is toggled by its own
+  `dyn_variationdebug` command.
+- **Never reintroduce a periodic slot structure** (linear lattice, block
+  pattern) as a fallback; the verified-random-then-hash ladder in
+  `region_mesh.cpp` is the only accepted degradation path.
+
+## 6. Debug commands (client)
+
+| Command | Effect |
+|---|---|
+| `dyn_texturevariations [<groups> [<cellVoxels>]]` | inspect/tune the split (default 16 groups, cellVoxels 2); `0` disables; applies to newly generated meshes |
+| `dyn_variationdebug` | toggles shader debug mode 9: colors each patch by the bound tile's index in its pool — **two adjacent patches with the same color render the same image** (fold collision / floor case); dark gray = unbound |
+| `dyn_variationpools` | dumps per (material, biome) family: base name, pool size, 256-subset size, pick order (to `client.log`; NeL truncates long lines) |
+
+Also `dyn_landscape.cpp`'s vegetable dump reports the *rendered* tile, so it
+cannot contradict the renderer.
+
+## 7. Data quirks (pre-existing, kept)
+
+- `earth.cfg` lists `j-terrauxjungle` (typo of `j-terreauxjungle`), so
+  Earth's `top[0]` binds nothing — same in legacy data; candidate for a data
+  fix if Earth ground looks untextured.
+- Prime-roots families (`pr-sol-stalagmite`, …) are absent from
+  `jungle.smallbank` and bind nothing (combined bank, pre-existing).
+
+## 8. Testing & validation
+
+- Unit suite: `ryzom_dynworld_material_definition_test`
+  (`ryzom/tools/server/test_modules/game_share_test/`,
+  `test_dynworld_material_definition.cpp`), 6 tests — see
+  `docs/UnitTesting.md` for the test-home rules. Run:
+  `PATH="/d/Programmation/ryzomcore/pipeline/client_dev/local:$PATH"
+  build/bin/Release/ryzom_dynworld_material_definition_test.exe`.
+- Runtime validation: sandbox client in `pipeline/client_dev/local`
+  (see `docs/TestEnvironmentNotes.md`, `pipeline/client_dev/local/README_SANDBOX.md`),
+  mode-9 + production views of a slope spot and a cliff spot; pools checked
+  via `dyn_variationpools`. Final state 2026-11-22: floor clean, walls
+  random, small-pool wall case accepted (§ 3).

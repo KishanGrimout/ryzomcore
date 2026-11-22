@@ -13,7 +13,7 @@
 //                      (vec4: x = tighten, y = scale, z = displayFactor, w = spare).
 // Consumed attributes: position (loc 0), normal (loc 2), empty (loc 7 —
 //                      the deprecated Empty alias IS Tangent, enum 15; x =
-//                      per-vertex alpha carried in the CRegionSubMesh
+//                      per-vertex alpha, carried in the CRegionSubMesh
 //                      Tangent/Empty pad slot = legacy vp1 v[7]).
 // Outputs            : gl_Position, ecPos (NeL-space eye position, loc 0),
 //                      texCoord0/1/2 (locs 8/9/10, same varying contract as
@@ -38,8 +38,15 @@ void main()
 	// eye space (fog depth axis = ecPos.y in NeL space for the fragment fog).
 	ecPos = inverseProjectionBasis * gl_Position;
 
-	// o[TEX0] = scaled object position (asm: MUL R0, R0, c[5].xxxx)
-	texCoord0 = vec4(position.xyz * landscapeParams.y, 0.0);
+	// o[TEX0] = scaled object position (asm: MUL R0, R0, c[5].xxxx); the .w
+	// component is unused texture-wise (the asm VP's o[TEX0].w is garbage but
+	// unread — its PP only swizzles xyz). Here it forwards the per-submesh
+	// bound-variation index (staged in the Empty channel .y by
+	// bindRegionMeshTexture, -1 = unbound) to the FP's variation-index debug
+	// view (landscapeParams.w == 9); the production path never reads .w.
+	// A per-submesh mirror-variety scheme that used .w was reverted
+	// 2026-11-22, see DYNWORLD_TEXTURE_VARIATIONS_PLAN.md — debug use only.
+	texCoord0 = vec4(position.xyz * landscapeParams.y, empty.y);
 
 	// o[TEX2] = (object normal, w = per-vertex alpha).
 	// PARITY NOTE (corrected): the asm reads "MOV R0.w, v[7].x". In the GL3

@@ -53,6 +53,20 @@
 //   8 — object normal as color: abs(texCoord2.rgb). Flat ground must be
 //       green-dominant (0,1,0); cliffs red/blue-dominant. Paints the
 //       delivered normal varying (the weights' source data).
+//   9 — variation index as color: texCoord0.w = the bound tile's 0-based
+//       index inside the material's variation pool (staged per submesh into
+//       the Empty channel .y by bindRegionMeshTexture, forwarded by the VP;
+//       -1/unbound paints dark gray). Two adjacent patches showing the SAME
+//       color render the SAME texture image — the direct view for spotting
+//       accidental repeats (variant-count fold collisions, region-seam
+//       repeats). Set via 'dyn_variationdebug'.
+//
+// (An earlier, unrelated mode 9 "variation mirror bits" view existed for a
+// per-submesh mirror variety feature, reverted 2026-11-22: the mirror-orientation
+// junctions stayed visible wherever two near-identical variant tiles met,
+// producing triangle-shaped sampling seams. The variation scheme now relies on
+// the slot lattice + doubled variant pool only — see
+// DYNWORLD_TEXTURE_VARIATIONS_PLAN.md.)
 
 void main()
 {
@@ -114,6 +128,22 @@ void main()
 		return;
 	}
 
+	if (dbg == 9)
+	{
+		// Variation index as color (per-submesh bound-tile identity staged
+		// in texCoord0.w; see header). cos-palette: 16 slots spread over the
+		// hue wheel (22.5 deg per index), constant per patch since the index
+		// is uniform within a submesh. vid < 0 = unbound (dark gray).
+		float vid = floor(texCoord0.w + 0.5);
+		vec3 palette;
+		if (vid < 0.0)
+			palette = vec3(0.08);
+		else
+			palette = 0.5 + 0.5 * cos(6.28318 * (vid / 16.0 + vec3(0.0, 0.33, 0.67)));
+		fragColor = vec4(palette, 1.0);
+		return;
+	}
+
 	// Production path (modes 0 and 6).
 	// Normalized normal. The asm transforms with the inverse transpose
 	// (state.matrix.modelview.invtrans) into eye space and normalizes;
@@ -122,16 +152,19 @@ void main()
 	// normalize the varying directly (documented Phase-3 parity note).
 	vec3 n = normalize(texCoord2.xyz);
 
-	// Triplanar diffuse fetch, asm coordinate swizzles replicated exactly.
+	// Triplanar diffuse fetch, asm coordinate swizzles replicated exactly
+	// (texCoord0.xyz = scaled object position, meters).
+	vec3 tp = texCoord0.xyz;
+
 	// X plane: texture 1, coord (z, y), weight texCoord1.x (asm: MUL R2)
-	vec4 lit = texture(sampler1, vec2(texCoord0.z, texCoord0.y)) * texCoord1.x;
+	vec4 lit = texture(sampler1, vec2(tp.z, tp.y)) * texCoord1.x;
 	// Y plane: texture 1, coord (z, x), weight texCoord1.y (asm: MAD)
-	lit += texture(sampler1, vec2(texCoord0.z, texCoord0.x)) * texCoord1.y;
+	lit += texture(sampler1, vec2(tp.z, tp.x)) * texCoord1.y;
 	// Z plane: coord (y, x), weight texCoord1.z; asm picks texture 0 on the
 	// floor (normal.z > 0) and texture 1 on the ceiling via SLT/ABS/CMP.
 	vec4 zTex = (texCoord2.z > 0.0)
-		? texture(sampler0, vec2(texCoord0.y, texCoord0.x))
-		: texture(sampler1, vec2(texCoord0.y, texCoord0.x));
+		? texture(sampler0, vec2(tp.y, tp.x))
+		: texture(sampler1, vec2(tp.y, tp.x));
 	lit += zTex * texCoord1.z;
 
 	// Sun lighting, light table entry 0 (asm: state.light[0]). dirOrPos holds

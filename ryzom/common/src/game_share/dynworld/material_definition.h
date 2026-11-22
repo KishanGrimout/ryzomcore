@@ -32,7 +32,27 @@ public:
 	CMaterialTextureDef(const std::string& baseName)
 		: m_baseName(baseName) {}
 	std::string m_baseName;
-	std::vector<uint16> m_variations; // TileBank tile indices
+	std::vector<uint16> m_variations; // TileBank tile indices (all resolutions)
+	std::vector<uint16> m_variations256; // Subset of m_variations using 256x256 tiles
+
+	/// The pool the variation selection draws from: the 256px tiles when the
+	/// family has any (crisper at the shared 1 m repeat; 128px reuse suspended
+	/// 2026-11-22 by user decision), falling back to the full pool for
+	/// families/banks without 256px tiles. pickVariation, the carve-time fold
+	/// count and the debug-view index must all read THIS same pool
+	/// (same-pool invariant, see CRegionMesh::initMesh).
+	const std::vector<uint16>& pickPool() const
+	{
+		return m_variations256.empty() ? m_variations : m_variations256;
+	}
+
+	/// Pick the tile to render for a texture-variation slot. Draws from
+	/// pickPool(). Distinct seeds below the candidate count map to distinct
+	/// tiles, so callers use the spatial variation slot index as seed (see
+	/// CRegionMesh texture variation grouping: neighbors differ by seed,
+	/// hence never repeat the same tile). Returns 0xFFFF when nothing is
+	/// bound.
+	uint16 pickVariation(uint32 seed) const;
 };
 
 class CMaterialTextureSet

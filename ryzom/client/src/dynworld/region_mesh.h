@@ -34,6 +34,8 @@ class CRegionSubMesh
 public:
 	static const uint InvalidIndex = 0xFFFFFFFF;
 
+	CRegionSubMesh() {}
+
 	void reserve(uint verticesCount, uint indicesCount, Voxel::BiomeType biome, Voxel::MaterialType materialType);
 	void addTriangle(uint* sourceIndices, const TDecodedVertex** vertices);
 	void bindBuffers();
@@ -47,6 +49,14 @@ public:
 	Voxel::BiomeType m_materialBiome;
 	Voxel::MaterialType m_materialType;
 
+	// Debug: 0-based position of the tile this submesh renders inside its
+	// family's variation pool (the actual image identity — fold collisions
+	// and region-seam repeats show up as two touching patches with the same
+	// index). Set by bindRegionMeshTexture; -1 = unbound/no tile. Staged to
+	// the shaders in the Empty channel .y (read as texCoord0.w, only
+	// consumed by the FP variation-index debug view).
+	float m_variationIndex;
+
 	NLMISC::CSmartPtr<NL3D::ITexture> DiffuseTop;
 	NLMISC::CSmartPtr<NL3D::ITexture> DiffuseSide;
 };
@@ -59,9 +69,40 @@ class CRegionMesh : public IRegionMesh
 public:
 	static uint s_getSubMeshIndex(Voxel voxel);
 
+	// --- Texture variation grouping ---
+	// Breaks up the visible tiling by carving each (biome, material) surface
+	// into texture-variant slots, one submesh per slot. Triangles land in a
+	// slot through a *sheared lattice* of the world-space quantized cell:
+	// slot = (A*cx + B*cy + C*cz) mod groups. With the default groups = 16
+	// the per-region shear is a signed assignment of {2, 3, 4} (4 kept on
+	// z): any nonempty signed subset sum of {2, 3, 4} lies in [-9, 9] \ {0},
+	// so it is never 0 mod 16: ALL 26 neighbors of a cell (axis,
+	// face-diagonal and corner) always land in a different slot -- unlike
+	// arbitrary coefficients, which admit vanishing directions that line
+	// same-slot cells up into visible diagonal stripes. Two adjacent patches
+	// can never show the same texture while the material has at least
+	// 'groups' variants. Within a family the slot is folded to the
+	// material's real variant count at carve time (submesh count = variant
+	// count). Cell boundaries are displaced by a smooth value-noise (world
+	// space), so patches are organic, not squares; everything is a pure
+	// function of world position, hence identical at every lod and
+	// re-extraction.
+	//
+	// The texture itself is bound per slot (bindRegionMeshTexture uses the
+	// slot index as the pickVariation seed over ALL the bank's tiles for the
+	// material -- 256px and 128px variants are distinct images, not
+	// resolutions of one another), so adjacent slots use distinct tiles
+	// without any per-surface state.
+	static uint s_variationGroups;
+	static uint s_variationCellVoxels; // in lod0 voxels (1 lod0 voxel = 0.5 m)
+	// Far lods keep a single slot per family (variation disabled there).
+	// Clamping to >= 1 also guards mesh generation against a zero-sized
+	// submesh array when the split is tuned off entirely.
+	static uint s_variationGroupCount(uint meshLod) { return meshLod < 2 ? (s_variationGroups < 1u ? 1u : s_variationGroups) : 1; }
+
 	CRegionMesh();
 	virtual ~CRegionMesh();
-	virtual void initMesh(const TDecodedMesh& mesh) override;
+	virtual void initMesh(const TDecodedMesh& mesh, uint meshLod, const NLMISC::CVectorI& worldOrigin) override;
 
 	std::vector<CRegionSubMesh*> m_submeshes;
 	NLMISC::CAABBox m_bv;

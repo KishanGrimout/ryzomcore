@@ -71,7 +71,20 @@ together with the dyn session routing, never partially.
 - Shader debug: `dyn_shaderdebug <n>` — writes the fragment-stage debug selector
   into `landscapeParams.w` (0 = production, 1 flat magenta, 2 unlit textured,
   3 lighting only, 4 fog only, 5 texcoords as color, 6 production color with
-  alpha forced 1). Applies immediately, no program rebuild.
+  alpha forced 1, 7 triplanar weights as color, 8 object normal as color).
+  Applies immediately, no program rebuild. (Mode 9, the texture-variation-index
+  view, is reachable through `dyn_variationdebug` below — `dyn_shaderdebug`'s
+  0..8 range guard lives in the shared `commands.cpp` which stays out of the
+  dynworld footprint.)
+- Texture variation: `dyn_texturevariations [<groups> [<cellSize>]]` — inspect/
+  tune the mesh texture-variation split (default 16 groups; applies to newly
+  generated meshes). `dyn_variationdebug` — toggles fragment mode 9, coloring
+  each patch by the bound tile's index inside its material's variation pool:
+  two adjacent patches with the SAME color render the SAME texture (fold
+  collision / region-seam repeat); dark gray = unbound. `dyn_variationpools` —
+  dumps per (material, biome) family the bound pool composition and pick order
+  (ground truth behind the mode-9 colors). System reference for the whole
+  variation mechanism: `docs/DynLandscapeTextureVariations.md`.
 - Position/camera: `dyn_refreshpos`, `dyn_igdist`, `dyn_prefetchextents`.
 - Lod/render switches: `dyn_baselod`, `dyn_maxlod`, `dyn_fardist`, `dyn_useVP`,
   `dyn_usePP`, `dyn_reloadenvconfig`, `dyn_renderoldlandscape`.

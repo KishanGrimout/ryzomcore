@@ -458,26 +458,57 @@ IRegionMesh* CDynLandscapeUser::generateMesh(TGenericSectorId sectorId, uint lod
 	buildSoftSoilTable(soilIds);
 	vegetPlacementsFromMesh(sectorId, lod, soilIds, decodedMesh, regMesh);
 
-	bindRegionMeshTexture(regMesh);
+	bindRegionMeshTexture(regMesh, sectorId, lod);
 
 	return regMesh;
 }
 
-void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh)
+void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorId sectorId, uint lod)
 {
-	for (CRegionSubMesh* submesh : mesh->m_submeshes)
+	(void)sectorId;
+	// slot == submesh array slot within the (biome, material) family (see
+	// CRegionMesh texture variation grouping): submeshIndex = family*K + slot,
+	// with the slot computed directly at the family's effective count
+	// W = min(groupCount, variantCount) at carve time. Adjacent cells carry
+	// distinct slots (region_mesh.cpp's steepness-gated torus tables: flat
+	// surfaces are z-free, walls keep the vertical dimension; the guarantee
+	// holds up to the neighborhood actually solved), and pickVariation
+	// maps distinct slots below the candidate count to distinct tile
+	// variants, so neighboring patches never show the same texture while the
+	// family has enough variants.
+	const uint groupCount = CRegionMesh::s_variationGroupCount(lod);
+	for (uint subIdx = 0; subIdx < mesh->m_submeshes.size(); ++subIdx)
 	{
+		CRegionSubMesh* submesh = mesh->m_submeshes[subIdx];
 		if (submesh != nullptr)
 		{
 			const CMaterialDefinition* matDef = CMaterialLibrary::instance().getMaterialDef(submesh->m_materialType);
 			const CMaterialTextureSet* textSet = matDef->getTextureSet(submesh->m_materialBiome);
 			CTileBank& tileBank = _Landscape->getLandscape().TileBank;
+			const uint variationSlot = subIdx % groupCount;
 			if (!textSet->m_textures.empty())
 			{
 				const CMaterialTextureDef& textDef = textSet->m_textures[0];
-				if (!textDef.m_variations.empty())
+				uint16 tileID = textDef.pickVariation(variationSlot);
+				if (tileID != 0xFFFFu)
 				{
-					uint16 tileID = textDef.m_variations[0];
+					// Position of the picked tile inside the family's pick
+					// pool = the bound image's identity: equal indices on
+					// adjacent patches mean the same texture is rendered
+					// twice (the FP variation-index debug view colors by
+					// this). Same-pool invariant: scan pickPool(), the pool
+					// pickVariation drew from.
+					sint variantIdx = -1;
+					const std::vector<uint16>& pickPool = textDef.pickPool();
+					for (uint v = 0; v < pickPool.size(); ++v)
+					{
+						if (pickPool[v] == tileID)
+						{
+							variantIdx = (sint)v;
+							break;
+						}
+					}
+					submesh->m_variationIndex = (float)variantIdx;
 					CTile* tile = tileBank.getTile(tileID);
 					const std::string& textName = tile->getRelativeFileName(CTile::diffuse);
 					submesh->DiffuseTop = _Landscape->getLandscape().findTileTexture(tileBank.getAbsPath() + textName, false);
@@ -487,13 +518,25 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh)
 			if (!textSet->m_texturesSides.empty())
 			{
 				const CMaterialTextureDef& textDef = textSet->m_texturesSides[0];
-				if (!textDef.m_variations.empty())
+				uint16 tileID = textDef.pickVariation(variationSlot);
+				if (tileID != 0xFFFFu)
 				{
-					uint16 tileID = textDef.m_variations[0];
 					CTile* tile = tileBank.getTile(tileID);
 					const std::string& textName = tile->getRelativeFileName(CTile::diffuse);
 					submesh->DiffuseSide = _Landscape->getLandscape().findTileTexture(tileBank.getAbsPath() + textName, false);
 				}
+			}
+
+			// Stage the variation index for the FP debug view: write the
+			// Empty channel .y of every vertex (x = alpha untouched —
+			// read-modify-write per vertex, once per generated mesh).
+			NL3D::CVertexBufferReadWrite vba;
+			submesh->m_vb.lock(vba);
+			const uint vertexCount = submesh->m_vb.getNumVertices();
+			for (uint i = 0; i < vertexCount; ++i)
+			{
+				float* values = (float*)vba.getValueEx(NL3D::CVertexBuffer::Empty, i);
+				values[1] = submesh->m_variationIndex;
 			}
 		}
 	}
@@ -632,6 +675,124 @@ NLMISC_COMMAND(dyn_vegetstats, "Log microvegetation render state + last-frame fa
 		return true;
 	}
 	dynLandscape->logVegetStats();
+	return true;
+}
+
+// Texture variation tuning: each (biome, material) surface of a newly
+// generated mesh is carved into world-space 1 m-aligned cells of
+// s_variationCellVoxels lod0 voxels; cells land in s_variationGroups
+// texture-variant slots through the steepness-gated torus slot tables
+// (see region_mesh.cpp + docs/DynLandscapeTextureVariations.md):
+// no two adjacent cells share a slot, hence no texture, while the family
+// has enough variants. Tight slot counts or solver failure degrade to the
+// structureless cell hash. 0 or 1 group disables the split
+// (one variant per surface). Applies to newly generated meshes only.
+NLMISC_COMMAND(dyn_texturevariations, "Set/inspect the mesh texture variation split", "[<groups> [<cellSizeInLod0Voxels>]]")
+{
+	const uint groups = CRegionMesh::s_variationGroups;
+	const uint cellVoxels = CRegionMesh::s_variationCellVoxels;
+	if (args.empty())
+	{
+		nlinfo("DYNTEXTURE: groups=%u cellVoxels=%u (lod1 groups=%u, lod2 groups=%u)",
+			groups, cellVoxels, CRegionMesh::s_variationGroupCount(1), CRegionMesh::s_variationGroupCount(2));
+		return true;
+	}
+	uint newGroups = 0;
+	fromString(args[0], newGroups);
+	if (newGroups > 32)
+	{
+		nlinfo("DYNTEXTURE: invalid group count %u (max 32)", newGroups);
+		return false;
+	}
+	CRegionMesh::s_variationGroups = newGroups;
+	if (args.size() > 1)
+	{
+		uint newCellVoxels = 0;
+		fromString(args[1], newCellVoxels);
+		if (newCellVoxels < 1 || newCellVoxels > 64)
+		{
+			nlinfo("DYNTEXTURE: invalid cell size %u (1..64 lod0 voxels)", newCellVoxels);
+			return false;
+		}
+		CRegionMesh::s_variationCellVoxels = newCellVoxels;
+	}
+	nlinfo("DYNTEXTURE: groups=%u cellVoxels=%u (applies to newly generated meshes)", CRegionMesh::s_variationGroups, CRegionMesh::s_variationCellVoxels);
+	return true;
+}
+
+// Texture-variation-index debug view. Equivalent to fragment debug mode 9
+// (fragment selector lives in dyn_landscape.cpp g_shaderDebugMode, staged
+// through the NlDynLandscape UBO's w component) — dyn_shaderdebug's range
+// guard lives in the shared commands.cpp, so the variation view gets its own
+// dynworld command instead of widening that guarded range. Every patch is
+// painted with the color of its bound tile's index inside the material's
+// variation pool: adjacent patches showing the SAME color render the SAME
+// texture (fold collision, region-seam repeat); dark gray = unbound/no tile.
+NLMISC_COMMAND(dyn_variationdebug, "Toggle the texture-variation-index debug view", "")
+{
+	extern float g_shaderDebugMode; // dyn_landscape.cpp
+	g_shaderDebugMode = (g_shaderDebugMode == 9.f) ? 0.f : 9.f;
+	nlinfo("DYNSHADER: variation-index debug view %s (fragment mode %.0f)",
+		g_shaderDebugMode == 9.f ? "ON" : "OFF", g_shaderDebugMode);
+	return true;
+}
+
+// Ground truth for the variation-index debug view: per (material, biome)
+// family, every bound texture def with its base name, the full deduped pool
+// size (all resolutions), the 256px-subset size, the size of the ACTIVE pick
+// pool (pickPool: 256px-preferred, full pool as fallback) and the full pick
+// order with the actual tile filenames (the -128-/-256- token in each name
+// gives the resolution). Correlate a color region from mode 9 to a pool
+// position in this dump. NEL truncates a log line at ~1.1 KB — read the
+// head of long picks=[...] lists.
+NLMISC_COMMAND(dyn_variationpools, "Dump the bound texture-variation pools per (material, biome) family", "")
+{
+	extern ULandscape *Landscape;
+	CDynLandscapeUser* dynLandscape = dynamic_cast<CDynLandscapeUser*>(Landscape);
+	if (dynLandscape == nullptr)
+	{
+		nlinfo("DYNSHADER: no dyn landscape (not in a dyn world session)");
+		return true;
+	}
+	const NL3D::CTileBank& tileBank = dynLandscape->getLandscape()->getLandscape().TileBank;
+	const CMaterialLibrary& lib = CMaterialLibrary::instance();
+	for (uint matId = 0; matId <= lib.getMaxMaterialId(); ++matId)
+	{
+		const CMaterialDefinition* matDef = lib.getMaterialDef(matId);
+		if (matDef == nullptr)
+			continue;
+		for (uint biomeId = 0; biomeId <= lib.getMaxEnvironmentId(); ++biomeId)
+		{
+			const CMaterialTextureSet* textSet = matDef->getTextureSet(biomeId);
+			if (textSet == nullptr)
+				continue;
+			for (uint pass = 0; pass < 2; ++pass)
+			{
+				const std::vector<CMaterialTextureDef>& defs = (pass == 0) ? textSet->m_textures : textSet->m_texturesSides;
+				const char* passName = (pass == 0) ? "top" : "side";
+				for (uint t = 0; t < defs.size(); ++t)
+				{
+					const CMaterialTextureDef& def = defs[t];
+					if (def.m_variations.empty())
+						continue;
+					std::string picks;
+					const std::vector<uint16>& pickPool = def.pickPool();
+					for (uint s = 0; s < pickPool.size(); ++s)
+					{
+						const NL3D::CTile* tile = tileBank.getTile(pickPool[s]);
+						if (tile == nullptr)
+							continue;
+						if (!picks.empty())
+							picks += ", ";
+						picks += tile->getRelativeFileName(NL3D::CTile::diffuse);
+					}
+					nlinfo("DYNSHADER: mat=%s(%u) biome=%u %s[%u] base='%s' pool=%u pool256=%u pickPool=%u picks=[%s]",
+						matDef->getName(), matId, biomeId, passName, t, def.m_baseName.c_str(),
+						(uint)def.m_variations.size(), (uint)def.m_variations256.size(), (uint)pickPool.size(), picks.c_str());
+				}
+			}
+		}
+	}
 	return true;
 }
 
@@ -1351,7 +1512,7 @@ void CDynLandscapeUser::updateGenerateMeshesCommands()
 			CGenerateMeshCommand* command = static_cast<CGenerateMeshCommand*>(commandRes.getCommand());
 			CMapDeferredCommandManager::instance().removeCommand(handle);
 
-			bindRegionMeshTexture(command->m_outMesh);
+			bindRegionMeshTexture(command->m_outMesh, command->m_sectorId, command->m_lod);
 
 			// Check if the new mesh in part of a transition
 			auto inTransitionIt = m_pendingAddRegions[command->m_lod].find(command->m_sectorId);

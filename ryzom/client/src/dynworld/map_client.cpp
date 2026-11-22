@@ -343,7 +343,9 @@ void CMapClient::extractMesh(TGenericSectorId sectorId, IRegionMesh& outputMesh,
 	if (outDecodedMesh != nullptr)
 		*outDecodedMesh = decodedMesh;
 
-	outputMesh.initMesh(decodedMesh);
+	NLMISC::CVectorI worldOrigin;
+	CSectorLod::idToWorldPos(sectorLod, sectorId, worldOrigin);
+	outputMesh.initMesh(decodedMesh, meshLod, worldOrigin);
 }
 
 void CMapClient::regionPagedIn(const TRegion& region, TVolume::Chunk* pChunk, const SectorMetadata& infos)

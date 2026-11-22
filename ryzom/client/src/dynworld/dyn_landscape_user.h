@@ -299,7 +299,7 @@ private:
 	// returns the number of meshes generated
 	uint generateMeshes(const TSectorsList& sectorsToGenerate, uint lod, uint maxExtract = 0xFFFFFFFF);
 	IRegionMesh* generateMesh(TGenericSectorId sectorId, uint lod);
-	void bindRegionMeshTexture(CRegionMesh* mesh);
+	void bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorId sectorId, uint lod);
 	void removeMeshes(const TSectorsList& sectorsToRemove, uint lod);
 	void removeMesh(TGenericSectorId sectorId, uint lod);
 	bool updateMesh(TGenericSectorId sectorId, uint lod);

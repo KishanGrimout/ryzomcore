@@ -17,6 +17,8 @@
 #include "material_definition.h"
 #include "nel/3d/tile_bank.h"
 
+#include <set>
+
 using namespace NLMISC;
 using namespace NL3D;
 
@@ -180,19 +182,61 @@ const CMaterialTextureSet* CMaterialDefinition::getTextureSet(uint biomeId) cons
 	return nullptr;
 }
 
+uint16 CMaterialTextureDef::pickVariation(uint32 seed) const
+{
+	// Draw from pickPool(): the 256px tiles when the family has any, the
+	// full pool otherwise (128px reuse suspended 2026-11-22 by user
+	// decision — see docs/DynLandscapeTextureVariations.md).
+	if (pickPool().empty())
+		return 0xFFFFu;
+	return pickPool()[seed % pickPool().size()];
+}
+
 void CMaterialTextureSet::bindSet(std::vector<CMaterialTextureDef>& matSet, const CTileBank& tileBank)
 {
 	for (uint i = 0; i < matSet.size(); ++i)
 	{
 		CMaterialTextureDef& matDef = matSet[i];
 
+		// Re-binding happens on every flushTiles / continent re-select: start
+		// from scratch or stale indices from a previous bank layout would
+		// accumulate (and could point at the wrong tiles after a bank change).
+		matDef.m_variations.clear();
+		matDef.m_variations256.clear();
+
+		// The bank re-declares the same diffuse bitmap many times: each
+		// tileSet carries the base tile once per alpha-noise transition
+		// variant (and orientation entry), all sharing one diffuse file. In
+		// bank order those duplicates come first, so a pool kept as-is holds
+		// e.g. 124 entries for j-terrejungle but only 14 distinct images
+		// (four 128px + ten 256px). The variation lattice selects slots
+		// 0..groupCount-1 (16 here), i.e. it only ever reads the head of the
+		// pool: with the duplicates left in, every family rendered only its
+		// first handful of 128px bitmaps no matter how large the pool was.
+		// Keep one pool entry per distinct image, first (lowest) bank index
+		// wins.
+		std::set<std::string> seenDiffuse;
 		for (uint ts = 0; ts < tileBank.getTileCount(); ts++)
 		{
 			const CTile* tile = tileBank.getTile(ts);
 			const std::string& tileFilename = tile->getRelativeFileName(CTile::diffuse);
 			if (tileFilename.find(matDef.m_baseName) == 0)
 			{
+				if (!seenDiffuse.insert(tileFilename).second)
+					continue;
 				matDef.m_variations.push_back(ts);
+
+				int tileSet = -1, number = -1;
+				CTileBank::TTileType type = CTileBank::undefined;
+				tileBank.getTileXRef((int)ts, tileSet, number, type);
+				// 256 classification: XRef type when the bank declares it,
+				// plus the -256- filename token as fallback — the legacy bed
+				// banks (e.g. desert.smallbank with f-desert-256-*.tga) leave
+				// their 256 tiles with an undefined XRef type, which emptied
+				// the 256 pool for entire biomes at runtime.
+				if (type == CTileBank::_256x256
+					|| tileFilename.find("-256-") != std::string::npos)
+					matDef.m_variations256.push_back(ts);
 			}
 		}
 	}

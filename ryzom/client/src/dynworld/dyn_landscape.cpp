@@ -1274,17 +1274,17 @@ void CDynLandscape::dumpVegetableData() const
 				continue;
 
 			const CTileVegetableDesc* resolved = resolveVegetDescForGroup((Voxel::BiomeType)envId, (Voxel::MaterialType)matId);
+			const uint16 renderTile = textureSet->m_textures[0].pickVariation(0);
 			if (resolved != nullptr)
 			{
 				nlinfo("DYNVEGET: material '%s' env=%u -> biome-bank vegetDesc OK (main-bank tile %u)",
-					matDef->getName(), envId,
-					textureSet->m_textures[0].m_variations.empty() ? 0xFFFFu : (uint)textureSet->m_textures[0].m_variations[0]);
+					matDef->getName(), envId, (uint)renderTile);
 			}
 			else
 			{
 				nlinfo("DYNVEGET: material '%s' env=%u -> no vegetDesc (main bank tile %s, no biome-bank desc)",
 					matDef->getName(), envId,
-					textureSet->m_textures[0].m_variations.empty() ? "unbound" : "bound but empty");
+					renderTile == 0xFFFFu ? "unbound" : "bound but empty");
 			}
 		}
 	}

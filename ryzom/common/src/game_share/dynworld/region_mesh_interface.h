@@ -24,7 +24,12 @@ class IRegionMesh : public NLMISC::CRefCount
 {
 public:
 	virtual ~IRegionMesh() {}
-	virtual void initMesh(const TDecodedMesh& mesh) = 0;
+	/// meshLod: the mesh lod the decoded mesh was extracted at (its local
+	/// coordinate unit is the resampled voxel size, which doubles per lod).
+	/// worldOrigin: the sector's world origin in meters, to let the mesh
+	/// derive world-space positions (texture variation grouping is computed
+	/// in world space so it is identical at every lod).
+	virtual void initMesh(const TDecodedMesh& mesh, uint meshLod, const NLMISC::CVectorI& worldOrigin) = 0;
 };
 
 #endif

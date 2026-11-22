@@ -217,6 +217,22 @@ target_link_libraries(ryzom_dynworld_vegetation_test
         NeL::3d
 )
 
+add_test_executable(ryzom_dynworld_material_definition_test
+        test_dynworld_material_definition.cpp
+)
+
+target_include_directories(ryzom_dynworld_material_definition_test
+        PRIVATE
+        ${CMAKE_SOURCE_DIR}/ryzom/common/src
+)
+
+target_link_libraries(ryzom_dynworld_material_definition_test
+        PRIVATE
+        NeL::misc
+        Ryzom::gameshare
+        NeL::3d
+)
+
 
 add_test_executable(ryzom_game_share_rt_scenario_check
         rt_scenario_check_test.cpp
