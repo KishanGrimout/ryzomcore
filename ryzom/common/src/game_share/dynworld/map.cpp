@@ -24,12 +24,13 @@
 #include "game_share/dynworld/prefetch_region.h"
 #include "game_share/dynworld/voxel_paging_stats.h"
 
+#include <algorithm>
 #include <limits>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <PolyVox/Raycast.h>
-
+#pragma optmize("",off)
 using namespace NLMISC;
 
 CMapBase::CMapBase()
@@ -343,8 +344,16 @@ bool CMapBase::traceSegment(TLoadingSector::TId localSector, const NLMISC::CVect
 	globalStart *= TLoadingSector::InvVoxelSize;
 	globalEnd *= TLoadingSector::InvVoxelSize;
 
-	const double origin[3] = { globalStart.x, globalStart.y, globalStart.z };
 	const double dir[3] = { globalEnd.x - globalStart.x, globalEnd.y - globalStart.y, globalEnd.z - globalStart.z };
+
+	// nearest-sample grid: the marching-cubes renderer places the density
+	// sample of voxel m at voxel coordinate m (its cube spans m +- 1/2), so a
+	// point p belongs to sample round(p), not floor(p). The DDA therefore runs
+	// in q = p + 1/2, where the cell boundaries fall on integers and cell k
+	// holds sample k (docs/VoxelTerrainCollision.md §8.4). This also makes the
+	// sweep detect a wall at the rendered face instead of half a voxel late
+	// (the old floor sampling let the body sink ~0.25 m into walls).
+	const double origin[3] = { globalStart.x + 0.5, globalStart.y + 0.5, globalStart.z + 0.5 };
 
 	// DDA over the voxel cells the segment crosses (Amanatides & Woo): at
 	// every step advance to the nearest next cell boundary, then test that
@@ -372,24 +381,31 @@ bool CMapBase::traceSegment(TLoadingSector::TId localSector, const NLMISC::CVect
 	}
 
 	{
-		const sint32 lowerX = (sint32)floor(std::min(globalStart.x, globalEnd.x));
-		const sint32 lowerY = (sint32)floor(std::min(globalStart.y, globalEnd.y));
-		const sint32 lowerZ = (sint32)floor(std::min(globalStart.z, globalEnd.z));
-		const sint32 upperX = (sint32)floor(std::max(globalStart.x, globalEnd.x));
-		const sint32 upperY = (sint32)floor(std::max(globalStart.y, globalEnd.y));
-		const sint32 upperZ = (sint32)floor(std::max(globalStart.z, globalEnd.z));
+		const double qEndX = origin[0] + dir[0];
+		const double qEndY = origin[1] + dir[1];
+		const double qEndZ = origin[2] + dir[2];
+		const sint32 lowerX = (sint32)floor(std::min(origin[0], qEndX));
+		const sint32 lowerY = (sint32)floor(std::min(origin[1], qEndY));
+		const sint32 lowerZ = (sint32)floor(std::min(origin[2], qEndZ));
+		const sint32 upperX = (sint32)floor(std::max(origin[0], qEndX));
+		const sint32 upperY = (sint32)floor(std::max(origin[1], qEndY));
+		const sint32 upperZ = (sint32)floor(std::max(origin[2], qEndZ));
 		const TRegion sweepRegion(lowerX, lowerY, lowerZ, upperX, upperY, upperZ);
 		TVolume::AutoReadLockRegion lock(m_volume, sweepRegion);
 
-		// starting inside a blocking voxel is a hit at once (no face to
-		// project on: leave the normal empty, callers treat this specially)
-		if (isBlockingVoxel(m_volume->getVoxel(cell[0], cell[1], cell[2])))
+		// starting inside a blocking (iso-solid) voxel is a hit at once (no
+		// face to project on: leave the normal empty, callers treat this
+		// specially)
+		const Voxel startVoxel = m_volume->getVoxel(cell[0], cell[1], cell[2]);
+		if (getBlockingFieldDensity(startVoxel) >= IsoThreshold)
 		{
 			outHit.m_hit = true;
 			outHit.m_t = 0.f;
 			outHit.m_voxelPos = TVoxelPos(cell[0], cell[1], cell[2]);
 			return true;
 		}
+
+		float previousDensity = getBlockingFieldDensity(startVoxel);
 
 		while (true)
 		{
@@ -405,10 +421,25 @@ bool CMapBase::traceSegment(TLoadingSector::TId localSector, const NLMISC::CVect
 			cell[axis] += step[axis];
 
 			const Voxel voxel = m_volume->getVoxel(cell[0], cell[1], cell[2]);
-			if (isBlockingVoxel(voxel))
+			const float enteredDensity = getBlockingFieldDensity(voxel);
+
+			// iso-level blocking: only a crossing from sub-threshold to solid
+			// blocks (entering a solid mass). The threshold crossing between
+			// the two voxel samples is refined by the MarchingCubesController
+			// interpolation: in q-space the samples sit at cell centers
+			// (half-integers) and the boundary at an integer, so the surface is
+			// (tInterp - 1/2) voxels past the boundary in the traversal
+			// direction; dir[axis] converts voxels to segment t. tInterp is
+			// measured previous -> entered, so a negative step flips the offset
+			// (full-density walls land on the rendered face, half a voxel
+			// before the floor cell boundary).
+			if (previousDensity < IsoThreshold && enteredDensity >= IsoThreshold)
 			{
+				const float tInterp = (IsoThreshold - previousDensity) / (enteredDensity - previousDensity);
+				const float offsetVoxels = (step[axis] > 0) ? (tInterp - 0.5f) : (0.5f - tInterp);
+				const float refined = (float)crossing + offsetVoxels / (float)dir[axis];
 				outHit.m_hit = true;
-				outHit.m_t = (float)crossing;
+				outHit.m_t = (refined < 0.f) ? 0.f : ((refined > 1.f) ? 1.f : refined);
 				outHit.m_voxelPos = TVoxelPos(cell[0], cell[1], cell[2]);
 				// outward face normal: opposite to the traversal direction
 				const float sign = (float)-step[axis];
@@ -420,6 +451,8 @@ bool CMapBase::traceSegment(TLoadingSector::TId localSector, const NLMISC::CVect
 				}
 				return true;
 			}
+
+			previousDensity = enteredDensity;
 		}
 	}
 
@@ -501,6 +534,169 @@ bool CMapBase::getGroundNormal(TLoadingSector::TId localSector, const NLMISC::CV
 	if (voxelOut != nullptr)
 		*voxelOut = groundVoxel;
 
+	return true;
+}
+
+bool CMapBase::getGroundHeight(TLoadingSector::TId localSector, const NLMISC::CVector &estimated, float& outHeight, sint searchMaxVoxels, bool* outWalkable)
+{
+	const CVectorD globalPos = getDoubleGlobalPosition(localSector, estimated);
+	const CVectorD voxelPos = globalPos * TLoadingSector::InvVoxelSize;
+	const sint32 cellX = (sint32)floor(voxelPos.x);
+	const sint32 cellY = (sint32)floor(voxelPos.y);
+	const sint32 cellZ = (sint32)floor(voxelPos.z);
+
+	// sector z origin in voxels, to return a sector-LOCAL height (the caller
+	// and the whole PACS estimation frame work locally; InvalidId has none)
+	sint32 sectorOriginZ = 0;
+	if (localSector != TLoadingSector::InvalidId)
+	{
+		sint32 sectorX, sectorY, sectorZ;
+		TLoadingSector::s_idToPos(localSector, sectorX, sectorY, sectorZ);
+		sectorOriginZ = sectorZ * TLoadingSector::SideSizeInVoxels;
+	}
+
+	// iso crossing of one vertical sample column (GLOBAL voxel z): find the
+	// surface solid cell — climb out of a solid start (input inside the
+	// terrain), else descend to the first solid cell below the input. "Solid"
+	// is the iso field, so sub-threshold sheets are air-like and the
+	// climb/descent paths converge on the same (solid, non-solid above) pair.
+	auto columnCrossing = [&](sint32 cx, sint32 cy, float& outVoxelZ) -> bool
+	{
+		auto groundDensityAt = [&](sint32 z)
+		{
+			return getGroundFieldDensity(getVoxelAt(TVoxelPos(cx, cy, z)));
+		};
+
+		sint32 solidZ = cellZ;
+		float density = groundDensityAt(solidZ);
+		if (density >= IsoThreshold)
+		{
+			sint steps = 0;
+			while (density >= IsoThreshold)
+			{
+				++solidZ;
+				if (++steps > searchMaxVoxels)
+					return false; // fully solid column without an air top in bound
+				density = groundDensityAt(solidZ);
+			}
+			--solidZ; // back onto the last solid cell
+		}
+		else
+		{
+			sint steps = 0;
+			while (true)
+			{
+				--solidZ;
+				if (++steps > searchMaxVoxels)
+					return false; // no ground within the search bound
+				density = groundDensityAt(solidZ);
+				if (density >= IsoThreshold)
+					break;
+			}
+		}
+
+		// threshold crossing between the solid sample and the non-solid
+		// sample above it (MarchingCubesController interpolation). The
+		// renderer places sample m at voxel coordinate m, so the surface
+		// between samples m and m+1 is at m + t; a full solid under a zero
+		// sample crosses at t = 0.5, i.e. half a voxel above the last sample
+		// (exactly the rendered top). Keeping the +0.5 that the old floor-cell
+		// model needed floated the player ~0.25 m above the mesh
+		// (docs/VoxelTerrainCollision.md §8.4).
+		const float below = groundDensityAt(solidZ);
+		const float above = groundDensityAt(solidZ + 1);
+		const float t = (IsoThreshold - below) / (above - below);
+		outVoxelZ = float(solidZ) + t;
+		return true;
+	};
+
+	// ground at the column under the position (fallback and interpolation base)
+	float columnZ = 0.f;
+	if (!columnCrossing(cellX, cellY, columnZ))
+		return false;
+
+	// Lateral interpolation: the rendered surface is the marching-cubes field
+	// interpolated between the four surrounding sample columns, so a
+	// per-column (piecewise-constant in x,y) height makes the body follow a
+	// z staircase and jitter on visually smooth ground (finding §6.10) and
+	// leaves the body on the column's top edge while the mesh drops across the
+	// cell (a 2.4 m float at a cliff edge, finding §6.12). Always blend the
+	// iso crossings of the 4 surrounding columns; fall back to the exact
+	// column only when a corner has no ground (sector edge, void column).
+	const float fx = float(voxelPos.x) - float(cellX);
+	const float fy = float(voxelPos.y) - float(cellY);
+	float surfaceVoxelZ = columnZ;
+
+	// walkability from the same 4-column height field: its gradient is the
+	// unbounded local slope, so a cliff face (a column crossing far above its
+	// neighbour) and any ramp over the limit are refused while a gentle slope
+	// passes (findings §6.12).
+	bool patchFound = false;
+	{
+		float z10, z01, z11;
+		if (columnCrossing(cellX + 1, cellY, z10)
+			&& columnCrossing(cellX, cellY + 1, z01)
+			&& columnCrossing(cellX + 1, cellY + 1, z11))
+		{
+			patchFound = true;
+			const float zx0 = columnZ + (z10 - columnZ) * fx;
+			const float zx1 = z01 + (z11 - z01) * fx;
+			surfaceVoxelZ = zx0 + (zx1 - zx0) * fy;
+
+			const float dhdx = (z10 - columnZ) * (1.f - fy) + (z11 - z01) * fy;
+			const float dhdy = (z01 - columnZ) * (1.f - fx) + (z11 - z10) * fx;
+			const float patchNormalZ = 1.f / sqrtf(1.f + dhdx * dhdx + dhdy * dhdy);
+			if (outWalkable != nullptr)
+				*outWalkable = patchNormalZ >= MaxWalkableNormalZ;
+		}
+	}
+
+	// no 4-column patch (a corner has no ground): keep the exact column as the
+	// ground. The local slope is unknown, so do not block on it — the void
+	// destination rule is what keeps a body from walking off the edge, and a
+	// body already past the edge must stay free to come back.
+	if (!patchFound && outWalkable != nullptr)
+		*outWalkable = true;
+
+	outHeight = (surfaceVoxelZ - float(sectorOriginZ)) * TLoadingSector::VoxelSize;
+	return true;
+}
+
+bool CMapBase::getBlockingTopHeight(sint32 x, sint32 y, sint32 fromCellZ, float& outVoxelZ, sint searchMaxVoxels)
+{
+	auto blockingDensityAt = [&](sint32 z)
+	{
+		return getBlockingFieldDensity(getVoxelAt(TVoxelPos(x, y, z)));
+	};
+
+	// the hit cell is solid by construction; stay robust and walk down to the
+	// nearest solid cell if the caller's cell is not (bounded)
+	sint32 solidZ = fromCellZ;
+	sint steps = 0;
+	while (blockingDensityAt(solidZ) < IsoThreshold)
+	{
+		--solidZ;
+		if (++steps > searchMaxVoxels)
+			return false;
+	}
+
+	// climb to the top of the contiguous blocking-solid mass (a sub-threshold
+	// cell ends it, so an overhang above air reports the overhang top, not the
+	// ground below)
+	steps = 0;
+	while (blockingDensityAt(solidZ + 1) >= IsoThreshold)
+	{
+		++solidZ;
+		if (++steps > searchMaxVoxels)
+			return false;
+	}
+
+	const float below = blockingDensityAt(solidZ);
+	const float above = blockingDensityAt(solidZ + 1);
+	const float t = (IsoThreshold - below) / (above - below);
+	// sample-at-integer render convention: surface at solidZ + t (see
+	// getGroundHeight / docs/VoxelTerrainCollision.md §8.4)
+	outVoxelZ = float(solidZ) + t;
 	return true;
 }
 

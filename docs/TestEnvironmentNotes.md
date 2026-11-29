@@ -23,6 +23,11 @@
   environment.
 - Related note: `nel_ligo_test` needed `redist\nel_tools_win_x64` on PATH for
   `libxml2.dll` (pre-existing repo dependency, unrelated to dynworld).
+- **`ryzom_dynworld_vegetation_test` / `ryzom_dynworld_material_definition_test` need the
+  deployment dirs on PATH** (`freetype.dll`, `jpeg62.dll`, `libpng16.dll`). The dirs live
+  one level **above** the `code\` working copy — `D:\Programmation\ryzomcore\pipeline\client_dev\local`
+  (not `code\pipeline\client_dev\local`, which exists but holds no DLLs). Symptom of the
+  wrong root: exit `0xC0000135` with zero gtest output.
 
 ## 2. Conventions for dynworld tests
 
@@ -50,6 +55,15 @@ From the 2026-11-08 session (root-cause hunting near invisible walls):
   suite before trusting any crash signal.
 - Useful control: older exes in the same environment still passing at the same moments
   indicates an environment/edit issue, not the code under test.
+- **`0xC00000FD` (stack overflow) with zero gtest/`stderr` output, even before the first
+  statement of the test body** (2026-11-28): a test that declared **two**
+  `NLPACS::CCollisionSurfaceTemp` locals died in the function prologue (`__chkstk` probes
+  the frame before any statement runs, so no debug print appears). That type carries
+  `uint16 OChainLUT[65536]` + `CSurfaceLUTEntry SurfaceLUT[65536]` ≈ **384 KB**; two plus
+  the gtest frame exceed the default 1 MB thread stack. Hold **one** instance per test and
+  reuse it (`CDynGlobalRetriever::testCylinderMove` clears `CollisionDescs` on entry), or
+  heap-allocate. Same lesson as the mangled-edit rule: "no output at all" points at
+  prologue/static-init, not at the code under test.
 
 ## 4. Validation configuration
 

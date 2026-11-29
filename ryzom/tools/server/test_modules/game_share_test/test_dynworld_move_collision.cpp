@@ -14,10 +14,11 @@
 //
 // Geometry conventions (voxel = 0.5 m; the 64^3 chunk spans 0..31.5 m):
 // - ground slab: voxel z 0..2 filled with full-density Raw; the resulting
-//   getMeanHeight stand z on flat ground is 1.5 m
+//   getMeanHeight stand z on flat ground is 1.25 m (sample-at-integer render
+//   convention: full solid sample 2 under air sample 3 crosses at 2.5 voxels)
 // - the test entity stands on the ground (estimation z = stand z); its
-//   feet cell is voxel z 3, and the body sweep cells are the three voxels
-//   above it (z 4..6)
+//   feet cell is the surface sample z 2, and the body sweep samples are the
+//   three cells above it (z 3..5)
 // moves in the tests are short, realistic per-tick displacements
 // coordinates stay positive so voxel-space floor() is exact
 
@@ -95,7 +96,7 @@ namespace {
 		}
 	};
 
-	const float CTestMap::GroundStandZ = 1.5f;
+	const float CTestMap::GroundStandZ = 1.25f;
 
 	// vertical full wall of Raw at voxel x = WallX: a real wall face of any
 	// height, well above the body sweep cells
@@ -221,12 +222,35 @@ namespace {
 		}
 	};
 
+	// fixture: a cliff lip. The slab ends at voxel x = EdgeX; east of it is
+	// void (no ground at all) and the lip column itself holds only a lone
+	// sub-threshold Raw band over the void, like generated terrain at a cliff
+	// edge. That column has no iso crossing, so the marching-cubes mesh has
+	// no surface there and the mesh visually drops at the lip.
+	struct CCliffLipMap : public CTestMap
+	{
+		static const sint32 EdgeX = 24; // world x = 12 m
+
+		CCliffLipMap()
+		{
+			for (sint32 y = 0; y < ChunkSide; ++y)
+			{
+				for (sint32 x = EdgeX; x < ChunkSide; ++x)
+					for (sint32 z = 0; z <= GroundTopZ; ++z)
+						map.setVoxelAt(TVoxelPos(x, y, z), Voxel());
+
+				Voxel band = fullSolid();
+				band.setDensity(47); // sub-threshold: invisible in the mesh
+				map.setVoxelAt(TVoxelPos(EdgeX, y, GroundTopZ + 1), band);
+			}
+		}
+	};
+
 	// convenient accessors to the desc content
 	const NLPACS::CCollisionSurfaceDesc &firstDesc(NLPACS::CCollisionSurfaceTemp &cst)
 	{
 		return *cst.CollisionDescs.begin();
 	}
-
 } // anonymous namespace
 
 TEST(DynworldMoveCollisionTest, FlatSweepProducesNoCollisionDesc)
@@ -249,8 +273,10 @@ TEST(DynworldMoveCollisionTest, WallColumnBlocksAtTheFaceWithANormal)
 {
 	CWallMap testMap;
 
-	// march east into the full-height wall face: the face is at world
-	// x = 16.0 m, contact at t = (16 - 12) / 8 = 0.5, face normal toward -x
+	// march east into the full-height wall face. Sample-at-integer render
+	// convention puts the full-density face at world x = 15.75 m (voxel 31.5);
+	// the radius-0.4 leading ray starts at x = 12.4, so the body touches at
+	// t = (15.75 - 12.4) / 8 = 0.41875, face normal toward -x
 	NLPACS::CCollisionSurfaceTemp cst;
 	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
 		CTestMap::posAt(12.f, 4.f),
@@ -261,7 +287,7 @@ TEST(DynworldMoveCollisionTest, WallColumnBlocksAtTheFaceWithANormal)
 	ASSERT_EQ(1, descs->size());
 	const NLPACS::CCollisionSurfaceDesc &desc = firstDesc(cst);
 
-	EXPECT_NEAR(0.5, desc.ContactTime, 1e-5);
+	EXPECT_NEAR(0.41875, desc.ContactTime, 1e-5);
 	EXPECT_NEAR(-1.0, desc.ContactNormal.x, 1e-5);
 	EXPECT_NEAR(0.0, desc.ContactNormal.y, 1e-5);
 	EXPECT_NEAR(0.0, desc.ContactNormal.z, 1e-9);
@@ -269,6 +295,49 @@ TEST(DynworldMoveCollisionTest, WallColumnBlocksAtTheFaceWithANormal)
 	// unresolvable surface: the move container treats this as a wall
 	EXPECT_EQ(-1, desc.ContactSurface.RetrieverInstanceId);
 	EXPECT_EQ(-1, desc.ContactSurface.SurfaceId);
+}
+
+TEST(DynworldMoveCollisionTest, BodyFlushAgainstAWallCanWalkAway)
+{
+	CWallMap testMap;
+
+	// the body stopped flush against the rendered wall face at x = 15.75 m
+	// (radius 0.4 -> axis at x = 15.35). Walking AWAY must stay free: the
+	// radius-ray sample on the wall side starts embedded in the solid (t = 0)
+	// and used to pin the body there forever. Only contacts whose normal
+	// opposes the move may block, so this embedded hit (normal along the move)
+	// is ignored and the body escapes.
+	NLPACS::CCollisionSurfaceTemp cst;
+	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
+		CTestMap::posAt(15.35f, 4.f),
+		NLMISC::CVector(-1.f, 0.f, 0.f),
+		0.4f,
+		cst);
+
+	EXPECT_EQ(&cst.CollisionDescs, descs);
+	ASSERT_TRUE(descs->empty());
+}
+
+TEST(DynworldMoveCollisionTest, BodyFlushAgainstAWallStillBlocksMovingIn)
+{
+	CWallMap testMap;
+
+	// from the same flush position, walking INTO the wall is still refused:
+	// the wall-side radius ray is embedded (t = 0) and its outward normal
+	// opposes the move. Guards the walk-away fix against muting the block.
+	NLPACS::CCollisionSurfaceTemp cst;
+	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
+		CTestMap::posAt(15.35f, 4.f),
+		NLMISC::CVector(1.f, 0.f, 0.f),
+		0.4f,
+		cst);
+
+	ASSERT_EQ(1, descs->size());
+	const NLPACS::CCollisionSurfaceDesc &desc = firstDesc(cst);
+
+	EXPECT_NEAR(0.0, desc.ContactTime, 1e-5);
+	EXPECT_NEAR(-1.0, desc.ContactNormal.x, 1e-5);
+	EXPECT_NEAR(0.0, desc.ContactNormal.y, 1e-5);
 }
 
 TEST(DynworldMoveCollisionTest, SingleVoxelBumpIsAutoStepped)
@@ -286,27 +355,29 @@ TEST(DynworldMoveCollisionTest, SingleVoxelBumpIsAutoStepped)
 	EXPECT_EQ(&cst.CollisionDescs, descs);
 	ASSERT_TRUE(descs->empty());
 
-	// and the destination ground is the step top
+	// and the destination ground is the step top (full solid sample 3 under
+	// air sample 4 crosses at 3.5 voxels = 1.75 m)
 	NLPACS::UGlobalPosition endPos;
 	endPos.InstanceId = TLoadingSector::InvalidId;
 	endPos.LocalPosition.Estimation = NLMISC::CVector(16.f, 4.f, CTestMap::GroundStandZ);
-	EXPECT_FLOAT_EQ(2.f, testMap.retriever.getMeanHeight(endPos));
+	EXPECT_FLOAT_EQ(1.75f, testMap.retriever.getMeanHeight(endPos));
 }
 
 TEST(DynworldMoveCollisionTest, GentleOneVoxelDownslopeIsNotPhantomBlocked)
 {
 	CGentleDipMap testMap;
 
-	// the start column holds the query z inside its (half-density) surface
-	// voxel, the dip column is entered from air above: both must read the
-	// same kind of ground, exactly one voxel apart (was two before the
-	// getMeanHeight climb/descent paths were unified)
+	// iso ground (plan B7): the surface is the threshold crossing between the
+	// solid sample and the half-density sample above it, continuous. The start
+	// column's rim (d127 on a full sample) reads 0.998, the dip floor (d127 on
+	// the full slab) 0.498: exactly one voxel apart, so the descent is
+	// walkable. (The old base+fraction+floor read 1.0 / 0.5.)
 	NLPACS::UGlobalPosition startPos = CTestMap::posAt(8.f, 4.f);
 	startPos.LocalPosition.Estimation.z = 1.0f;
 	NLPACS::UGlobalPosition endPos(startPos);
 	endPos.LocalPosition.Estimation.x += 2.f; // world x = 10 m: dip column
-	EXPECT_FLOAT_EQ(1.0f, testMap.retriever.getMeanHeight(startPos));
-	EXPECT_FLOAT_EQ(0.5f, testMap.retriever.getMeanHeight(endPos));
+	EXPECT_NEAR(0.998f, testMap.retriever.getMeanHeight(startPos), 0.001f);
+	EXPECT_NEAR(0.498f, testMap.retriever.getMeanHeight(endPos), 0.001f);
 
 	// a one-voxel descent is walkable: no desc of any kind
 	NLPACS::CCollisionSurfaceTemp cst;
@@ -429,13 +500,16 @@ TEST(DynworldMoveCollisionTest, PartialSurfaceSheetDoesNotPhantomBlock)
 {
 	CPartialSheetMap testMap;
 
-	// ground walk: the input z = GroundStandZ already sits in the full-solid
-	// voxel 3 below the sheet; walking down from there the first full
-	// non-Air voxel (d255) reports its top, floored back to 2.0: the sheet's
-	// 15% density fraction is below one voxel and the floor drops it
+	// ground walk (iso semantics): the surface is the threshold crossing
+	// between the full-solid sample 3 and the sub-threshold 15% sheet above
+	// it: 3 + (127.5 - 255) / (38 - 255) = 3.5876 voxels = 1.7938 m
+	// (sample-at-integer render convention, docs/VoxelTerrainCollision.md
+	// §8.4). Continuous, not floored.
 	NLPACS::UGlobalPosition pos = CTestMap::posAt(8.f, 4.f);
 	const float ground = testMap.retriever.getMeanHeight(pos);
-	EXPECT_NEAR(2.0f, ground, 0.001f);
+	EXPECT_NEAR(1.7938f, ground, 0.001f);
+	// stand the body on the real surface so the feet cell is the solid top
+	pos.LocalPosition.Estimation.z = ground;
 
 	// a flat sweep must not wall-block against the partial sheet voxel
 	// sitting two voxels above the reported ground (the runtime shape that
@@ -460,8 +534,9 @@ TEST(DynworldMoveCollisionTest, FarNegativeSectorGroundIsWhereTheSamplesIt)
 	NLPACS::UGlobalPosition worldPos = testMap.farPosAtWorld(-100.3f, 90.7f);
 
 	// flat ground at a far negative sector: the stand z is the full slab
-	// surface, like the near-origin reference
-	EXPECT_FLOAT_EQ(1.5f, testMap.retriever.getMeanHeight(worldPos));
+	// surface (full sample 2 under air sample 3 crosses at 2.5 voxels),
+	// like the near-origin reference
+	EXPECT_FLOAT_EQ(1.25f, testMap.retriever.getMeanHeight(worldPos));
 
 	// a flat sweep there stays free: the body sweep must never clip the
 	// start column's own ground voxel through a mirrored sector cell
@@ -482,19 +557,19 @@ TEST(DynworldMoveCollisionTest, GentleFullVoxelDownslopeIsNotPhantomBlocked)
 
 	// a one-voxel descent on FULL-density ground (the runtime shape that
 	// regressed when ground was read one voxel low): the endpoint ground is
-	// the voxel base 1.0 while the surface voxel top is 1.5 — the descent is
-	// walkable and the start column's own ground voxel must never be swept
+	// the dip surface 0.75 m while the start surface is 1.25 m — the descent
+	// is walkable and the start column's own ground voxel must never be swept
 	// as a wall
-	NLPACS::UGlobalPosition startPos = CTestMap::posAt(8.f, 4.f); // z = 1.5
+	NLPACS::UGlobalPosition startPos = CTestMap::posAt(8.f, 4.f); // z = 1.25
 	NLPACS::UGlobalPosition endPos(startPos);
 	endPos.LocalPosition.Estimation.x += 2.f; // world x = 10 m
 	for (sint32 y = 0; y < ChunkSide; ++y)
 		for (sint32 x = 20; x < ChunkSide; ++x)
 			testMap.map.setVoxelAt(TVoxelPos(x, y, CTestMap::GroundTopZ), Voxel());
 
-	// ground reads: top 1.5 at the start, base 1.0 in the dip
-	EXPECT_FLOAT_EQ(1.5f, testMap.retriever.getMeanHeight(startPos));
-	EXPECT_FLOAT_EQ(1.0f, testMap.retriever.getMeanHeight(endPos));
+	// ground reads: 1.25 at the start, 0.75 in the dip (one voxel lower)
+	EXPECT_FLOAT_EQ(1.25f, testMap.retriever.getMeanHeight(startPos));
+	EXPECT_FLOAT_EQ(0.75f, testMap.retriever.getMeanHeight(endPos));
 
 	NLPACS::CCollisionSurfaceTemp cst;
 	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
@@ -511,11 +586,12 @@ TEST(DynworldMoveCollisionTest, OneMetreFaceBlocksARealisticTickMove)
 {
 	CBumpMap testMap(2);
 
-	// a typical short per-tick move ending inside the 1 m face: destination
-	// ground rises 1 m (> 0.4 * 1 + 0.5 auto step) -> ground-shape block
+	// a typical short per-tick move from the flat foot into the 1 m face
+	// cell: the destination is a steep cell (> the walkable slope) -> blocked
+	// at once instead of climbing it
 	NLPACS::CCollisionSurfaceTemp cst;
 	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
-		CTestMap::posAt(11.8f, 4.f),
+		CTestMap::posAt(11.3f, 4.f),
 		NLMISC::CVector(0.4f, 0.f, 0.f),
 		0.4f,
 		cst);
@@ -532,14 +608,70 @@ TEST(DynworldMoveCollisionTest, OneMetreFaceBlocksARealisticTickMove)
 	EXPECT_EQ(-1, desc.ContactSurface.SurfaceId);
 }
 
+TEST(DynworldMoveCollisionTest, BodyOnASteepFaceIsFreeToMoveOut)
+{
+	CBumpMap testMap(2);
+
+	// a body left standing on the face cell (x in [11.5, 12): the cell between
+	// the last flat column and the plateau column) by an older build, a
+	// teleport or a terrain edit. The blended ground there is 1.85 m on a ~63
+	// degree cell, so the body is embedded in the solid and every direction is
+	// "into a wall" from the sweep's point of view. Such an invalid position
+	// must not be a trap: no move is blocked, so the body can walk out.
+	// Entering the face from walkable ground stays refused
+	// (OneMetreFaceBlocksARealisticTickMove, CliffFaceBlocksBeforeTheTeleportOnTop).
+	//
+	// CCollisionSurfaceTemp is ~384 KB (OChainLUT + SurfaceLUT), so a single
+	// instance is shared: two of them overflow the default 1 MB thread stack.
+	NLPACS::UGlobalPosition start = CTestMap::posAt(11.8f, 4.f);
+	start.LocalPosition.Estimation.z = 1.85f;
+
+	NLPACS::CCollisionSurfaceTemp cst;
+
+	// down the face (west)
+	const NLPACS::TCollisionSurfaceDescVector *down = testMap.retriever.testCylinderMove(
+		start, NLMISC::CVector(-0.2f, 0.f, 0.f), 0.4f, cst);
+	EXPECT_EQ(&cst.CollisionDescs, down);
+	EXPECT_TRUE(down->empty());
+
+	// up toward the plateau (east)
+	const NLPACS::TCollisionSurfaceDescVector *up = testMap.retriever.testCylinderMove(
+		start, NLMISC::CVector(0.2f, 0.f, 0.f), 0.4f, cst);
+	EXPECT_EQ(&cst.CollisionDescs, up);
+	EXPECT_TRUE(up->empty());
+}
+
+TEST(DynworldMoveCollisionTest, BodyOnATallFaceCanClimbOntoThePlateau)
+{
+	CStepMap testMap;
+
+	// the live 2.4 m float shape: the body stands mid-face on a tall cliff
+	// (the face cell ramps from the 1.25 m slab to the 10.25 m plateau), so its
+	// blended ground is 6.65 m and the plateau above is 3.6 m higher. The step
+	// rule would refuse that, and the plateau face would be a wall for the
+	// sweep; an invalid start must bypass both, otherwise the body can never
+	// leave the face.
+	NLPACS::UGlobalPosition start = CTestMap::posAt(11.8f, 4.f);
+	start.LocalPosition.Estimation.z = 6.65f;
+
+	NLPACS::CCollisionSurfaceTemp cst;
+	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
+		start, NLMISC::CVector(0.4f, 0.f, 0.f), 0.4f, cst);
+
+	EXPECT_EQ(&cst.CollisionDescs, descs);
+	EXPECT_TRUE(descs->empty());
+}
+
 TEST(DynworldMoveCollisionTest, CliffFaceBlocksBeforeTheTeleportOnTop)
 {
 	CStepMap testMap;
 
-	// walk east into the plateau foot: 9 m of rise over a 0.4 m move
+	// walk east from the flat foot into the plateau face cell: a 9 m rise over
+	// the move. The destination is a steep cell -> blocked at once; the body
+	// is never teleported onto the plateau top.
 	NLPACS::CCollisionSurfaceTemp cst;
 	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
-		CTestMap::posAt(11.8f, 4.f),
+		CTestMap::posAt(11.3f, 4.f),
 		NLMISC::CVector(0.4f, 0.f, 0.f),
 		0.4f,
 		cst);
@@ -574,6 +706,65 @@ TEST(DynworldMoveCollisionTest, LedgeEdgeDoesNotTriggerAFreeFall)
 	EXPECT_NEAR(0.0, desc.ContactNormal.y, 1e-5);
 }
 
+TEST(DynworldMoveCollisionTest, VoidDestinationBlocksInsteadOfWalkingOnAir)
+{
+	CCliffLipMap testMap;
+
+	// the slab ends at the lip; east of it the destination column has no iso
+	// crossing at all (void). The old getMeanHeight fallback kept the caller's
+	// z for such a column, so the ground delta was zero and the body walked
+	// out over the visual edge on air. The move must be refused head-on at
+	// contact time 0.
+	NLPACS::CCollisionSurfaceTemp cst;
+	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
+		CTestMap::posAt(10.f, 4.f),
+		NLMISC::CVector(2.5f, 0.f, 0.f), // destination voxel x = 25: void
+		0.4f,
+		cst);
+
+	ASSERT_EQ(1, descs->size());
+	const NLPACS::CCollisionSurfaceDesc &desc = firstDesc(cst);
+	EXPECT_NEAR(0.0, desc.ContactTime, 1e-5);
+	EXPECT_NEAR(-1.0, desc.ContactNormal.x, 1e-5);
+	EXPECT_NEAR(0.0, desc.ContactNormal.y, 1e-5);
+}
+
+TEST(DynworldMoveCollisionTest, SubThresholdLipBandIsNotSupport)
+{
+	CCliffLipMap testMap;
+
+	// land exactly on the lip column: its only content is a sub-threshold Raw
+	// band (47) over the void, invisible in the mesh, so it must not support
+	// the body either
+	NLPACS::CCollisionSurfaceTemp cst;
+	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
+		CTestMap::posAt(10.f, 4.f),
+		NLMISC::CVector(2.1f, 0.f, 0.f), // destination voxel x = 24.2: lip band
+		0.4f,
+		cst);
+
+	ASSERT_EQ(1, descs->size());
+	EXPECT_NEAR(0.0, firstDesc(cst).ContactTime, 1e-5);
+}
+
+TEST(DynworldMoveCollisionTest, BodyOverAVoidCanWalkBackOntoGround)
+{
+	CCliffLipMap testMap;
+
+	// a body already past the lip (no ground under it, z kept by the
+	// fallback) must stay free to walk back onto the slab: refusing the move
+	// here would strand it in the air
+	NLPACS::CCollisionSurfaceTemp cst;
+	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
+		CTestMap::posAt(12.5f, 4.f), // void column
+		NLMISC::CVector(-1.f, 0.f, 0.f), // destination voxel x = 23: slab
+		0.4f,
+		cst);
+
+	EXPECT_EQ(&cst.CollisionDescs, descs);
+	EXPECT_TRUE(descs->empty());
+}
+
 TEST(DynworldMoveCollisionTest, LiquidCurtainFreeWade)
 {
 	CLiquidCurtainMap testMap;
@@ -604,28 +795,34 @@ TEST(DynworldMoveCollisionTest, LiquidCurtainSolidBehindStillBlocks)
 		0.4f,
 		cst);
 
-	// contact at the far Raw wall face: world x = 20.0 m, t = (20 - 14)/9
+	// contact at the far Raw wall face: rendered face at world x = 19.75 m,
+	// radius-0.4 leading ray starts at x = 14.4, t = (19.75 - 14.4) / 9
 	ASSERT_EQ(1, descs->size());
-	EXPECT_NEAR(6.f / 9.f, descs->begin()->ContactTime, 1e-5);
+	EXPECT_NEAR(5.35f / 9.f, descs->begin()->ContactTime, 1e-5);
 }
 
 TEST(DynworldMoveCollisionTest, OneVoxelRiseSheetInZShiftedSectorIsAutoStepped)
 {
 	CShiftedSectorMap testMap(false);
 
-	// the ground reads agree within one frame: the start stand sits on the
-	// sector bottom plane (0.0 local) and the risen column stops on the d33
-	// sheet, one voxel up (0.5 local)
+	// the ground reads agree within one frame: the flat slab (full samples
+	// 62,63 under air 64) surfaces at 63.5 voxels = -0.25 local (sample-at-
+	// integer convention) and the risen column stops on the iso crossing
+	// between its full sample 64 and the d33 sheet above it, i.e.
+	// 64 + (127.5 - 255) / (33 - 255) = 64.5743 voxels = 0.2872 local (one
+	// cell up plus the marching-cubes residual, still a one-voxel rise)
 	NLPACS::UGlobalPosition startPos = CShiftedSectorMap::posAt(0.f, 0.f, 0.f);
 	NLPACS::UGlobalPosition endPos(startPos);
 	endPos.LocalPosition.Estimation.x += 1.2f;
-	EXPECT_FLOAT_EQ(0.f, testMap.retriever.getMeanHeight(startPos));
-	EXPECT_FLOAT_EQ(0.5f, testMap.retriever.getMeanHeight(endPos));
+	EXPECT_FLOAT_EQ(-0.25f, testMap.retriever.getMeanHeight(startPos));
+	EXPECT_NEAR(0.2872f, testMap.retriever.getMeanHeight(endPos), 0.001f);
 
-	// the gentle climb is accepted: the body sweep crosses the sheet at span
-	// 1 and its top (1.0 local = endGround 0.5 + one auto-step) is inside the
-	// auto-step zone. Pre-fix the hitTop was read in the global frame
-	// (33.0 m) and this move phantom-blocked.
+	// the gentle climb is accepted. Iso semantics make the d33 sheet itself
+	// non-blocking (sub-threshold, like the air the mesh shows above the
+	// surface), so the body sweep at span 1 passes through it; and the
+	// surface-top read for the risen column is in the sector-local frame
+	// (pre-fix the hitTop was computed from the global voxel z, inflated by
+	// the whole 32 m sector origin, and this move phantom-blocked).
 	NLPACS::CCollisionSurfaceTemp cst;
 	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
 		startPos,
@@ -641,10 +838,11 @@ TEST(DynworldMoveCollisionTest, BodyHeightWallInZShiftedSectorStillBlocks)
 {
 	CShiftedSectorMap testMap(true);
 
-	// a full voxel at the first body span height with its top 1.0 local above
-	// a 0.0 local ground is beyond the auto-step zone: still a wall once the
-	// hit is translated back into the sector frame (guards the fix against an
-	// over-correction that would mute wall detection in shifted sectors)
+	// a full voxel at the first body span height with its top 0.75 local above
+	// a -0.25 local ground (1.0 m above the feet) is beyond the auto-step zone:
+	// still a wall once the hit is translated back into the sector frame
+	// (guards the fix against an over-correction that would mute wall
+	// detection in shifted sectors)
 	NLPACS::CCollisionSurfaceTemp cst;
 	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
 		CShiftedSectorMap::posAt(0.f, 0.f, 0.f),
@@ -655,12 +853,12 @@ TEST(DynworldMoveCollisionTest, BodyHeightWallInZShiftedSectorStillBlocks)
 	ASSERT_EQ(1, descs->size());
 	const NLPACS::CCollisionSurfaceDesc &desc = firstDesc(cst);
 
-	// the DDA enters the wall column at world x = 673.0 m: t = 1.0 / 1.2
-	EXPECT_NEAR(1.f / 1.2f, desc.ContactTime, 1e-5);
+	// the rendered wall face is at world x = 672.75 m (voxel 1345.5); the
+	// radius-0.4 leading ray starts at x = 672.4, so t = 0.35 / 1.2
+	EXPECT_NEAR(0.35f / 1.2f, desc.ContactTime, 1e-5);
 	EXPECT_NEAR(-1.0, desc.ContactNormal.x, 1e-5);
 	EXPECT_NEAR(0.0, desc.ContactNormal.y, 1e-5);
 	EXPECT_NEAR(0.0, desc.ContactNormal.z, 1e-9);
 	EXPECT_EQ(-1, desc.ContactSurface.RetrieverInstanceId);
 	EXPECT_EQ(-1, desc.ContactSurface.SurfaceId);
 }
-

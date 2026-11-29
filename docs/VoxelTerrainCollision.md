@@ -7,13 +7,18 @@
 > [KishanGrimout/ryzomcore#2](https://github.com/KishanGrimout/ryzomcore/issues/2)).
 > Test-runner environment quirks: see `docs/TestEnvironmentNotes.md`.
 
-Status: **Milestone M1 reached 2026-11-08** — B1 + B2 implemented and validated in-engine
-(a client session walks flat ground and downslopes free; walls/cliffs block head-on with
-slide). Residual shortcuts (next milestones): visual penetration up to ~half a voxel on
-thin surface sheets (quantized snap floors the density fraction), wall silhouette
-penetration (~radius) + thin-wall pass-through (center-point column sweep).
-Semantic root of these residuals: the collision model is voxel-cell/density-fraction
-based while the visual mesh is a marching-cubes level set — see §8.
+Status: **Milestone M1 reached 2026-11-08; B7 (iso-level semantics) implemented 2026-11-23;
+mesh alignment + radius-aware wall sweep 2026-11-25** — B1 + B2 validated in-engine (a
+client session walks flat ground and downslopes free; walls/cliffs block head-on with
+slide). B7 replaced the cell/density-fraction + floor ground with the marching-cubes
+threshold crossing and the cell-solidity sweep with the iso blocking field (details §8.4);
+ground z is now continuous (no whole-voxel snap → no walk bumps) and sub-threshold surface
+sheets are air-like, matching the rendered mesh. The former half-voxel render/collision
+sampling offset is gone: collision now samples the field at the render's integer positions
+(no `+0.5`), which removes the ~¼ m float above the mesh and the ~¼ m late wall contact
+(§8.4). The wall sweep is radius-aware (centre ray + 8 rays on the body-radius circle), so
+the body no longer penetrates wall silhouettes by its radius; thin-wall pass-through at a
+grazing angle remains the open residual.
 
 ## 1. Where the system lives
 
@@ -23,7 +28,7 @@ based while the visual mesh is a marching-cubes level set — see §8.
 | `CDynGlobalRetriever` | `ryzom/common/src/game_share/dynworld/dyn_global_retriever.cpp` | `getMeanHeight` (z provider), `testCylinderMove` (move test), `doMove` |
 | Dyn PACS plug-in points | client `ryzom/client/src/pacs_client.cpp:96-103`; server `ryzom/server/src/server_share/dynworld/dyn_continent_container.cpp:57-98` | both sides construct `CDynRetrieverBank` / `CDynGlobalRetriever` / `CDynMoveContainer` |
 | Server validation | gpm2 `CWorldPositionManager::movePlayer` (`ryzom/server/src/gpm2_service/world_position_manager.cpp:2111-2318`) | speed clamp; `> 1 m` divergence ⇒ mirror-correct + `TP:CORRECT`; client rollback via `CUserEntity::checkPos()` (`user_entity.cpp:1769-1879`) |
-| Tests | `ryzom/tools/server/test_modules/game_share_test/test_dynworld_map_collision.cpp` (11 tests, `ryzom_dynworld_map_collision_test`), `test_dynworld_move_collision.cpp` (14 tests, `ryzom_dynworld_move_collision_test`, links `NeL::pacs` which `Ryzom::gameshare` does NOT propagate) | |
+| Tests | `ryzom/tools/server/test_modules/game_share_test/test_dynworld_map_collision.cpp` (15 tests, `ryzom_dynworld_map_collision_test`), `test_dynworld_move_collision.cpp` (14 tests, `ryzom_dynworld_move_collision_test`, links `NeL::pacs` which `Ryzom::gameshare` does NOT propagate) | |
 
 Design property: the move test is implemented **inside `CDynGlobalRetriever`**, not in
 gpm2 service code — one implementation serves client prediction, GPMS server simulation,
@@ -31,24 +36,74 @@ and the existing divergence-correction machinery. Vanilla NeL chain-based collis
 (`nel/src/pacs/global_retriever.cpp` `findCollisionChains`) is bypassed on dyn continents;
 dyn IG prims are deliberately non-collisionable (`ig_callback.cpp:219`).
 
-## 2. Move semantics as of B2 (current behavior)
+## 2. Move semantics as of B7 (current behavior)
 
 - **Horizontal only** — `testCylinderMove` evaluates the horizontal segment; z comes from
-  `getMeanHeight` at the accepted position.
-- **Ground walkability rule** — the move is walkable when the destination ground stays
-  within **one voxel** of the start ground (pure rise/fall rule; no slope-cosine test, no
-  gradient normal in the move path — the earlier 45°/`cos 0.7` model was replaced on
-  2026-11-07 because it felt clumsy in play). Anything steeper blocks.
+  `getMeanHeight` at the accepted position. `getMeanHeight` is a thin wrapper over
+  `CMapBase::getGroundHeight` (iso crossing, continuous — no floor quantization, and
+  bilinearly blended between the 4 surrounding sample columns so the body follows the
+  laterally interpolated mesh instead of a per-column z staircase; finding §6.10).
+- **Ground walkability rule** — a destination is walkable when **both** hold:
+  1. *Step rule*: the destination ground stays within **one voxel plus the iso residual
+     tolerance** (`g_WalkableGroundDelta = g_AutoStep + VoxelSize/4`) of the **start**
+     ground. The tolerance absorbs the marching-cubes residual of a nominally one-voxel
+     step whose threshold crossing sits a fraction of a voxel above/below the cell level.
+     Anchoring on the **start** ground (changed 2026-11-25) means a small bump followed by
+     a dip is judged against the surface the body actually left, not against the lower
+     destination — the old end-anchored comparison mis-read such a bump as a wall.
+  2. *Steepness rule*: the destination cell's 4-column ground patch must have a normal
+     above `MaxWalkableNormalZ` (`0.65`, i.e. 49.5°). The iso surface is a 3D level set,
+     so a cliff edge is a near-vertical **plane**: the vertical column crossing still
+     reports the top edge, and no rise/fall rule can see the face. The patch normal comes
+     from the same bilinear blend the ground uses (`dhdx`/`dhdy` between the 4 column
+     crossings), so a 1-voxel step plus iso residual (~47°, 0.68) stays walkable while a
+     2-voxel step (63°, 0.45) and real cliffs are refused. The threshold was chosen from
+     the step allowance: anything stricter would block the auto-step zone. The earlier
+     45°/`cos 0.7` model was replaced on 2026-11-07 because it felt clumsy in play; this
+     limit only judges the **destination cell patch**, not the per-tick surface delta, so
+     it does not reintroduce that feel (2026-11-28).
+  **Invalid start (recovery)** — a body that already stands on an unwalkable cell (a
+  steep face) is in a position normal movement cannot reach: an older build, a teleport,
+  a PACS slide or a terrain edit left it there, embedded in the solid with the walkable
+  ground above its head. Nothing gates such a body — neither the slope/step rule nor the
+  wall sweep (its centre ray starts embedded and would oppose every direction) — so it can
+  walk out in any direction instead of being trapped. The **no-ground** rule still applies
+  (it may not walk out over a void), and the normal rules resume as soon as it stands on
+  walkable ground. This is what makes the live 2.4 m float recoverable after the snap
+  drops the body onto the face (finding §6.12).
 - **Wall sweep** — `traceSegment` (Amanatides & Woo DDA) over the **3 body cells above the
-  feet cell**; hits whose voxel top is within one voxel of the destination ground are
-  treated as terrain rise (**auto-step zone**), real walls return the face normal + hit
-  `t`. NOTE: the auto-step zone is anchored on the **end** ground — see invariant 3 below.
-  The hit comes back in GLOBAL voxel coords while the grounds/feet cell are sector-local:
-  `hitTop` must translate the hit back into the sector frame first (finding §6.6 — the
-  untranslated comparison phantom-blocked every rising surface in sectors with `z != 0`).
+  feet cell**, run on the render's nearest-sample grid (`q = p + 0.5`, so DDA cell `k`
+  holds density sample `k`; see §8.4). Blocking is an iso crossing from sub-threshold to
+  solid between the previous and entered cells, refined by `tInterp` (a full-density wall
+  keeps the exact sample-midpoint `t`; a partially dense wall's face is refined inside its
+  cell). The sweep is **radius-aware**: the move test casts a centre ray plus **8 rays on
+  the body-radius circle** in the horizontal plane and keeps the earliest contact, so the
+  body is stopped when its silhouette (not just its axis) reaches the wall — this removed
+  the old ~radius silhouette penetration. An embedded radius-ray hit (no face normal,
+  e.g. the body starting partly inside a wall) synthesizes a normal pointing out of the
+  wall (`-rayOffset`) so PACS can still slide. **Only contacts whose normal opposes the
+  move may block** (`normal·move < 0`): a surface the body is leaving (normal along the
+  move) or sliding parallel to (normal perpendicular) is ignored. This is what frees a
+  body stopped flush against a wall — the radius-ray sample on the wall side starts
+  embedded (`t = 0`) and would otherwise pin it there even when walking away (finding
+  §6.9). Hits whose **iso surface top** (top of the contiguous blocking-solid mass in the
+  hit column) is within the walkable delta of the start ground are treated as terrain rise
+  (**auto-step zone**); real walls return the face normal + hit `t`. The hit comes back in
+  GLOBAL voxel coords while the grounds/feet cell are sector-local: `hitTop` must
+  translate the hit back into the sector frame first (finding §6.6). The whole sweep is
+  **skipped for an invalid start** (a body on an unwalkable cell): it is embedded in the
+  face, so its centre ray starts embedded and would block every direction, undoing the
+  recovery override above.
 - **Ground-block rejection** — the blocked desc opposes the move **head-on** (destination
   ground gradient flattened to horizontal, flipped to oppose movement), contact at the
   start of the move.
+- **Unsupported destination** — a destination column with **no iso crossing** (a
+  sub-threshold surface band over air at a cliff lip, a void, an unpaged column) has no
+  rendered surface, so it cannot be stood on: when the body is currently supported, such a
+  move is refused like a too-large step (finding §6.11). The old `getMeanHeight` "keep the
+  caller's z" fallback made the ground delta zero and let the body walk out over the visual
+  edge on air. A body already over a no-ground column keeps its freedom to move, so it can
+  walk back onto real ground instead of being stranded.
 - **PACS reaction compatibility** — all descs use `CSurfaceIdent(-1,-1)`, unresolvable
   through `getSurfaceById` ⇒ PACS treats the contact as a wall and **slides** the
   primitive along it.
@@ -59,10 +114,13 @@ dyn IG prims are deliberately non-collisionable (`ig_callback.cpp:219`).
   assert from `getVoxelAt`/`isValidPosition`, with `_DeltaPosition` NaN, seen live in a
   client session). This is only reachable since B2's real descs exist — the stub `doMove`
   never used the delta.
-- **Solid rule (v1)**: any non-`Air` voxel at body span blocks; `Voxel::Liquid` is
-  non-blocking (wading; pass-through stops at the solid behind). No `Object` voxel
-  special-casing in v1 — blanket-solid (per-material exception list only if a need
-  appears, see plan §6).
+- **Solid rule (B7)**: two fields. *Ground field* = `Voxel::getDensity()` exactly as the
+  mesh extraction samples it (`Air`/`Object` carry 0, `Liquid` participates); *blocking
+  field* = the same plus the blanket `Object`-solid rule (`Object → MaxDensity`) and
+  `Liquid → 0` (wading; pass-through stops at the solid behind). A cell is solid when its
+  field density is `>= IsoThreshold` (`MaxDensity/2`). Sub-threshold samples (thin surface
+  bands, d33/d6 sheets) are air-like for both ground and walls — they are invisible in the
+  mesh and no longer block.
 - `doMove` does not yet respect blocking (plan B3); today it still evaluates height at the
   requested (x,y) — the stub heritage.
 
@@ -71,27 +129,39 @@ dyn IG prims are deliberately non-collisionable (`ig_callback.cpp:219`).
 Hard-won invariants from the M1 debugging chronicle; every one was a live phantom-block
 or hang. When touching ground code, keep all of these true:
 
-1. **Climb and descent paths must end on the surface voxel.** `getMeanHeight`'s
-   climb-out loop overshoots onto the first Air voxel above the surface; the descent
-   steps back onto the surface voxel; **both paths run the density epilogue
-   unconditionally**. Pre-fix, the climb path skipped the epilogue and returned one voxel
-   high ⇒ a one-voxel descent was reported as a two-voxel drop ⇒ phantom blocks on
+1. **Climb and descent paths must converge on the same surface pair.** Pre-B7,
+   `getMeanHeight`'s climb-out loop overshot onto the first Air voxel above the surface
+   while the descent stepped back onto the surface voxel, and only both paths running the
+   density epilogue unconditionally kept them equal; a skipped epilogue returned one
+   voxel high ⇒ a one-voxel descent was reported as a two-voxel drop ⇒ phantom blocks on
    gentle downslopes (`startGroundZ = 19.5` / `endGroundZ = 18.5` with real surface
-   difference of one voxel). Regression test:
-   `GentleOneVoxelDownslopeIsNotPhantomBlocked`.
-2. **Density contribution is `+=`, never `−=`; floor quantization stays.** A
-   subtract-density experiment (plus doubled auto-step) re-buried the ground: the swept
+   difference of one voxel). B7 makes this structural: `getGroundHeight`'s climb and
+   descent loops both stop on the last solid cell / first solid cell and then apply the
+   *same* threshold crossing to the (solid, non-solid-above) pair, so they cannot
+   disagree. Regression test: `GentleOneVoxelDownslopeIsNotPhantomBlocked`.
+2. **B7: ground is the iso crossing, continuous; no floor quantization.** A pre-B7
+   experiment (subtract-density, plus doubled auto-step) re-buried the ground: the swept
    feet cell mapped onto the own start surface voxel (`traceSegment` embedded hit at
    `t = 0`, `hitTop` = start ground voxel top) and descents pushed the start ground top
-   outside the auto-step zone → head-on rejection of gentle downslopes. Doubling
-   `g_AutoStep` cannot fix this (the zone anchor moves down with the end ground).
-   Restored: density `+=` (full voxel ⇒ voxel top; reference `GroundStandZ = 1.5`), floor
-   quantization on (exact voxel-multiple grounds ⇒ clean 1-voxel rule),
-   `g_AutoStep` back to 1 voxel. Regression test:
-   `GentleFullVoxelDownslopeIsNotPhantomBlocked`.
-3. **The auto-step zone is anchored on the END ground.** Any change that lowers the end
-   ground (or raises the start ground read) moves the zone boundary with it — enlarging
-   the step allowance is not a fix for anchor-related blocks.
+   outside the auto-step zone → head-on rejection of gentle downslopes. B7 removed the
+   whole cell/density-fraction + floor model: `getGroundHeight` climbs out of a solid
+   start / descends to the first solid cell and returns the `IsoThreshold` crossing
+   between that sample and the non-solid sample above (`(solidZ + t)·VoxelSize`, the same
+   interpolation `MarchingCubesController` uses). A full sample under air reads the
+   sample midpoint above it (`GroundStandZ = 1.25` for the 3-sample slab); a partial
+   surface sample reads the sub-voxel crossing instead of a floored base. The climb and
+   descent paths converge on the same (solid, non-solid above) pair, so invariant 1 holds
+   structurally. Because a nominally one-voxel step can now measure up to ~¼ voxel
+   more/less, the walkable rule uses `g_WalkableGroundDelta = VoxelSize + VoxelSize/4`
+   (never two voxels). Regression tests: `GentleOneVoxelDownslopeIsNotPhantomBlocked`,
+   `GentleFullVoxelDownslopeIsNotPhantomBlocked`,
+   `GroundHeightIsTheIsoCrossingNotTheCellTop`.
+3. **The auto-step zone is anchored on the START ground.** The comparison is
+   `hitTop <= startGroundZ + g_WalkableGroundDelta` (changed 2026-11-25; it used to be
+   anchored on the destination ground). Any change that lowers the start ground read (or
+   raises the hit top) moves the zone boundary with it — enlarging the step allowance is
+   not a fix for anchor-related blocks. Anchoring on the start is what keeps a one-voxel
+   bump followed by a dip from being read as a wall.
 4. **All meter→voxel conversions floor per axis.** `getVoxelAt` used to convert through
    the **truncating `CVectorI` float path** (`TVoxelPos(position)`): in the negative-y
    half of the world `trunc(−67658.88) = −67658` vs `floor = −67659` — a full-voxel error
@@ -112,12 +182,42 @@ or hang. When touching ground code, keep all of these true:
    red herrings (a `fabs`-on-float call and a sed-mangled intermediate test body) were
    chased during validation before the real root cause was found. See
    `docs/TestEnvironmentNotes.md` § "Process rules while validating collision changes".
-   Returning ground = surface voxel base + density fraction, additionally floor-quantized
-   (invariant 2) — the quantized ground differs by whole voxels between neighboring
-   columns, which is what makes the 1-voxel rule well-defined. When the caller's z sits
-   inside a partial surface voxel, the snap reports the surface-voxel base (up to half a
-   voxel lower than the old climb-path value) instead of floating on the voxel top;
-   resting z from the descent path is unchanged.
+   (Pre-B7 note, kept for history: the old ground was `surface voxel base + density
+   fraction`, floor-quantized; B7 replaced it with the continuous iso crossing, so the
+   "quantized ground differs by whole voxels" rationale no longer applies — the walkable
+   rule now tolerates the sub-quarter-voxel iso residual.)
+8. **Ground is continuous laterally too.** The per-column crossing is only continuous in
+   z; in x,y it is a piecewise-constant staircase, while the rendered mesh interpolates
+   between the 4 surrounding sample columns. Walking across a column boundary therefore
+   made the body z jump by up to a fraction of a voxel per boundary (live jitter on
+   visually smooth ground, finding §6.10). `getGroundHeight` bilinearly blends the
+   crossings of `(cellX|cellX+1, cellY|cellY+1)` by the fractional position. **The blend
+   is unconditional**: the old 1.5-voxel corner-spread guard was removed on 2026-11-28
+   because it fell back to the exact column precisely on steep cells — that is, at cliff
+   edges, where the column's own top is far above the mesh (the live 2.4 m float, finding
+   §6.12). Only a corner with **no** ground (sector edge, void column) falls back to the
+   exact column, because there is nothing to blend with. Regression tests:
+   `GroundHeightBlendsLaterallyBetweenColumns`,
+   `GroundHeightBlendsAcrossASteepCellAndReportsItUnwalkable`,
+   `GroundHeightAtALiveCliffCellFollowsTheMeshNotTheColumn`.
+9. **Walkability is the patch gradient, not the step delta.** The 4-column blend also
+   yields the unbounded local slope (`dhdx`/`dhdy`, normal z `1/sqrt(1+dhdx²+dhdy²)`)
+   that `getGroundHeight` reports as `outWalkable`; the move rule refuses an unwalkable
+   destination cell (§2). This is the only place a slope test exists — the step rule is
+   still a pure rise/fall comparison, so do not "simplify" the two into one (the slope
+   test sees the cliff **plane**, the step rule sees the cell **tops**). A missing
+   4-column patch reports walkable: the local slope is unknown, and the void destination
+   rule (invariant 10) is what guards that edge. An unwalkable **start** instead means
+   the body is in an invalid position and every move is allowed (recovery, §2) — do not
+   turn that into a slope gate or the body is trapped in the face.
+10. **A column without an iso crossing has no support.** `getGroundHeight` returns false
+   when the column's field never reaches the threshold (a sub-threshold surface band over
+   air at a cliff lip, a void, an unpaged column). That must not be read as "keep the
+   current z and walk": the mesh has no surface there. The move test refuses a supported
+   body's move into such a column (finding §6.11); only a body already over a no-ground
+   column may move freely so it can recover. Regression tests:
+   `VoidDestinationBlocksInsteadOfWalkingOnAir`, `SubThresholdLipBandIsNotSupport`,
+   `BodyOverAVoidCanWalkBackOntoGround`.
 
 `CMapBase::getGroundNormal` already did the step-back onto the surface voxel
 (`--groundCell.z`) and a central-difference density gradient over the 6-neighborhood
@@ -127,16 +227,39 @@ or hang. When touching ground code, keep all of these true:
 longer used by the move test itself but stays as the tested free API for the B4/B6
 ledge/ceiling work.
 
-## 4. `CMapBase` helper reference (B1)
+## 4. `CMapBase` helper reference (B1 + B7)
 
-- `isBlockingVoxel` — static rule: blocks when non-`Air` and non-`Liquid` (blanket
-  `Object` rule).
-- `isBlockingPosition` — position form of the same rule.
-- `traceSegment` — DDA over the voxel cells of a segment in double-precision voxel space
-  with **per-axis floor**; returns `TSegmentHit` (`m_t` segment param, `m_voxelPos`,
-  outward `m_faceNormal`; embedded start ⇒ `m_t = 0`, no normal); region read-locked
-  like `castRay`.
-- `getGroundNormal` — see §3.
+- `IsoThreshold` — `Voxel::MaxDensity / 2.f` (127.5), the marching-cubes threshold
+  (matches the client's default `g_densityThreshold`; the B6 config layer will own it).
+- `getGroundFieldDensity(voxel)` — `Voxel::getDensity()` exactly as mesh extraction
+  samples it (`Air`/`Object` → 0, `Liquid` participates).
+- `getBlockingFieldDensity(voxel)` — the ground field plus `Object → MaxDensity`
+  (blanket cell solid) and `Liquid → 0` (wading).
+- `isBlockingVoxel` — the legacy *type* rule (non-`Air`/non-`Liquid`), retained for
+  callers/tests that want the type semantics; the movement path uses the iso fields.
+- `isBlockingPosition` — position form of the type rule.
+- `traceSegment` — DDA over the density samples of a segment in double-precision voxel
+  space, run on the render's nearest-sample grid (`q = p + 0.5`, DDA cell `k` = sample
+  `k`) with **per-axis floor**; blocking is an iso crossing from sub-threshold to solid
+  between the previous and entered sample (refined by `tInterp`: positive steps use
+  `tInterp − 0.5`, negative steps `0.5 − tInterp`, so a full-density face lands on the
+  sample midpoint); returns `TSegmentHit` (`m_t` segment param, `m_voxelPos` = nearest
+  sample index, outward `m_faceNormal`; embedded start ⇒ `m_t = 0`, no normal); region
+  read-locked like `castRay`. The move test casts it along the centre and 8 body-radius
+  rays (§2).
+- `getGroundNormal` — see §3. Still uses the **type**-based ground walk (non-`Air`,
+  liquids stop the descent) and the raw density gradient; it is the tested free API for
+  the future B4/B6 ledge/ceiling work, not the movement z provider (`getGroundHeight` is).
+  Its ground cell can therefore differ from the iso ground on sub-threshold sheets.
+- `getGroundHeight` — the iso threshold crossing between the surface solid sample and the
+  non-solid sample above, sector-local meters, continuous (no floor quantization),
+  bilinearly blended between the 4 surrounding sample columns (unconditional; exact-column
+  fallback only when a corner has no ground); bounded by `searchMaxVoxels`, returns false
+  on an empty/over-solid column. `outWalkable` (patch normal z ≥ `MaxWalkableNormalZ`) is
+  optional; `getMeanHeight` delegates to it and falls back to the input z on a miss.
+- `getBlockingTopHeight` — global voxel-space z of the top of the contiguous
+  blocking-solid mass in a column (iso crossing above the top solid cell). The move test
+  uses it to tell a terrain rise (auto-step) from a wall/overhang above the zone.
 
 ## 5. Instrumentation registry
 
@@ -146,10 +269,11 @@ Kept-by-design until strip point (plan B6 / Phase-5 validation; then rebuild + r
 |---|---|---|---|
 | `MVNAN:` guards (3 `std::isfinite` sites) | `CDynGlobalRetriever::doMove` / `testCylinderMove` / `getMeanHeight` (`dyn_global_retriever.cpp`) | non-finite estimation/delta/ground input is logged and refused (move returns start position) instead of propagating NaN into voxel conversions (`CVectorI::checkedComponent` assert, seen live with `_DeltaPosition` NaN). Keep until the NaN birth site is confirmed fixed (suspects: PACS reaction speed projection with our descs, or `_Speed*(endTime-beginTime)` with poisoned times); then fix-and-strip, or keep as a permanent defensive guard (decide at B6). | B6 decision |
 | `MVDBG` freeze-pair ground probe | `testCylinderMove` | replay a dumped estimation/sector pair through the round-trip + ground walk (used to pin the negative-y truncation) | B6 |
-| `MVDBG2`/`MVDBG3` probes | `testCylinderMove` | intermediate move/ground debug returns | B6 |
+| `MVDBG2`/`MVDBG3` probes | `testCylinderMove` | intermediate move/ground debug returns; `MVDBG2` also logs `startWalkable`/`endWalkable` next to the two ground searches (added 2026-11-28 with the patch-slope rule) | B6 |
 | `MVDBG4` column profile | `testCylinderMove` | column profile z−2..+5 with the height walk vs body DDA comparison (confirmed the `getVoxelAt` fix live) | B6 |
+| `MVDBG5` wall summary | `testCylinderMove` | one line per **blocking** move query: winning ray (0 = centre, 1..8 = radius ring), `t`, normal, hit voxel, `hitTop`, start ground, move. Added 2026-11-25 to diagnose the stuck-flush-against-wall bug without per-ray spam | B6 |
 
-All four `MVDBG*` probes are **off by default** behind `bool g_dynCollisionDebug`
+All `MVDBG*` probes are **off by default** behind `bool g_dynCollisionDebug`
 (`dyn_global_retriever.cpp`), toggled in-game by `dyn_collisiondebug [0|1]`
 (client debug builds only). Reasons (2026-11-18 session):
 
@@ -203,6 +327,71 @@ harmless for movement; left as-is (visible in
    comparison, with the InvalidId short-circuit (no origin). Regression tests:
    `OneVoxelRiseSheetInZShiftedSectorIsAutoStepped`,
    `BodyHeightWallInZShiftedSectorStillBlocks` (14/14; full dynworld set green).
+7. **Half-voxel render/collision sampling offset** (settled 2026-11-25): the mesh
+   renderer places density sample `m` at world `m·VoxelSize`, but collision sampled the
+   field at `m+0.5` (a `+0.5` in the ground/top interpolation and a cell-boundary DDA).
+   The two symptoms were a constant ~0.25 m float above the rendered surface and wall
+   contacts ~0.25 m late (body visibly touching the wall before it blocked). Fixed by
+   dropping the `+0.5` (`solidZ + t`) and running the DDA in `q = p + 0.5` with the
+   `tInterp` refinement adjusted per step sign (§8.4). Regression: all ground/wall
+   expectations in both suites moved by exactly half a voxel.
+8. **Wall silhouette penetration (~body radius)** (fixed 2026-11-25): the sweep was a
+   single centre-point column, so the body's radius sank into the wall before the axis
+   reached it. The move test now sweeps the centre ray plus 8 rays on the body-radius
+   circle and keeps the earliest contact (§2); embedded radius hits synthesize an outward
+   normal so sliding still works.
+9. **Body stuck flush against a wall** (found live 2026-11-25, `MVDBG` showed the same
+   start position re-tested thousands of times with flat ground and no centre-ray hit):
+   once the radius sweep stopped the body at the wall face, the ring sample on the wall
+   side started embedded (`t = 0`), so every tick returned a wall desc even when the
+   player pressed away — the body could not leave the wall. Fix: only contacts whose
+   normal opposes the move may block (`normal·move < 0`); the embedded wall-side sample's
+   synthesized normal points along the escape move and is now ignored, while a genuine
+   wall ahead still has an opposing normal and blocks. Regression tests:
+   `BodyFlushAgainstAWallCanWalkAway` + `BodyFlushAgainstAWallStillBlocksMovingIn`.
+10. **Vertical jitter on visually smooth ground** (found live 2026-11-25 after the
+   flush-wall fix, `g_dynCollisionDebug` on): `MVDBG2` showed `est.z == startGround` for
+   every sample (the snap itself was exact) and ground deltas ≤ ~0.1 m, with no blocking
+   contact; the player z nevertheless moved in discrete ~0.06–0.31 m steps over irregular
+   horizontal moves. Root cause: `getGroundHeight` returned one crossing per sample
+   **column**, i.e. a piecewise-constant (staircase) height in x,y, while the rendered
+   marching-cubes surface interpolates laterally between columns — the body was snapped to
+   the staircase. Fix: bilinear blend of the 4 surrounding column crossings (§3.8). Not a
+   wall/auto-step/z-provider bug; do not "fix" it by loosening the walkable delta.
+11. **Walking on air at a cliff lip** (found live 2026-11-26): a column can hold only a
+   sub-threshold surface band over the void (live report: a lone 47-density Raw voxel at
+   `(42434,-67978,53)` with solid neighbours at z 53–56 and air beyond the lip). Such a
+   column has **no iso crossing**, so the marching-cubes mesh has no surface there and
+   visually drops at the lip. `getGroundHeight` correctly returned false, but
+   `getMeanHeight` kept the caller's z, so the ground delta was zero and the move was
+   accepted — the body walked out over the edge on air. Fix: the move test now uses the
+   ground-search *result*, not just its value, and refuses a supported body's move into a
+   no-ground destination (invariant 10). Regression tests:
+   `VoidDestinationBlocksInsteadOfWalkingOnAir`, `SubThresholdLipBandIsNotSupport`,
+   `BodyOverAVoidCanWalkBackOntoGround`.
+12. **Floating above the mesh at a cliff edge** (found live 2026-11-26/28, after the
+    void fix: the body no longer walked off the lip but stood ~2.4 m above the visible
+    ground). The void guard never fired — `MVDBG2` showed `startFound=1 endFound=1` with
+    `startGround == endGround` — because the column under the body *does* have an iso
+    crossing; it is just far above the rendered surface. Decoding the live sector
+    (`9223363236301111958`) pinned it: the 4 columns of the body's cell cross at
+    `56.482 / 53.500 / 54.203 / 51.272` voxels (a ~75° ramp); the body at voxel
+    `(1.926, 53.956)` got the exact-column value `56.482` (28.24 m) while the bilinear
+    blend there is `51.587` (25.79 m) — and a trilinear field crossing at the same point
+    gives `51.631` (25.82 m), so the blend matches the mesh. Two causes, both removed on
+    2026-11-28: (a) the 1.5-voxel corner-spread guard (invariant 8) fell back to the exact
+    column on exactly such steep cells; (b) there was no 3D slope test at all, so nothing
+    noticed the near-vertical face. Fix: the blend is unconditional (fallback only for a
+    corner with no ground) and `getGroundHeight` reports `outWalkable` from the blend
+    gradient, which the move rule uses to refuse a steep **destination** cell (invariant 9).
+    A body that is *already* on an unwalkable cell (the live session's position after the
+    snap) is treated as an invalid start: every direction is allowed so it can walk out,
+    otherwise the embedded body is trapped (§2 recovery). Regression tests:
+    `GroundHeightAtALiveCliffCellFollowsTheMeshNotTheColumn` (reproduces the live densities
+    in `CLiveCliffCellMap`),
+    `GroundHeightBlendsAcrossASteepCellAndReportsItUnwalkable`,
+    `BodyOnASteepFaceIsFreeToMoveOut`, `BodyOnATallFaceCanClimbOntoThePlateau`,
+    `OneMetreFaceBlocksARealisticTickMove`, `CliffFaceBlocksBeforeTheTeleportOnTop`.
 
 100%-static-rule reminders: pack collision constants where they evolve (plan B6); when
 changing ground semantics, re-run the full dynworld exe set green before considering the
@@ -210,16 +399,35 @@ change landed (list + runner pitfalls in `docs/TestEnvironmentNotes.md`).
 
 ## 7. Test layout
 
-- `ryzom_dynworld_map_collision_test` — 11 tests: rule matrix, air sweep, wall face +
+- `ryzom_dynworld_map_collision_test` — 18 tests: rule matrix, air sweep, wall face +
   `t`/normal, embedded start, liquid pass-through with solid behind, vertical-sweep
-  axis, flat-ground normal, step-edge 45° normal, bounded miss, water-top stop.
-- `ryzom_dynworld_move_collision_test` — 14 tests: flat free, wall face contact
-  `t`/normal, 1-voxel auto-step accepted, 1 m face blocked at tick distance, cliff foot
-  blocked, ledge edge no-fall, liquid free wade, liquid pass-through blocking at the
+  axis, flat-ground normal, step-edge 45° normal, bounded miss, water-top stop, plus the
+  B7 iso helpers (`GroundHeightIsTheIsoCrossingNotTheCellTop` incl. threshold continuity,
+  `GroundHeightReportsNoGroundOnAnEmptyColumn`, the lateral blend
+  `GroundHeightBlendsLaterallyBetweenColumns`, the steep-cell blend + unwalkable report
+  `GroundHeightBlendsAcrossASteepCellAndReportsItUnwalkable`, the live-sector
+  reproduction `GroundHeightAtALiveCliffCellFollowsTheMeshNotTheColumn`
+  (`CLiveCliffCellMap`), `SubThresholdWallDoesNotBlockButSolidDoes` with the partial-wall
+  `t` refinement, `BlockingTopHeightUsesTheIsoCrossing`).
+- `ryzom_dynworld_move_collision_test` — 21 tests: flat free, wall face contact
+  `t`/normal, body flush against a wall walking away free / moving in blocked, 1-voxel
+  auto-step accepted, 1 m face blocked at tick distance, cliff foot
+  blocked, a body left on a steep face free to move out in any direction, a body on a
+  tall face climbing out onto the plateau, ledge edge no-fall, void destination blocked /
+  sub-threshold lip band not support / body over a void can walk back onto ground
+  (finding §6.11), liquid free wade,
+  liquid pass-through blocking at the
   solid behind, the `Gentle*Downslope*` regressions, the M1 converter/invariant
   regressions, and the z-shifted-sector frame regressions
   (`OneVoxelRiseSheetInZShiftedSectorIsAutoStepped`,
-  `BodyHeightWallInZShiftedSectorStillBlocks`, finding §6.6).
+  `BodyHeightWallInZShiftedSectorStillBlocks`, finding §6.6). B7 updated the ground
+  expectations to the iso values; the 2026-11-25 mesh alignment moved them all by half a
+  voxel (`Gentle*` 0.998/0.498, shifted-sector 0.287 local, stand z 1.25) and added the
+  radius-ray wall contacts (`0.41875`, `0.291667`); all re-verified (21/21 after the
+  flush-wall, cliff-lip, steep-face and recovery regression tests). Note:
+  `CCollisionSurfaceTemp` is ~384 KB, so a test holds **one** instance and reuses it
+  (`testCylinderMove` clears `CollisionDescs`) — two in one frame overflow the default
+  1 MB stack with `0xC00000FD` (`docs/TestEnvironmentNotes.md`).
 - Validation convention (Release, exes run directly from `build\bin\Release`; the full
   dynworld exe set must be green after every change): `docs/TestEnvironmentNotes.md`.
 
@@ -253,12 +461,18 @@ change landed (list + runner pitfalls in `docs/TestEnvironmentNotes.md`).
   mesh-faithful collision.
 - **Level-set semantics**: the surface exists only where adjacent voxel-center
   densities **cross the threshold**. Consequences:
-  - a fully solid voxel (`density = 255`) meshes with its faces exactly on the cell
-    boundaries (crossover at the face between a 255 center and a 0 center) — the two
-    models coincide there, which is why M1's flat-ground validation felt correct;
+  - a fully solid voxel (`density = 255`) next to a 0 center meshes at the midpoint
+    between the two samples. This is the half-voxel question settled in §8.4: the render
+    places sample `m` at world `m·VoxelSize` (a point, per `renderSelectedVoxel` and the
+    `initMesh`/`renderRegions` transform), so the full/air crossing lands at
+    `(m + 0.5)·VoxelSize`. Collision now uses the same integer sample positions
+    (`solidZ + t`), so the ground and wall contacts coincide with the rendered surface;
+    the earlier `+0.5` sampling (`GroundStandZ = 1.5` "felt correct" in play but sat a
+    half voxel above the rendered surface) is gone (§8.4);
   - a lone voxel (or whole cluster) with `density < 127.5` surrounded by air produces
-    **no triangles at all** — it is invisible, yet `isValidPosition` (non-Air) counts
-    it as ground and `traceSegment` blocks it as a wall.
+    **no triangles at all** — it is invisible; pre-B7 `isValidPosition` (non-Air) counted
+    it as ground and `traceSegment` blocked it as a wall. B7's iso blocking field (§8.4)
+    makes it air-like for both, matching the mesh.
 
 ### 8.2 Where the B1/B2 collision model deviates from the surface
 
@@ -325,3 +539,66 @@ play; Option B alone has no ground truth in uncached sectors when needed in-fram
 validated reserve**: every individual piece is verified feasible; the decision to pay
 the GPMS-side extraction cost should wait until A's measured residual in a client
 session is unacceptable (or a feature needs exact silhouettes, e.g. tight overhangs).
+
+### 8.4 B7 implementation notes (2026-11-23)
+
+Option A is implemented in `CMapBase` + `CDynGlobalRetriever` (constants and helpers in
+§4). Behavior changes:
+
+- **Ground** — `getMeanHeight` → `getGroundHeight`: climb-out/descent on the iso field,
+  then the threshold crossing between the solid sample and the non-solid sample above
+  (`(solidZ + t)·VoxelSize`, `t = (127.5 − d_solid)/(d_above − d_solid)`). No floor
+  quantization: the ground is continuous in z, which removes the whole-voxel snap bumps.
+  A full sample under air reads the sample midpoint above it (the `GroundStandZ = 1.25`
+  reference for the 3-sample slab); a half-density surface sample on a full slab reads
+  0.998 m; a 15% sheet over a full sample reads 1.794 m. Follow-up 2026-11-25: the
+  crossings of the 4 surrounding sample columns are bilinearly blended by the fractional
+  position (empty-corner guard: a corner without ground falls back to the exact column;
+  the old 1.5-voxel spread guard was removed 2026-11-28, finding §6.12), so the ground is
+  continuous in x,y too and matches the laterally interpolated mesh (§3.8, §6.10).
+- **Walls** — `traceSegment` blocks on a sub-threshold → solid crossing between the
+  previous and entered samples, refined by `tInterp`; sub-threshold sheets no longer block
+  at all (they are invisible in the mesh). `getBlockingTopHeight` gives the auto-step
+  comparison the iso surface top of the hit column instead of the sample top. The move
+  test sweeps the centre and 8 body-radius rays (§2), removing the radius penetration.
+- **Walkable rule** — `g_WalkableGroundDelta = VoxelSize + VoxelSize/4` absorbs the
+  marching-cubes residual of a nominally one-voxel step (a d33 sheet on a one-voxel rise
+  measures 1.074 voxels); a two-voxel step stays blocked. The destination cell's patch
+  slope (`MaxWalkableNormalZ = 0.65`) is a second, independent condition (§2).
+- **Miss handling** — an empty/over-solid column returns false and `getMeanHeight`
+  returns the caller's z (the old deep-z return is gone). The move test does **not** treat
+  that as walkable: a supported body's move into a no-ground destination is refused
+  (finding §6.11, invariant 10).
+
+**Resolved 2026-11-25 — half-voxel render offset.** The mesh render transform
+(`CDynLandscape::renderRegions`, `region_mesh.cpp:initMesh`/`variationCellOf`) places
+volume sample `m` at world `m·VoxelSize` (confirmed by `renderSelectedVoxel`, which draws
+voxel `m` centered on `m·VoxelSize`, and by the IG sector world box, which spans
+`[-0.25, 15.75]` m for mesh sector 0). Collision used to sample through `getVoxelAt`,
+which floors the world voxel coordinate, treating sample `m` as if it sat at `m+0.5` —
+a constant ~0.25 m offset between the collision surface and the rendered mesh, visible in
+play as a float above the ground and a late wall contact. The fix drops every half-voxel
+term so collision samples the field at the render's integer positions:
+
+- `getGroundHeight` / `getBlockingTopHeight` return `solidZ + t` (no `+0.5`);
+- `traceSegment` runs its DDA in `q = p + 0.5` (DDA cell `k` holds sample `k`; nearest
+  sample = `round(p)`), refines with `tInterp − 0.5` for positive steps and `0.5 − tInterp`
+  for negative steps, and reports the nearest sample index in `m_voxelPos`;
+- `testCylinderMove` derives `feetCell = floor(startGroundZ · InvVoxelSize)` and sweeps
+  the body spans at `(feetCell + span)·VoxelSize` (no `+0.5`).
+
+A full solid sample under air now crosses at its midpoint (`2.5` voxels for the 3-sample
+slab → 1.25 m stand z), so the resting z and every wall contact moved by exactly half a
+voxel; both suites' expectations were updated and re-verified. Remaining B7/B8 residual:
+the marching-cubes lattice-edge vs column-crossing approximation (well under ~¼ voxel).
+
+**Lateral blend validated against the field (2026-11-28).** On the live cliff cell of
+finding §6.12 (corner crossings `56.482 / 53.500 / 54.203 / 51.272` voxels) the bilinear
+blend at the body's position (`voxel 1.926, 53.956`) gives `51.587` voxels = `25.79` m,
+while the trilinear interpolation of the same 4 columns' density samples crosses
+`127.5` at `51.631` voxels = `25.82` m. The two agree within `0.03` m, so the column-blend
+is a faithful stand-in for the interpolated mesh at cliff faces too — which is why the
+spread guard could be dropped instead of being replaced by a mesh query. The same patch
+gradient feeds the walkability test (`MaxWalkableNormalZ = 0.65`), so the steep-cell
+refusal needs no extra density sampling; the move rule then only has to skip the gate for
+a body already on such a cell (§2 recovery).

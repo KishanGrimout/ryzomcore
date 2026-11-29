@@ -4,9 +4,21 @@ Issue: <https://github.com/KishanGrimout/ryzomcore/issues/2> — "Players should
 by walls and cliffs". Currently the player is just placed on the terrain surface, no
 matter the height; steep terrain is climbed instead of blocking.
 
-Status: **Milestone M1 reached 2026-11-08** — B1 + B2 implemented, validated in-engine
-(a client session walks flat ground and downslopes free, walls block head-on with
-slide). Integration roadmap: `docs/LEGACY_DYNWORLD_INTEGRATION.md`.
+Status: **Milestone M1 reached 2026-11-08; B7 (iso-level semantics) implemented
+2026-11-23; mesh alignment + radius-aware wall sweep 2026-11-25; lateral ground blend +
+cliff-lip support 2026-11-26** — B1 + B2 validated
+in-engine (a client session walks flat ground and downslopes free, walls block head-on
+with slide). B7 replaced the quantized cell/density-fraction ground with the
+marching-cubes threshold crossing (continuous z, no walk bumps) and the cell-solidity
+sweep with the iso blocking field (sub-threshold sheets no longer block). The 2026-11-25
+follow-up removed the half-voxel render/collision sampling offset (no more float above
+the mesh, no late wall contact), made the wall sweep radius-aware (centre + 8
+body-radius rays, no more silhouette penetration) and fixed the stuck-flush-against-wall
+case (only contacts opposing the move block). The 2026-11-26 follow-up removed the
+remaining smooth-ground jitter (bilinear lateral ground blend) and refuses moves into
+columns with no iso surface (no more walking on air past a cliff lip). Details:
+`docs/VoxelTerrainCollision.md` §8.4. Integration roadmap:
+`docs/LEGACY_DYNWORLD_INTEGRATION.md`.
 
 ## Reference documentation
 
@@ -50,6 +62,14 @@ slide). Integration roadmap: `docs/LEGACY_DYNWORLD_INTEGRATION.md`.
   model is cell/density-fraction based while the visual mesh is a marching-cubes
   level set; see `docs/VoxelTerrainCollision.md` §8 and the open decision in §6
   below (iso-level semantics vs mesh reuse).
+  - *Resolution (B7, 2026-11-23):* the quantized density-fraction ground + cell-solidity
+    sweep were replaced by iso-level semantics, removing the thin-sheet phantom
+    blocking and the quantized snap bumps (continuous z). The residual half-voxel
+    render/collision sampling offset was fixed 2026-11-25 (collision samples the field
+    at the render's integer positions), and the wall silhouette penetration was fixed
+    by the radius-aware sweep (centre + 8 body-radius rays); both documented in
+    `docs/VoxelTerrainCollision.md` §8.4. Thin-wall pass-through at a grazing angle is
+    the remaining wall residual.
 
 ## 1. Verified current behavior (audit findings, 2026-11-07)
 
@@ -263,20 +283,50 @@ jumping/gravity impulses, ledge falls and vertical motion of any kind, collision
 NPC/primitive-based collision content (vanilla trag prims), creature-collision
 authoring — file later issues if they surface.
 
-Proposed phases (2026-11-08, **not committed** — pending the §6 collision-vs-mesh
-decision; analysis in `docs/VoxelTerrainCollision.md` §8):
+Proposed phases (2026-11-08, **B7 committed and implemented 2026-11-23**; analysis in
+`docs/VoxelTerrainCollision.md` §8):
 
-- [ ] **B7 — iso-level collision semantics (Option A).** Replace the
+- [x] **B7 — iso-level collision semantics (Option A).** Replaced the
       base+density-fraction quantized ground and the cell-solidity sweep with
       threshold-field queries sharing `MarchingCubesController` semantics
-      (interpolated density crossing `MaxDensity/2` between voxel-center samples;
-      hit refinement along the segment between centers; drop the floor
-      quantization; `Object` voxels stay explicit cell solids). Absorbs the M2
-      candidate "density-fraction standing height" (residual 1) and most of the
-      wall-face mismatch; constants pinned in the B6 config layer. Re-derive/retire
-      the §3 ground-height invariants that assume quantization (invariant 2, part of
-      3), re-validate the full dynworld set + `Gentle*` regressions, and re-measure
-      the residuals in a client session before considering B8.
+      (`IsoThreshold = MaxDensity/2`; crossing interpolated between the surface solid
+      cell and the non-solid cell above; wall blocking decided by a sub-threshold →
+      solid crossing between the previous and entered DDA cells, `t` refined by
+      `tInterp`; floor quantization dropped; `Object` voxels stay explicit cell solids
+      via the blocking field). Absorbs the M2 candidate "density-fraction standing
+      height" (residual 1) and the sub-threshold-sheet phantom blocking; the then-remaining
+      wall-face mismatch was the pre-existing half-voxel render/collision sampling
+      offset (system doc §8.4), not a density issue. Implemented in `CMapBase`
+      (`getGroundHeight`/`getBlockingTopHeight`, iso fields in `traceSegment`) and
+      `CDynGlobalRetriever` (`getMeanHeight`, `g_WalkableGroundDelta`). §3 invariants
+      re-derived (invariant 2 retired, 3 updated). Validated: full dynworld exe set
+      green (15 exes; map_collision 15/15 incl. 4 new iso tests, move_collision 14/14
+      with iso ground expectations). Constants move to the B6 config layer.
+      Follow-up 2026-11-25: dropped the half-voxel sampling offset (ground/wall now at
+      the render's integer sample positions) and made the wall sweep radius-aware
+      (centre + 8 body-radius rays, start-ground-anchored auto-step). A live session then
+      exposed a stuck-flush-against-wall bug (the embedded wall-side ring sample blocked
+      every tick, even walking away); fixed by only letting contacts whose normal opposes
+      the move block, with two regression tests. A second live session still showed
+      vertical jitter on visually smooth ground: `getGroundHeight` was a per-column
+      (piecewise-constant in x,y) crossing while the mesh interpolates laterally, so the
+      body followed a z staircase. Fixed by bilinearly blending the 4 surrounding column
+      crossings (cliff/empty-corner guard keeps faces sharp), with two regression tests.
+      A third live report (2026-11-26) exposed walking on air at a cliff lip: a column
+      holding only a sub-threshold surface band over the void has no iso crossing (no mesh
+      surface), but `getMeanHeight` kept the caller's z so the move looked walkable. Fixed
+      by refusing a supported body's move into a no-ground destination (a body already in
+      the air may still move back), with three regression tests. A fourth live report
+      (2026-11-26/28) was the opposite: the body floated ~2.4 m above the mesh at a cliff
+      edge because the 1.5-voxel corner-spread guard fell back to the exact column on
+      steep cells and no slope test existed. Fixed by making the 4-column blend
+      unconditional and reporting walkability from its gradient
+      (`MaxWalkableNormalZ = 0.65`); an unwalkable start position is left free to move out
+      so a body left on a face is never trapped (follow-up section below).
+      Suites now 18/18 + 21/21; full set still green. Still to do: validate in a live
+      client session (no jitter, float gone, walls block at the mesh face, slopes walkable,
+      cliff faces refused, can walk away from a wall, no walking off cliff lips) before
+      considering B8.
 - [ ] **B8 — mesh-reuse collision (Option B, conditional).** Only taken if B7's
       residual (~¼ voxel worst case, MC lattice-edge interpolation vs column
       crossing) is visible in play or exact silhouettes become a requirement.
@@ -286,13 +336,110 @@ decision; analysis in `docs/VoxelTerrainCollision.md` §8):
       pinned `g_interpolationMethod`, worker-thread extraction (issue #4
       contention), grid stays the z provider / buried-entity recovery.
 
+### Follow-up investigation — smooth-ground movement jitter (2026-11-25)
+
+The local-height assignment in `CDynGlobalRetriever::doMove` is not mixing
+reference frames: `endPos` copies `startPos`, so both `getMeanHeight` calls use
+the same `InstanceId`. `getGroundHeight` converts each point through global
+voxel coordinates and converts the returned Z back using that same sector's Z
+origin. The accepted position is then converted to global coordinates before
+`retrievePosition` chooses its resulting sector. Thus assigning `endHeight` to
+the end position's local Z is consistent, including when a move crosses a
+sector boundary.
+
+The client log has 1,671 `MVBDG6` start/end-height records. The largest logged
+single-move difference is about 0.254 m. Those records do not include position
+or instance ID, so they cannot associate a height change with a voxel boundary
+or establish whether that change caused the visible jitter. In the `MVDBG2`
+smooth-walk sample, ground values rise gradually (26.260, 26.272, 26.286,
+26.302, 26.322, 26.345, 26.373), with no alternating jump in that sequence.
+
+**Resolved 2026-11-25.** The column-versus-mesh lead was confirmed as the
+cause: a debug session with `g_dynCollisionDebug` showed `est.z == startGround`
+on every sample (the snap and z provider agree), ground deltas ≤ ~0.1 m, no
+blocking contact, yet player z moved in discrete ~0.06–0.31 m steps over
+irregular horizontal moves — a per-column (piecewise-constant in x,y) ground
+under a laterally interpolated mesh. `CMapBase::getGroundHeight` now bilinearly
+blends the iso crossings of the 4 surrounding sample columns by the fractional
+position; any missing corner or a corner spread above 1.5 voxels falls back to
+the exact column so cliff faces stay sharp. Regression tests
+`GroundHeightBlendsLaterallyBetweenColumns` and
+`GroundHeightKeepsCliffFacesSharp` (the latter replaced on 2026-11-28 when the
+spread guard turned out to be the float's cause — see the cliff-edge follow-up); suites
+17/17 + 16/16, full dynworld set
+green. Findings recorded in `docs/VoxelTerrainCollision.md` §3.8 / §6.10. Do not
+change the local-Z assignment: it was never the problem.
+
+### Follow-up — walking on air at a cliff lip (2026-11-26)
+
+Live report at a cliff edge: the body stood on a 47-density Raw voxel at
+`(42434,-67978,53)` with solid neighbours at z 53–56 and air beyond the lip; the mesh
+visually dropped before the body's position. Root cause: a column whose field never
+reaches the iso threshold (a sub-threshold surface band over the void) has no rendered
+surface, so `getGroundHeight` returns false; `getMeanHeight`'s "keep the caller's z"
+fallback made the ground delta zero and the move walkable. Fixed in
+`CDynGlobalRetriever::testCylinderMove`: it now uses the ground-search result for start
+and destination and refuses a supported body's move into a no-ground column (contact
+time 0, head-on normal, normal slide behavior); a body already over a no-ground column
+may still move so it can recover. Regression tests
+`VoidDestinationBlocksInsteadOfWalkingOnAir`, `SubThresholdLipBandIsNotSupport`,
+`BodyOverAVoidCanWalkBackOntoGround`; suites 17/17 + 19/19, full dynworld set green.
+Findings: `docs/VoxelTerrainCollision.md` invariant 10 / §6.11.
+
+### Follow-up — floating above the mesh at a cliff edge (2026-11-28)
+
+Live report after the cliff-lip fix: the body no longer walked off the edge, but it stood
+~2.4 m **above** the visible ground at the cliff edge. `MVDBG2` showed the void guard never
+firing (`startFound=1 endFound=1`, `startGround == endGround`), so the destination column
+did have an iso crossing — just far above the rendered surface. User diagnosis, confirmed
+by decoding the live sector (`9223363236301111958`): a cliff edge is not only a Z-column
+crossing, it also has a **vertical plane**, so walkability must look at the surrounding
+voxels (a 3D gradient), not at a single column.
+
+Decoded cell (sector-local voxels): the 4 corner crossings of the body's cell are
+`56.482 / 53.500 / 54.203 / 51.272` (a ~75° ramp); the body at `(1.926, 53.956)` read
+`56.482` voxels (28.24 m) from the exact column, while the bilinear blend is `51.587`
+(25.79 m) and a trilinear field crossing at the same point is `51.631` (25.82 m) — the
+blend matches the mesh, the column does not. Two defects, both fixed in `CMapBase` /
+`CDynGlobalRetriever`:
+
+- the 1.5-voxel corner-spread guard fell back to the exact column precisely on steep cells;
+  the blend is now unconditional (fallback only when a corner has no ground);
+- there was no slope test at all. `getGroundHeight` now reports `outWalkable` (the 4-column
+  patch normal z ≥ `MaxWalkableNormalZ = 0.65`, i.e. 49.5°), and the move rule refuses an
+  unwalkable **destination** cell, so a body on walkable ground can no longer enter a face
+  and climb it tick by tick.
+
+The 0.65 limit is derived from the step allowance: a 1-voxel step plus iso residual is
+~47° (0.68, must pass), a 2-voxel step is 63° (0.45, must block). Decision D-B7-1
+(49.5° destination-patch slope) is recorded here; the system-doc invariants 8/9 and finding
+§6.12 hold the details.
+
+Recovery is deliberately blunt: the live body ends up **on** the face (embedded in the
+solid, walkable ground 2.4 m above its head), where every direction looks like a wall to
+the sweep and the step rule refuses the climb. An unwalkable **start** therefore disables
+the ground slope/step rule *and* the wall sweep (the no-ground rule stays), so such a body
+walks out in any direction and normal rules resume on walkable ground. The first design
+tried "uphill only"; it cannot work — the embedded centre ray opposes every move and the
+plateau is a wall, so the body stayed trapped. Regression tests:
+`GroundHeightBlendsAcrossASteepCellAndReportsItUnwalkable`,
+`GroundHeightAtALiveCliffCellFollowsTheMeshNotTheColumn` (live densities replayed in
+`CLiveCliffCellMap`), `BodyOnASteepFaceIsFreeToMoveOut`,
+`BodyOnATallFaceCanClimbOntoThePlateau`, `OneMetreFaceBlocksARealisticTickMove`,
+`CliffFaceBlocksBeforeTheTeleportOnTop`; suites 18/18 + 21/21, full dynworld set green
+(15 exes). Pending: live client retest (stand z on the mesh at the edge, no climb up the
+face from walkable ground, recovery off a face).
+
 ## 4. Acceptance criteria
 
 1. Walking into a 1+ voxel wall stops the forward movement into the wall and lets the
    player slide along it (client + sync on server mirror).
 2. Walking into terrain rising more than one voxel between start and destination
-   blocks forward motion with sliding along the obstacle plane; slopes, however
-   steep, are climbable step by step (1 voxel per move).
+   blocks forward motion with sliding along the obstacle plane; a destination cell whose
+   local ground patch is steeper than 49.5° also blocks (cliff faces are refused, not
+   climbed step by step — revised 2026-11-28, supersedes the earlier "slopes, however
+   steep, are climbable step by step" wording). A body left standing on a steep cell is
+   exempt and can move out in any direction so it is never trapped.
 3. Slopes below the threshold remain walkable; single-voxel steps auto-climb.
 4. Moving into an occupied tunnel/overhang is rejected (no "pop to roof").
 5. Forced divergence: legal client message but positions the server does not accept ⇒
@@ -320,7 +467,12 @@ Resolved 2026-11-07:
   same day by the pure 1-voxel rise/fall rule** (user: the gradient/slope model
   felt clumsy in play — simplified per §2.1, no more slope-cosine test and no more
   gradient normal in the move path; `getGroundNormal` stays as a tested CMapBase
-  API for the ledge work in B4/B6). **Step height:** 1 voxel.
+  API for the ledge work in B4/B6). **Step height:** 1 voxel. **Re-opened 2026-11-28
+  (D-B7-1):** the step rule alone cannot see a cliff **plane**, so a destination-cell
+  patch-slope test was added back (`MaxWalkableNormalZ = 0.65` = 49.5°) — this does not
+  reintroduce the clumsy model: it judges the destination cell's 4-column ground patch,
+  not the per-tick surface delta, and a body already on an unwalkable cell is exempt
+  (recovery).
 - **Falling/ledges:** out of scope for #2 v1 (no vertical motion at all);
   reevaluate once blocking removes the cliff-teleport class.
 
@@ -352,5 +504,9 @@ Still open:
     32 m sector server-side plus introduces two determinism prerequisites
     (shared threshold constant, pinned interpolation method) that should land with
     the B6 config layer either way.
-  - Status: **waiting on user decision** to commit B7/B8 wording and scheduling
-    relative to B3–B6.
+  - Status: **decision made — Option A (B7) implemented 2026-11-23** (see the B7
+    checkbox in §3 and `docs/VoxelTerrainCollision.md` §8.4); the 2026-11-25 follow-up
+    removed the half-voxel sampling offset and added the radius-aware sweep, so the
+    residual is now only the marching-cubes lattice-vs-column approximation. Option B
+    (B8) stays a reserve gated on in-client measurement of that residual. The remaining
+    B3–B6 phases are scheduled after B7.

@@ -529,7 +529,6 @@ NLPACS::UGlobalPosition	CDynGlobalRetriever::retrievePosition(const CVectorD &es
 
 float CDynGlobalRetriever::getMeanHeight(const UGlobalPosition &pos) const
 {
-	// TODOKG: check whether a real 'mean' is needed
 	CVector testPos = pos.LocalPosition.Estimation;
 
 	// a non-finite input would climb/descend forever on garbage; proceed from
@@ -541,51 +540,19 @@ float CDynGlobalRetriever::getMeanHeight(const UGlobalPosition &pos) const
 		testPos = CVector::Null;
 	}
 
-	// Check if we are not in the ground. If so, get up, bounded like the
-	// descent below: a fully-solid column (volume top without air above)
-	// must not run the z to +infinity
-	const sint climbStartCellZ = (sint)floor(testPos.z * TLoadingSector::InvVoxelSize);
-	while (!m_map->isValidPosition(pos.InstanceId, testPos))
+	// iso-level ground (plan B7): the marching-cubes threshold crossing in the
+	// column, continuous (no floor quantization). The bounded walk climbs out
+	// of a solid start and descends to the first solid cell, exactly like the
+	// old type walk but on the density field the mesh is built from.
+	float groundZ;
+	if (!m_map->getGroundHeight(pos.InstanceId, testPos, groundZ))
 	{
-		testPos.z += TLoadingSector::VoxelSize;
-		if ((sint)floor(testPos.z * TLoadingSector::InvVoxelSize) - climbStartCellZ > 4 * TLoadingSector::SideSizeInVoxels)
-			break;
+		// no ground within the bounded search (empty/unpaged column): keep
+		// the caller's z rather than the old deep-z return
+		return testPos.z;
 	}
 
-	// Get down to the ground, bounded like CMapBase::getGroundNormal: an
-	// all-Air column (unpaged/empty sector) must stop the descent, not run
-	// the z to -infinity (client-session hang of testCylinderMove's ground
-	// read when the far-sector id conversions sample an empty column)
-	const sint startCellZ = (sint)floor(testPos.z * TLoadingSector::InvVoxelSize);
-	while (m_map->isValidPosition(pos.InstanceId, testPos))
-	{
-		testPos.z -= TLoadingSector::VoxelSize;
-		if (startCellZ - (sint)floor(testPos.z * TLoadingSector::InvVoxelSize) > 4 * TLoadingSector::SideSizeInVoxels)
-			break;
-	}
-
-	// And go back in the air by the amount of density of the voxel: for a
-	// fully solid voxel this lands exactly on the voxel top (the tested
-	// reference: flat full ground = base + VoxelSize). Subtracting instead
-	// sinks the ground inside/below the solid voxel, which puts the next
-	// move's feet cell onto the surface voxel itself: the body sweep then
-	// clips the start column's own ground (embedded hit at t=0) and any
-	// descent puts the start ground top outside the auto-step zone anchored
-	// on the (lower) end ground -> phantom wall on gentle downslopes.
-	// TODO: use map deferred command
-	Voxel voxel = m_map->getVoxelAt(pos.InstanceId, testPos);
-	testPos.z += (TLoadingSector::VoxelSize * voxel.getDensity() / Voxel::MaxDensity);
-
-	// quantize to the voxel base (the density fraction of a partial voxel is
-	// below one voxel and the floor drops it; full voxels keep their top) so
-	// the ground measure is exact voxel multiples and the 1-voxel rule
-	// compares cleanly
-	if (testPos.z > 0.f)
-		testPos.z = floor(testPos.z * TLoadingSector::InvVoxelSize) * TLoadingSector::VoxelSize;
-	else
-		testPos.z = ceil(testPos.z * TLoadingSector::InvVoxelSize) * TLoadingSector::VoxelSize;
-
-	return testPos.z;
+	return groundZ;
 }
 
 CVector CDynGlobalRetriever::getGlobalPosition(const NLPACS::UGlobalPosition &global) const
@@ -633,8 +600,14 @@ UGlobalPosition CDynGlobalRetriever::doMove(const UGlobalPosition &startPos, con
 	// camera can sit behind/far from the player)
 	s_prefetchPlayerHotPoint(m_map, startPos);
 
+	// Next session: can we compare those local heights? What if the 2 positions are on different origin?
 	float startHeight = getMeanHeight(startPos);
 	float endHeight = getMeanHeight(endPos);
+
+	if (g_dynCollisionDebug && startHeight != endHeight)
+	{
+		nlwarning("MVBDG6: doMove startHeight/endHeight %f/%f", startHeight, endHeight);
+	}
 
 	if (!std::isfinite(startHeight) || !std::isfinite(endHeight))
 	{
@@ -865,6 +838,13 @@ UGlobalPosition CDynGlobalRetriever::doMove(const UGlobalPosition &startPos, con
 // anything taller is a wall. Keep this at 1 voxel: raising it auto-climbs
 // metre-high faces and breaks the block tests
 static const float g_AutoStep = TLoadingSector::VoxelSize;
+// the iso ground is continuous, so a nominally one-voxel step measures up to
+// ~1/4 voxel more/less depending on where the threshold crossing falls inside
+// the surface cell (marching-cubes residual, docs/VoxelTerrainCollision.md
+// §8.3). Absorb that without letting a two-voxel step through.
+static const float g_IsoSurfaceTolerance = TLoadingSector::VoxelSize / 4.f;
+// walkable ground change: one voxel plus the iso residual
+static const float g_WalkableGroundDelta = g_AutoStep + g_IsoSurfaceTolerance;
 // blocked-by-ground-shape contacts fire at once (a contact near the end of the
 // move makes the PACS reaction's push-back term DIST_BACK/(dt-ContactTime)
 // explode: the remaining gap shrinks by 0.001 each blocked tick so the kick
@@ -873,15 +853,17 @@ static const float g_GroundBlockedContactTime = 0.f;
 // body wall spans: the three voxel cells above the feet cell
 static const sint g_BodySpanCount = 3;
 
-const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const UGlobalPosition &startPos, const CVector &delta, float /*radius*/, CCollisionSurfaceTemp &cst) const
+const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const UGlobalPosition &startPos, const CVector &delta, float radius, CCollisionSurfaceTemp &cst) const
 {
 	// attribute any page-in wait paid on this thread to the movement query
 	// cohort (dyn_paging_stats: pageInWaitChunkQuery, docs/VoxelVolumePaging.md § 6.7)
 	CVoxelPagingRoleScope pagingRole(EVoxelPagingRole::Query);
 
-	// real movement test on the voxel terrain. v1 note: the radius is ignored
-	// (the body is swept as a few sample points above the feet, not a true
-	// cylinder; a span-based approximation was the plan's step 2)
+	// real movement test on the voxel terrain. The body radius is honoured by
+	// sweeping a ring of rays spread over the cylinder silhouette (the centre
+	// plus 8 points on the radius circle, docs/VoxelTerrainCollision.md §2)
+	// rather than a single centre ray, which left the body able to sink into
+	// walls by its radius.
 	cst.CollisionDescs.clear();
 
 	// prefetch the player hot point (docs/VoxelVolumePaging.md § 6.7: the
@@ -933,13 +915,32 @@ const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const U
 		return &cst.CollisionDescs;
 
 	// destination ground, evaluated with the same walk getMeanHeight uses for
-	// the doMove z snap (so the test and the accept agree about the ground)
+	// the doMove z snap (so the test and the accept agree about the ground).
+	// The ground search result is kept separate from its value: a column with
+	// NO iso crossing (a sub-threshold band over air, a void, an unpaged
+	// column) has no rendered surface and must not be entered on foot. The old
+	// getMeanHeight fallback kept the caller's z for such a column, which made
+	// the ground delta zero and let the body walk out over the visual cliff
+	// edge on air (finding §6.11).
+	//
+	// Both grounds also report walkability: the iso surface is a 3D level set,
+	// so a cliff edge is a near-vertical plane that the vertical column
+	// crossing alone cannot see (it still reports the top edge, finding
+	// §6.12).
 	UGlobalPosition endPos(startPos);
 	endPos.LocalPosition.Estimation.x += move.x;
 	endPos.LocalPosition.Estimation.y += move.y;
 
-	const float startGroundZ = getMeanHeight(startPos);
-	const float endGroundZ = getMeanHeight(endPos);
+	float startGroundZ = startPos.LocalPosition.Estimation.z;
+	bool startWalkable = true;
+	const bool startGroundFound = m_map->getGroundHeight(
+		startPos.InstanceId, startPos.LocalPosition.Estimation, startGroundZ,
+		4 * TLoadingSector::SideSizeInVoxels, &startWalkable);
+	float endGroundZ = startGroundZ;
+	bool endWalkable = true;
+	const bool endGroundFound = m_map->getGroundHeight(
+		endPos.InstanceId, endPos.LocalPosition.Estimation, endGroundZ,
+		4 * TLoadingSector::SideSizeInVoxels, &endWalkable);
 
 	// MVDBG2 (temporary, plan B6): the walkability inputs next to the frame
 	// trace — the stand z against the two grounds tells whether the snap
@@ -947,58 +948,127 @@ const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const U
 	// default (dyn_collisiondebug): one warning per move query.
 	if (g_dynCollisionDebug)
 	{
-		nlwarning("MVDBG2: startGround=%.3f endGround=%.3f est.z=%.3f",
-			startGroundZ, endGroundZ, startPos.LocalPosition.Estimation.z);
+		nlwarning("MVDBG2: startGround=%.3f endGround=%.3f est.z=%.3f startFound=%d endFound=%d startWalkable=%d endWalkable=%d",
+			startGroundZ, endGroundZ, startPos.LocalPosition.Estimation.z,
+			startGroundFound ? 1 : 0, endGroundFound ? 1 : 0,
+			startWalkable ? 1 : 0, endWalkable ? 1 : 0);
 	}
 
-	// ground walkability: the destination ground may rise or fall by at most ONE
-	// voxel (climb up/down 1 voxel only, whatever the local slope or voxel
-	// density; this also blocks walking off any higher ledge: no falling)
-	const bool groundBlocked = fabsf(endGroundZ - startGroundZ) > g_AutoStep + 0.001f;
+	// Ground rule (plan B7). The ground heights are the laterally blended iso
+	// surface, so they follow the rendered mesh across a cell instead of
+	// reporting the column's own top (the old exact-column fallback floated the
+	// body up to 2.4 m above the mesh at a cliff edge, finding §6.12). Cases,
+	// in order:
+	//  - no rendered surface at the destination: refused while the body is
+	//    supported (the old fallback let it keep its z and walk out on air);
+	//  - a body already standing on an unwalkable cell (a steep face): an
+	//    older build, a teleport, a PACS slide or a terrain edit can leave it
+	//    there, embedded in the solid with the walkable ground above its head.
+	//    It must be free to leave in any direction, else the bad position is a
+	//    trap (the live 2.4 m float case). Nothing is gated in that state;
+	//  - a steep destination (cliff face, ramp over the walkable limit):
+	//    refused, so a body on walkable ground cannot enter a face and climb
+	//    it tick by tick (issue #2's original complaint);
+	//  - a walkable destination: the ±1 voxel step rule applies. The blended
+	//    surface is continuous across cell boundaries, so a realistic move
+	//    onto adjacent ground measures a small delta.
+	const bool startInvalid = startGroundFound && !startWalkable;
+	bool groundBlocked = false;
+	if (!endGroundFound)
+		groundBlocked = startGroundFound;
+	else if (startInvalid)
+		groundBlocked = false;
+	else if (!endWalkable)
+		groundBlocked = true;
+	else if (startGroundFound)
+		groundBlocked = fabsf(endGroundZ - startGroundZ) > g_WalkableGroundDelta + 0.001f;
 
-	// wall detection: sweep the three body cells above the feet cell; a hit
-	// whose voxel top face is more than a voxel above the destination ground
-	// is a wall, closer hits are just the terrain surface rising (the auto
-	// step zone). Skipped while the ground itself is blocked: the slope
-	// contact below covers that case (walking into a mass not reachable on
-	// foot is a contour slide, not a wall face slide)
+	// wall detection: sweep the body cells above the feet cell with a small
+	// set of rays spread over the body radius (the centre plus a ring), so the
+	// body no longer sinks into a wall by its radius (the old centre-only
+	// sweep did). A hit whose iso surface top is more than the walkable step
+	// above the START ground is a wall; a reachable rise is the auto-step
+	// zone. Skipped while the ground itself is blocked (the slope contact
+	// below covers that case) and for a body standing on an unwalkable cell:
+	// such a body is embedded in the face, so its centre ray starts embedded
+	// and would oppose (and block) every direction — the recovery case above
+	// must not be re-blocked here.
 	bool wallBlocked = false;
 	float wallTime = 1.f;
 	CVector wallNormal;
-	if (!groundBlocked)
+	int wallRay = -1;
+	float wallHitTop = 0.f;
+	TVoxelPos wallVoxel(0, 0, 0);
+	if (!groundBlocked && !startInvalid)
 	{
-		const sint feetCell = (sint)floor(start.z * TLoadingSector::InvVoxelSize);
-		for (sint span = 1; span <= g_BodySpanCount && !wallBlocked; ++span)
+		// feet cell = the sample cell holding the start ground; the body spans
+		// are the samples above it. The render convention places sample m at
+		// voxel coordinate m, so the ray z equals the sample index (no half
+		// voxel, docs/VoxelTerrainCollision.md §8.4).
+		const sint feetCell = (sint)floor(startGroundZ * TLoadingSector::InvVoxelSize);
+
+		// silhouette samples: the centre plus a ring on the body radius in the
+		// horizontal plane (walls are vertical). A non-positive radius keeps
+		// the single centre ray.
+		static const uint kBodyRingCount = 8;
+		CVector rayOffset[kBodyRingCount + 1];
+		rayOffset[0] = CVector::Null;
+		const float ringRadius = (radius > 0.f) ? radius : 0.f;
+		for (uint i = 0; i < kBodyRingCount; ++i)
 		{
-			const float sweepZ = (float(feetCell + span) + 0.5f) * TLoadingSector::VoxelSize;
-			CMapBase::TSegmentHit hit;
-			const CVector sweepEnd(start.x + move.x, start.y + move.y, sweepZ);
-			if (m_map->traceSegment(startPos.InstanceId, CVector(start.x, start.y, sweepZ), sweepEnd, hit))
+			const float angle = float(i) * (2.f * float(NLMISC::Pi) / float(kBodyRingCount));
+			rayOffset[i + 1] = CVector(float(std::cos(angle)) * ringRadius, float(std::sin(angle)) * ringRadius, 0.f);
+		}
+		const uint rayCount = (ringRadius > 0.f) ? (kBodyRingCount + 1) : 1;
+
+		for (sint span = 1; span <= g_BodySpanCount; ++span)
+		{
+			const float sweepZ = float(feetCell + span) * TLoadingSector::VoxelSize;
+			for (uint r = 0; r < rayCount; ++r)
 			{
-				// translate the hit back into the sector-local frame before
-				// comparing with the (local) grounds: a global-frame hitTop
-				// is inflated by the sector z origin and turns every rising
-				// surface sheet into a phantom wall in any sector with z != 0
-				// (found live at sector z=1: hitTop=33.0 against endGround=0.5)
-				const float hitTop = (float(hit.m_voxelPos.z - sectorOriginVoxelZ) + 1.f) * TLoadingSector::VoxelSize;
+				const CVector rayStart(start.x + rayOffset[r].x, start.y + rayOffset[r].y, sweepZ);
+				const CVector rayEnd(rayStart.x + move.x, rayStart.y + move.y, sweepZ);
+				CMapBase::TSegmentHit hit;
+				if (!m_map->traceSegment(startPos.InstanceId, rayStart, rayEnd, hit))
+					continue;
+				// keep only the earliest contact (a later/equal ray cannot win)
+				if (hit.m_t >= wallTime)
+					continue;
+
+				// top of the solid mass the sweep entered, in sector-local
+				// meters: the iso surface height of the hit column, so a
+				// rising terrain surface (auto-step zone) is accepted while a
+				// wall/overhang above the zone blocks. Computed from the hit
+				// voxel in GLOBAL coords and translated back (the old
+				// global-frame hitTop inflated by the sector z origin turned
+				// every rising sheet into a phantom wall at sector z != 0).
+				float topVoxelZ = float(hit.m_voxelPos.z + 1);
+				if (!m_map->getBlockingTopHeight(hit.m_voxelPos.x, hit.m_voxelPos.y, hit.m_voxelPos.z, topVoxelZ))
+				{
+					// no top within the bound: treat the hit cell as a full
+					// cell (the pre-iso fallback)
+					topVoxelZ = float(hit.m_voxelPos.z + 1);
+				}
+				const float hitTop = (topVoxelZ - float(sectorOriginVoxelZ)) * TLoadingSector::VoxelSize;
 
 				// MVDBG3/MVDBG4 (temporary, plan B6): is the hit voxel a real
 				// terrain lip at our own column, or a mirrored-volume sample?
 				// prints the hit cell's content, its point-mirrored
-				// counterpart's, and the column profile. Off by default: the
+				// counterpart's, and the column profile. Centre ray only so a
+				// ring sweep does not multiply the log. Off by default: the
 				// mirrored read pages in (and can generate) a chunk at the
 				// mirrored world location, i.e. the probe buys itself a
 				// movement-thread stall (docs/VoxelTerrainCollision.md § 5).
-				if (g_dynCollisionDebug)
+				if (g_dynCollisionDebug && r == 0)
 				{
 					const Voxel hitVoxel = m_map->getVoxelAt(hit.m_voxelPos);
 					TVoxelPos mirrorPos(-hit.m_voxelPos.x, -hit.m_voxelPos.y, hit.m_voxelPos.z);
 					const Voxel mirrorVoxel = m_map->getVoxelAt(mirrorPos);
-					nlwarning("MVDBG3: hit=(%d,%d,%d) type=%d density=%u | mirror type=%d density=%u | feetCell=%d hitTop=%.3f endGround=%.3f",
+					nlwarning("MVDBG3: hit=(%d,%d,%d) type=%d density=%u | mirror type=%d density=%u | feetCell=%d hitTop=%.3f startGround=%.3f endGround=%.3f",
 					    hit.m_voxelPos.x, hit.m_voxelPos.y, hit.m_voxelPos.z,
 					    (int)hitVoxel.getType(), (uint)hitVoxel.getDensity(),
 					    (int)mirrorVoxel.getType(), (uint)mirrorVoxel.getDensity(),
-					    feetCell, hitTop, endGroundZ);
+					    feetCell, hitTop, startGroundZ, endGroundZ);
 
 					// MVDBG4 (temporary): the vertical profile of the hit
 					// column around the sweep's z — voxel hitZ-2..+5 —
@@ -1014,19 +1084,61 @@ const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const U
 						hit.m_voxelPos.z - 2, hit.m_voxelPos.z + 5, profile.c_str());
 				}
 
-				if (hitTop <= endGroundZ + g_AutoStep + 0.001f)
-					continue; // terrain surface rising: destination voxel
+				// a rise reachable from the START ground (the player's own
+				// level) is an auto-step, not a wall; anchoring on the
+				// destination ground mis-read a small bump before a dip as a
+				// wall (docs/VoxelTerrainCollision.md §3 invariant 3)
+				if (hitTop <= startGroundZ + g_WalkableGroundDelta + 0.001f)
+					continue;
+
+				CVector normal = hit.m_faceNormal;
+				if (normal.norm() < 1e-6f)
+				{
+					if (r == 0)
+					{
+						// embedded start has no face normal: oppose the move
+						// head-on
+						normal = move * (-1.f / moveLen);
+					}
+					else
+					{
+						// embedded radius ray: the wall lies on the far side of
+						// the sample from the body axis, so push back along
+						// -offset; this also lets the body slide along a wall it
+						// is already touching instead of sticking to it
+						normal = CVector(-rayOffset[r].x, -rayOffset[r].y, 0.f) * (1.f / ringRadius);
+					}
+				}
+
+				// only a surface the body actually moves into may block: a
+				// contact whose normal points along the move is one the body is
+				// leaving. This is what frees a body stopped flush against a
+				// wall — the radius-ray sample on the wall side starts embedded
+				// (t = 0) and would otherwise pin it there forever, even when
+				// walking away. A normal perpendicular to the move (sliding
+				// parallel to a wall) does not block either.
+				if (normal.x * move.x + normal.y * move.y + normal.z * move.z >= -1e-4f)
+					continue;
 
 				wallBlocked = true;
 				wallTime = hit.m_t;
-				wallNormal = hit.m_faceNormal;
-				if (wallNormal.norm() < 1e-6f)
-				{
-					// embedded start has no face normal: oppose the move head-on
-					wallNormal = move * (-1.f / moveLen);
-				}
+				wallNormal = normal;
+				wallRay = (int)r;
+				wallHitTop = hitTop;
+				wallVoxel = hit.m_voxelPos;
 			}
 		}
+	}
+
+	// MVDBG5 (temporary, plan B6): one line per blocking move query with the
+	// winning ray (0 = centre, 1..8 = radius ring), so a stuck body can be
+	// diagnosed without per-ray spam. Off by default (dyn_collisiondebug).
+	if (g_dynCollisionDebug && wallBlocked)
+	{
+		nlwarning("MVDBG5: wall ray=%d t=%.4f n=(%.2f,%.2f,%.2f) hit=(%d,%d,%d) hitTop=%.3f startGround=%.3f move=(%.3f,%.3f)",
+			wallRay, wallTime, wallNormal.x, wallNormal.y, wallNormal.z,
+			wallVoxel.x, wallVoxel.y, wallVoxel.z, wallHitTop, startGroundZ,
+			move.x, move.y);
 	}
 
 	if (wallBlocked)

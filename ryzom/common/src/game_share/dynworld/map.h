@@ -118,6 +118,52 @@ public:
 		return type != Voxel::Air && type != Voxel::Liquid;
 	}
 
+	// --- iso-level collision semantics (plan B7) ---------------------------
+	// The rendered terrain is the marching-cubes level set of the voxel
+	// densities at threshold MaxDensity/2 interpolated between voxel centers
+	// (MarchingCubesController, client g_densityThreshold default). Ground
+	// height and wall faces are derived from the same field so collision
+	// matches the visual mesh instead of the raw cell solidity.
+	// Pinned to the client's default; the B6 config layer will own it.
+	static constexpr float IsoThreshold = Voxel::MaxDensity / 2.f;
+
+	// A ground surface steeper than about 45 degrees is a cliff face, not
+	// walkable ground. The iso surface is a 3D level set: a cliff edge is a
+	// near-vertical plane, so the vertical column crossing alone still
+	// reports the top edge while the field drops sideways (finding §6.12).
+	// The height gradient of the 4 surrounding column crossings is the
+	// unbounded local slope (a bounded density field would saturate at 45
+	// degrees on a pure-axis slope, hiding steeper ramps). 0.65 is
+	// cos(49.5 deg), slightly steeper than the 45 degrees of a one-voxel rise
+	// per cell so the auto-step stays walkable even with the marching-cubes
+	// residual (a one-voxel step topped by a partial sheet measures ~47
+	// degrees, finding §6.12), while a two-voxel step (63 deg, 0.45) and any
+	// real cliff face still refuse.
+	static constexpr float MaxWalkableNormalZ = 0.65f;
+
+	// density of a voxel in the ground field: exactly what the mesh
+	// extraction samples (Air/Object carry no density, Liquid participates)
+	static float getGroundFieldDensity(Voxel voxel)
+	{
+		return static_cast<float>(voxel.getDensity());
+	}
+
+	// density of a voxel in the blocking field: the same field plus the
+	// blanket Object-solid rule (an Object voxel is an explicit cell solid)
+	// and Liquid never blocking (wading)
+	static float getBlockingFieldDensity(Voxel voxel)
+	{
+		switch (voxel.getType())
+		{
+		case Voxel::Object:
+			return static_cast<float>(Voxel::MaxDensity);
+		case Voxel::Liquid:
+			return 0.f;
+		default:
+			return static_cast<float>(voxel.getDensity());
+		}
+	}
+
 	// result of a segment sweep: the first blocking voxel, if any
 	struct TSegmentHit
 	{
@@ -141,6 +187,31 @@ public:
 	// the first non-Air voxel) and returns its outward surface normal in
 	// outNormal; returns false when no ground is found within searchMaxVoxels
 	bool getGroundNormal(TLoadingSector::TId localSector, const NLMISC::CVector &estimated, NLMISC::CVector& outNormal, Voxel* voxelOut = nullptr, sint searchMaxVoxels = 4 * TLoadingSector::SideSizeInVoxels);
+
+	// ground height at the column under `estimated` in sector-local meters:
+	// the IsoThreshold crossing between the surface solid sample and the
+	// non-solid sample above it, continuous (no floor quantization), blended
+	// bilinearly between the 4 surrounding sample columns to match the
+	// laterally interpolated marching-cubes surface (falls back to the exact
+	// column when a corner has no ground). Climbs out of a solid start sample,
+	// else descends to the first solid sample; bounded by searchMaxVoxels.
+	// Returns false when no crossing is found (empty column).
+	//
+	// outWalkable (optional) reports whether that surface can be walked on:
+	// the iso surface is 3D, so a cliff edge is a vertical plane, not just a
+	// low column. The height gradient of the 4 surrounding column crossings
+	// (the unbounded local slope) must stay above MaxWalkableNormalZ. A
+	// missing 4-column patch reports walkable (slope unknown; the void
+	// destination rule guards the edge instead).
+	bool getGroundHeight(TLoadingSector::TId localSector, const NLMISC::CVector &estimated, float& outHeight, sint searchMaxVoxels = 4 * TLoadingSector::SideSizeInVoxels, bool* outWalkable = nullptr);
+
+	// global voxel-space z of the top of the contiguous blocking-solid mass in
+	// column (x,y) that contains fromCellZ (scanning upward), using the iso
+	// crossing between the top solid sample and the sub-threshold sample above
+	// it. The move test uses it to tell a terrain rise (auto-step) from a wall
+	// above the auto-step zone (overhangs included). Returns false when the
+	// mass has no top within searchMaxVoxels.
+	bool getBlockingTopHeight(sint32 x, sint32 y, sint32 fromCellZ, float& outVoxelZ, sint searchMaxVoxels = 4 * TLoadingSector::SideSizeInVoxels);
 
 	void getLoadedSectors(TSectorsList& outList) const;
 

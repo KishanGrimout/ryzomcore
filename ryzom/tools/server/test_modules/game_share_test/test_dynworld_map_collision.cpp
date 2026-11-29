@@ -5,9 +5,11 @@
 #include <game_share/dynworld/map.h>
 
 // Test suite for the CMapBase movement collision queries added for GitHub
-// issue #2 (phase B1 of docs/PLAYER_WALL_CLIFF_COLLISION_PLAN.md):
-// isBlockingVoxel/isBlockingPosition, traceSegment (voxel DDA sweep) and
-// getGroundNormal (ground search + density-field gradient normal).
+// issue #2 (phases B1/B7 of docs/PLAYER_WALL_CLIFF_COLLISION_PLAN.md):
+// isBlockingVoxel/isBlockingPosition, traceSegment (voxel DDA sweep),
+// getGroundNormal (ground search + density-field gradient normal) and the
+// iso-level helpers getGroundHeight/getBlockingTopHeight (threshold crossing
+// of the marching-cubes density field, continuous ground, no quantization).
 //
 // Geometry conventions for the tests (voxel = 0.5 m, 2 voxels per meter):
 // - ground slab: voxel z 0..2 filled with full-density Raw
@@ -140,6 +142,47 @@ namespace {
 		}
 	};
 
+	// the live cliff cell decoded from the client cache (sector
+	// 9223363236301111958, finding §6.12): the 4 columns of cell (1,53) carry
+	// the exact density profiles that produce the crossings
+	// 56.482 / 53.500 / 54.203 / 51.272, a ~75 degree ramp. The body stands at
+	// sector-local voxel (1.926, 53.956); the column under it reads 56.482
+	// (28.24 m) while the blended surface there is 51.587 (25.79 m), the 2.4 m
+	// float the live session reported.
+	struct CLiveCliffCellMap : public CTestMap
+	{
+		CLiveCliffCellMap()
+		{
+			auto put = [&](sint32 x, sint32 y, sint32 z, uint8 density)
+			{
+				Voxel voxel = fullSolid();
+				voxel.setDensity(density);
+				map.setVoxelAt(TVoxelPos(x, y, z), voxel);
+			};
+
+			// (1,53): solid through 55, partial 246 at 56, air at 57
+			// -> 56 + (127.5 - 246) / (0 - 246) = 56.482
+			for (sint32 z = 51; z <= 55; ++z)
+				put(1, 53, z, Voxel::MaxDensity);
+			put(1, 53, 56, 246);
+
+			// (2,53): solid through 53, air at 54 -> 53.5
+			for (sint32 z = 51; z <= 53; ++z)
+				put(2, 53, z, Voxel::MaxDensity);
+
+			// (1,54): solid through 53, partial 160 at 54, air at 55
+			// -> 54 + (127.5 - 160) / (0 - 160) = 54.203
+			for (sint32 z = 51; z <= 53; ++z)
+				put(1, 54, z, Voxel::MaxDensity);
+			put(1, 54, 54, 160);
+
+			// (2,54): partial 140 at 51 over the slab, sub-threshold 94 at 52
+			// -> 51 + (127.5 - 140) / (94 - 140) = 51.272
+			put(2, 54, 51, 140);
+			put(2, 54, 52, 94);
+		}
+	};
+
 } // anonymous namespace
 
 TEST(DynworldMapCollisionTest, IsBlockingVoxelFollowsTheTypeRule)
@@ -203,8 +246,10 @@ TEST(DynworldMapCollisionTest, TraceSegmentHitsTheFirstBlockingWallFace)
 	EXPECT_EQ(4, hit.m_voxelPos.y); // world y = 2 m = voxel 4
 	EXPECT_EQ(4, hit.m_voxelPos.z); // world z = 2 m = voxel 4 (air above the slab)
 
-	// t at the crossing into the wall cell
-	EXPECT_FLOAT_EQ((float(testMap.WallX) / InvVoxelWorld - 2.f) / 16.f, hit.m_t);
+	// t at the rendered face: the sample-at-integer convention places the
+	// full-density face half a voxel before the floor cell boundary, i.e. at
+	// voxel x = WallX - 0.5 (docs/VoxelTerrainCollision.md §8.4)
+	EXPECT_NEAR(((float(testMap.WallX) - 0.5f) / InvVoxelWorld - 2.f) / 16.f, hit.m_t, 1e-5f);
 
 	EXPECT_FLOAT_EQ(-1.f, hit.m_faceNormal.x);
 	EXPECT_FLOAT_EQ(0.f, hit.m_faceNormal.y);
@@ -215,11 +260,12 @@ TEST(DynworldMapCollisionTest, TraceSegmentStartsEmbeddedHitsAtOnce)
 {
 	CWallMap testMap;
 
-	// the start position sits inside the wall cell itself
+	// the start position sits on the wall sample itself (sample-at-integer
+	// convention: voxel WallX spans [WallX-0.5, WallX+0.5] in world voxels)
 	CMapBase::TSegmentHit hit;
 	const bool blocked = testMap.map.traceSegment(
 		TLoadingSector::InvalidId,
-		CTestMap::world(float(testMap.WallX + 0.5f) / InvVoxelWorld, 2.f, 2.f),
+		CTestMap::world(float(testMap.WallX) / InvVoxelWorld, 2.f, 2.f),
 		CTestMap::world(18.f, 2.f, 2.f),
 		hit);
 
@@ -255,8 +301,9 @@ TEST(DynworldMapCollisionTest, LiquidNeverBlocksButSolidsBehindStillDo)
 		EXPECT_TRUE(blocked);
 		EXPECT_EQ(testMap.WallX + 8, hit.m_voxelPos.x);
 
-		// t at the crossing into the far wall cell
-		EXPECT_FLOAT_EQ((float(testMap.WallX + 8) / InvVoxelWorld - 2.f) / 23.f, hit.m_t);
+		// t at the rendered face of the far wall (half a voxel before the
+		// floor cell boundary)
+		EXPECT_NEAR(((float(testMap.WallX + 8) - 0.5f) / InvVoxelWorld - 2.f) / 23.f, hit.m_t, 1e-5f);
 	}
 }
 
@@ -268,8 +315,8 @@ TEST(DynworldMapCollisionTest, TraceSegmentHandlesTheVerticalAxis)
 	CMapBase::TSegmentHit hit;
 	const bool blocked = testMap.map.traceSegment(
 		TLoadingSector::InvalidId,
-		CTestMap::world(5.75f, 2.f, 15.f),  // start voxel (11, 4, 30): air
-		CTestMap::world(5.75f, 2.f, 1.25f), // end voxel (11, 4, 2): into the slab
+		CTestMap::world(5.5f, 2.f, 15.f), // start voxel (11, 4, 30): air
+		CTestMap::world(5.5f, 2.f, 1.0f), // end voxel (11, 4, 2): into the slab
 		hit);
 
 	EXPECT_TRUE(blocked);
@@ -278,8 +325,9 @@ TEST(DynworldMapCollisionTest, TraceSegmentHandlesTheVerticalAxis)
 	EXPECT_EQ(11, hit.m_voxelPos.x);
 	EXPECT_EQ(4, hit.m_voxelPos.y);
 
-	// z crossings happen at integer voxel-space heights: the crossing into
-	// the slab occurs at z = 3.0, see the param below (segments end z = 2.5)
+	// the rendered slab top (full solid sample 2 under air sample 3) is at
+	// voxel z = 2.5, which the segment crosses; the face normal still opposes
+	// the downward move
 	EXPECT_FLOAT_EQ(0.f, hit.m_faceNormal.x);
 	EXPECT_FLOAT_EQ(0.f, hit.m_faceNormal.y);
 	EXPECT_FLOAT_EQ(1.f, hit.m_faceNormal.z); // opposes the downward move
@@ -362,4 +410,221 @@ TEST(DynworldMapCollisionTest, GroundNormalOnDeepWaterStopsAtTheLiquidTop)
 	EXPECT_FLOAT_EQ(0.f, normal.x);
 	EXPECT_FLOAT_EQ(0.f, normal.y);
 	EXPECT_FLOAT_EQ(1.f, normal.z);
+}
+
+TEST(DynworldMapCollisionTest, GroundHeightIsTheIsoCrossingNotTheCellTop)
+{
+	CTestMap testMap;
+
+	// a half-density surface cell (127, just below the 127.5 threshold) sits
+	// on the full slab: the ground is the threshold crossing between the
+	// solid sample 1 and that partial sample 2, i.e. 1 + 0.9961 voxel =
+	// 1.9961 voxels = 0.998 m (sample-at-integer render convention, see
+	// docs/VoxelTerrainCollision.md §8.4), not the floored cell top
+	Voxel partial = fullSolid();
+	partial.setDensity(Voxel::MaxDensity / 2);
+	for (sint32 x = 0; x < ChunkSide; ++x)
+		for (sint32 y = 0; y < ChunkSide; ++y)
+			testMap.map.setVoxelAt(TVoxelPos(x, y, GroundTopZ), partial);
+
+	float height = -1.f;
+	ASSERT_TRUE(testMap.map.getGroundHeight(
+		TLoadingSector::InvalidId, CTestMap::world(2.f, 2.f, 2.f), height));
+	EXPECT_NEAR(0.998f, height, 0.001f);
+
+	// the crossing is continuous across the threshold: a sample just ABOVE
+	// the threshold becomes the solid sample and the crossing moves to the
+	// next edge, landing at the same place (2.0039 voxels = 1.002 m)
+	Voxel justSolid = fullSolid();
+	justSolid.setDensity(Voxel::MaxDensity / 2 + 1);
+	for (sint32 x = 0; x < ChunkSide; ++x)
+		for (sint32 y = 0; y < ChunkSide; ++y)
+			testMap.map.setVoxelAt(TVoxelPos(x, y, GroundTopZ), justSolid);
+
+	ASSERT_TRUE(testMap.map.getGroundHeight(
+		TLoadingSector::InvalidId, CTestMap::world(2.f, 2.f, 2.f), height));
+	EXPECT_NEAR(1.002f, height, 0.001f);
+}
+
+TEST(DynworldMapCollisionTest, GroundHeightReportsNoGroundOnAnEmptyColumn)
+{
+	CTestMap testMap;
+
+	// deep air column: the bounded descent must report a miss instead of
+	// walking to the chunk floor (or past it)
+	float height = -1.f;
+	EXPECT_FALSE(testMap.map.getGroundHeight(
+		TLoadingSector::InvalidId, CTestMap::world(2.f, 2.f, 20.f), height, 10));
+}
+
+TEST(DynworldMapCollisionTest, GroundHeightBlendsLaterallyBetweenColumns)
+{
+	CTestMap testMap;
+
+	// gentle lateral ramp: every column's top solid sample is partial
+	// (density 255 down to 131), so the iso crossing descends with x by a
+	// fraction of a voxel per column — the rendered surface is a smooth
+	// slope, not a per-column staircase
+	for (sint32 x = 0; x < ChunkSide; ++x)
+	{
+		Voxel top = fullSolid();
+		top.setDensity(Voxel::MaxDensity - 4 * x);
+		for (sint32 y = 0; y < ChunkSide; ++y)
+			testMap.map.setVoxelAt(TVoxelPos(x, y, GroundTopZ), top);
+	}
+
+	// column crossings (sample-at-integer render convention):
+	// x = 16 (density 191): 2 + (127.5 - 191) / (0 - 191) = 2.3325 voxels
+	// x = 17 (density 187): 2 + (127.5 - 187) / (0 - 187) = 2.3182 voxels
+	float h16 = -1.f, h17 = -1.f, hMid = -1.f;
+	ASSERT_TRUE(testMap.map.getGroundHeight(
+		TLoadingSector::InvalidId, CTestMap::world(16.f / InvVoxelWorld, 2.f, 2.f), h16));
+	ASSERT_TRUE(testMap.map.getGroundHeight(
+		TLoadingSector::InvalidId, CTestMap::world(17.f / InvVoxelWorld, 2.f, 2.f), h17));
+	ASSERT_TRUE(testMap.map.getGroundHeight(
+		TLoadingSector::InvalidId, CTestMap::world(16.5f / InvVoxelWorld, 2.f, 2.f), hMid));
+
+	EXPECT_NEAR(2.3325f * VoxelWorld, h16, 0.001f);
+	EXPECT_NEAR(2.3182f * VoxelWorld, h17, 0.001f);
+	// halfway between two sample columns the ground is the average of their
+	// crossings (bilinear blend): the height varies continuously with x
+	// instead of snapping to the column under the body
+	EXPECT_NEAR(0.5f * (h16 + h17), hMid, 1e-5f);
+}
+
+TEST(DynworldMapCollisionTest, GroundHeightBlendsAcrossASteepCellAndReportsItUnwalkable)
+{
+	CStepMap testMap;
+
+	// one voxel west of the step edge the 4 surrounding columns straddle a
+	// full-height cliff (18 voxels). The height must follow the blended mesh
+	// across the cell: the old exact-column fallback returned the column's own
+	// top, which floated the body up to 2.4 m above the rendered surface at a
+	// live cliff edge (finding §6.12). The steep cell is reported unwalkable
+	// so the move rule refuses to enter it instead of climbing the face.
+	float low = -1.f, edge = -1.f, inside = -1.f;
+	bool lowWalkable = false, edgeWalkable = true, insideWalkable = true;
+	ASSERT_TRUE(testMap.map.getGroundHeight(
+		TLoadingSector::InvalidId,
+		CTestMap::world(float(testMap.StepX - 2) / InvVoxelWorld, 2.f, 2.f), low,
+		4 * TLoadingSector::SideSizeInVoxels, &lowWalkable));
+	ASSERT_TRUE(testMap.map.getGroundHeight(
+		TLoadingSector::InvalidId,
+		CTestMap::world(float(testMap.StepX - 1) / InvVoxelWorld, 2.f, 2.f), edge,
+		4 * TLoadingSector::SideSizeInVoxels, &edgeWalkable));
+	ASSERT_TRUE(testMap.map.getGroundHeight(
+		TLoadingSector::InvalidId,
+		CTestMap::world((float(testMap.StepX) - 0.25f) / InvVoxelWorld, 2.f, 2.f), inside,
+		4 * TLoadingSector::SideSizeInVoxels, &insideWalkable));
+
+	// flat slab west of the face: solid sample 2 under air sample 3 -> 1.25 m
+	EXPECT_NEAR(2.5f * VoxelWorld, low, 0.001f);
+	EXPECT_TRUE(lowWalkable);
+
+	// the face cell starts at the slab level and ramps to the plateau across
+	// its width: 2.5 + 18 * 0.75 = 16.0 voxels = 8.0 m three quarters in;
+	// the whole cell is a 87 degree face, too steep to walk
+	EXPECT_NEAR(2.5f * VoxelWorld, edge, 0.001f);
+	EXPECT_FALSE(edgeWalkable);
+	EXPECT_NEAR(16.0f * VoxelWorld, inside, 0.001f);
+	EXPECT_FALSE(insideWalkable);
+}
+
+TEST(DynworldMapCollisionTest, GroundHeightAtALiveCliffCellFollowsTheMeshNotTheColumn)
+{
+	// the live cell decoded from the client cache (sector
+	// 9223363236301111958, finding §6.12): the body stands at sector-local
+	// voxel (1.926, 53.956), inside the cell (1,53), whose 4 column crossings
+	// are 56.482 / 53.500 / 54.203 / 51.272 — a ~75 degree ramp
+	CLiveCliffCellMap testMap;
+
+	const float bodyZ = 28.241f; // the old exact-column ground, in meters
+	const NLMISC::CVector bodyPos =
+		CTestMap::world(1.926f * VoxelWorld, 53.956f * VoxelWorld, bodyZ);
+
+	// the exact column under the body still reads 56.482 voxels = 28.241 m:
+	// that is what the old exact-column fallback returned, so the body floated
+	// 2.4 m above the rendered surface. Queried from well above so the value
+	// comes from the descent + crossing, not from the input z.
+	float columnHeight = -1.f;
+	ASSERT_TRUE(testMap.map.getGroundHeight(
+		TLoadingSector::InvalidId,
+		CTestMap::world(1.f * VoxelWorld, 53.f * VoxelWorld, 40.f), columnHeight));
+	EXPECT_NEAR(28.241f, columnHeight, 0.001f);
+
+	// at the body's fractional position the blended surface is 51.587 voxels =
+	// 25.79 m (the trilinear field crossing there is 51.63 voxels, i.e. 25.82 m:
+	// the blend matches the rendered mesh, not the column)
+	float height = -1.f;
+	bool walkable = true;
+	ASSERT_TRUE(testMap.map.getGroundHeight(
+		TLoadingSector::InvalidId, bodyPos, height,
+		4 * TLoadingSector::SideSizeInVoxels, &walkable));
+	EXPECT_NEAR(25.79f, height, 0.01f);
+
+	// a ~75 degree ramp: not walkable, so a body on walkable ground is refused
+	// entry; a body already there (the live session) is recognised as invalid
+	// and may move out in any direction
+	EXPECT_FALSE(walkable);
+}
+
+TEST(DynworldMapCollisionTest, SubThresholdWallDoesNotBlockButSolidDoes)
+{
+	CTestMap testMap;
+
+	// a wall of 15% Raw (38) is invisible in the marching-cubes mesh (below
+	// threshold) and must not block the sweep
+	Voxel invisible = fullSolid();
+	invisible.setDensity(Voxel::MaxDensity * 15 / 100);
+	for (sint32 y = 0; y < ChunkSide; ++y)
+		for (sint32 z = 3; z < ChunkSide; ++z)
+			testMap.map.setVoxelAt(TVoxelPos(32, y, z), invisible);
+
+	CMapBase::TSegmentHit hit;
+	EXPECT_FALSE(testMap.map.traceSegment(
+		TLoadingSector::InvalidId,
+		CTestMap::world(2.f, 2.f, 2.f),
+		CTestMap::world(18.f, 2.f, 2.f),
+		hit));
+
+	// raise the same wall above the threshold: it blocks, and because the
+	// entering cell is only partially dense the face is refined INSIDE the
+	// cell (tInterp > 0.5 pushes the crossing past the cell boundary)
+	Voxel partialWall = fullSolid();
+	partialWall.setDensity(200);
+	for (sint32 y = 0; y < ChunkSide; ++y)
+		for (sint32 z = 3; z < ChunkSide; ++z)
+			testMap.map.setVoxelAt(TVoxelPos(32, y, z), partialWall);
+
+	ASSERT_TRUE(testMap.map.traceSegment(
+		TLoadingSector::InvalidId,
+		CTestMap::world(2.f, 2.f, 2.f),
+		CTestMap::world(18.f, 2.f, 2.f),
+		hit));
+
+	EXPECT_EQ(32, hit.m_voxelPos.x);
+	// nearest-sample grid: q-boundary crossing t = (32 - 4.5) / 32 = 0.859375;
+	// the iso crossing between the air sample (0) and the 200 sample is
+	// (127.5 - 0) / (200 - 0) = 0.6375 of the way, i.e. 0.1375 voxel past the
+	// boundary over a 32-voxel move
+	EXPECT_NEAR(0.859375f + 0.1375f / 32.f, hit.m_t, 1e-5f);
+}
+
+TEST(DynworldMapCollisionTest, BlockingTopHeightUsesTheIsoCrossing)
+{
+	CTestMap testMap;
+
+	// solid cell 2 topped by a sub-threshold cell 3 (100): the top of the
+	// blocking mass is the iso crossing between them, not the cell top
+	Voxel partial = fullSolid();
+	partial.setDensity(100);
+	for (sint32 x = 0; x < ChunkSide; ++x)
+		for (sint32 y = 0; y < ChunkSide; ++y)
+			testMap.map.setVoxelAt(TVoxelPos(x, y, GroundTopZ + 1), partial);
+
+	float topVoxelZ = -1.f;
+	ASSERT_TRUE(testMap.map.getBlockingTopHeight(4, 4, GroundTopZ, topVoxelZ));
+	// 2 + (127.5 - 255) / (100 - 255) = 2 + 0.8226 = 2.8226 voxels
+	// (sample-at-integer render convention)
+	EXPECT_NEAR(2.8226f, topVoxelZ, 0.001f);
 }
