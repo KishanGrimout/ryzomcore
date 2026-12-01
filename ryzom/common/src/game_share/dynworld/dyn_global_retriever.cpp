@@ -1091,6 +1091,31 @@ const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const U
 				if (hitTop <= startGroundZ + g_WalkableGroundDelta + 0.001f)
 					continue;
 
+				// a walkable-slope contact: the sweep can touch the uphill
+				// terrain staircase a whole voxel above the body's blended
+				// ground (the start ground is a 4-column blend while the
+				// blocking top is a raw column, and the DDA contact can sit a
+				// cell past the silhouette). Such a contact is terrain the
+				// body steps onto, not a wall. Sample the ground a tenth of a
+				// metre before the contact (the surface the body is stepping
+				// from) and excuse the hit when its top stays within one
+				// walkable step of that ground. The ground field ignores
+				// Object voxels, so a wall or an overhang stays solid well
+				// above its own ground and still blocks.
+				float contactGroundZ = 0.f;
+				float contactT = hit.m_t;
+				if (moveLen > 1e-6f)
+					contactT -= 0.1f / moveLen; // 0.1 m before the contact
+				if (contactT < 0.f)
+					contactT = 0.f;
+				const CVector contactPoint(
+					rayStart.x + contactT * move.x,
+					rayStart.y + contactT * move.y,
+					sweepZ);
+				if (m_map->getGroundHeight(startPos.InstanceId, contactPoint, contactGroundZ)
+					&& hitTop <= contactGroundZ + g_WalkableGroundDelta + 0.001f)
+					continue;
+
 				CVector normal = hit.m_faceNormal;
 				if (normal.norm() < 1e-6f)
 				{

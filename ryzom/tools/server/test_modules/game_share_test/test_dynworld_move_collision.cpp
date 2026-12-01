@@ -201,6 +201,28 @@ namespace {
 		}
 	};
 
+	// fixture: a straight ramp rising `voxelsPerColumn` per column east of
+	// voxel x = SlopeX. One voxel per column is 45 degrees, inside the
+	// MaxWalkableNormalZ limit; two is a 63-degree cliff face. The raw column
+	// top therefore sits a whole voxel above the blended surface at the body,
+	// the live stair-step shape that used to read as a wall (the body could
+	// walk down the slope but not climb back up).
+	struct CSlopeMap : public CTestMap
+	{
+		static const sint32 SlopeX = 20;
+
+		CSlopeMap(sint32 voxelsPerColumn)
+		{
+			for (sint32 x = SlopeX; x < ChunkSide; ++x)
+			{
+				const sint32 top = GroundTopZ + (x - SlopeX) * voxelsPerColumn;
+				for (sint32 y = 0; y < ChunkSide; ++y)
+					for (sint32 z = GroundTopZ; z <= top && z < ChunkSide; ++z)
+						map.setVoxelAt(TVoxelPos(x, y, z), fullSolid());
+			}
+		}
+	};
+
 	// fixture: a slab with a THIN marched-cubes surface band: the top slab
 	// voxel sits at partial density (15%, a lattice sample just under
 	// threshold) like generated terrain around its surface; pins how the
@@ -361,6 +383,59 @@ TEST(DynworldMoveCollisionTest, SingleVoxelBumpIsAutoStepped)
 	endPos.InstanceId = TLoadingSector::InvalidId;
 	endPos.LocalPosition.Estimation = NLMISC::CVector(16.f, 4.f, CTestMap::GroundStandZ);
 	EXPECT_FLOAT_EQ(1.75f, testMap.retriever.getMeanHeight(endPos));
+}
+
+TEST(DynworldMoveCollisionTest, WalkableSteepSlopeIsClimbedAndDescended)
+{
+	CSlopeMap testMap(1);
+
+	// the body stands between voxel columns 30 and 31 on a 45-degree ramp
+	// (one voxel rise per 0.5 m column, at the walkable limit). A normal
+	// per-tick move uphill used to be refused: the uphill silhouette ray
+	// starts one raw column top above the blended start ground (the start
+	// ground is a 4-column blend), which the old start-anchored auto-step
+	// test read as a wall. The slope is walkable, so the climb must be free.
+	NLPACS::CCollisionSurfaceTemp cst;
+	const NLPACS::TCollisionSurfaceDescVector *up = testMap.retriever.testCylinderMove(
+		CTestMap::posAt(15.25f, 4.f),
+		NLMISC::CVector(0.14f, 0.f, 0.f),
+		0.4f,
+		cst);
+
+	EXPECT_EQ(&cst.CollisionDescs, up);
+	ASSERT_TRUE(up->empty());
+
+	// descending the same ramp is free too (the uphill contact normal points
+	// along the move and never blocks a downhill step)
+	const NLPACS::TCollisionSurfaceDescVector *down = testMap.retriever.testCylinderMove(
+		CTestMap::posAt(15.39f, 4.f),
+		NLMISC::CVector(-0.14f, 0.f, 0.f),
+		0.4f,
+		cst);
+
+	EXPECT_EQ(&cst.CollisionDescs, down);
+	ASSERT_TRUE(down->empty());
+}
+
+TEST(DynworldMoveCollisionTest, SteeperThanWalkableRampIsStillRefused)
+{
+	CSlopeMap testMap(2);
+
+	// two voxels per column is a 63-degree face: not walkable ground. Walk
+	// from the flat foot into the first steep cell (the destination cell is
+	// steeper than MaxWalkableNormalZ), so the climb is refused even though
+	// the excursion criterion above accepts one-voxel stair-steps on
+	// walkable ground. Starting on the face itself would be the invalid-start
+	// recovery case instead (free to leave).
+	NLPACS::CCollisionSurfaceTemp cst;
+	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
+		CTestMap::posAt(9.8f, 4.f), // flat foot, voxel x 19.6
+		NLMISC::CVector(0.6f, 0.f, 0.f), // destination voxel x 20.8: steep cell
+		0.4f,
+		cst);
+
+	ASSERT_EQ(1, descs->size());
+	EXPECT_NEAR(0.0, firstDesc(cst).ContactTime, 1e-5);
 }
 
 TEST(DynworldMoveCollisionTest, GentleOneVoxelDownslopeIsNotPhantomBlocked)

@@ -6,7 +6,7 @@ matter the height; steep terrain is climbed instead of blocking.
 
 Status: **Milestone M1 reached 2026-11-08; B7 (iso-level semantics) implemented
 2026-11-23; mesh alignment + radius-aware wall sweep 2026-11-25; lateral ground blend +
-cliff-lip support 2026-11-26** — B1 + B2 validated
+cliff-lip support 2026-11-26; walkable-slope climb fix 2026-12-01** — B1 + B2 validated
 in-engine (a client session walks flat ground and downslopes free, walls block head-on
 with slide). B7 replaced the quantized cell/density-fraction ground with the
 marching-cubes threshold crossing (continuous z, no walk bumps) and the cell-solidity
@@ -429,6 +429,25 @@ plateau is a wall, so the body stayed trapped. Regression tests:
 `CliffFaceBlocksBeforeTheTeleportOnTop`; suites 18/18 + 21/21, full dynworld set green
 (15 exes). Pending: live client retest (stand z on the mesh at the edge, no climb up the
 face from walkable ground, recovery off a face).
+
+### Follow-up — walkable slope could be descended but not climbed (2026-12-01)
+
+Live report: on a ~41.5° slope the body walked down freely but could not climb back up,
+while the slope is walkable and the destination patch normal passes the 49.5° gate. The
+`MVDBG5` traces showed the wall sweep winning on the slope's own stair-step column,
+`hitTop − startGround = 0.65…1.42 m` against a `0.625 m` walkable delta — the raw
+column top vs the 4-column ground blend (invariant 8), amplified uphill by the radius
+ring reaching the silhouette column that sits a full voxel above the body. The fix is a
+second, contact-anchored excuse in the sweep: a hit is excused when its top stays within
+one walkable step of the blended ground sampled **0.1 m before the contact** along the
+move. Real walls and overhangs are unaffected (their ground field ignores `Object`
+voxels, so their tops stay far above their own ground). No constant was loosened.
+Regression tests added to the `CSlopeMap` fixture: `WalkableSteepSlopeIsClimbedAndDescended`
+(45° staircase, both directions) and `SteeperThanWalkableRampIsStillRefused` (63° still
+refused); 23/23 in the move-collision suite, full dynworld set green. Findings:
+`docs/VoxelTerrainCollision.md` §2 wall sweep / invariant 3 / §6.13. Pending: live
+client retest on the slope (`dyn_collisiondebug`), then a check that no `MVDBG5` false
+positive remains on walkable terrain.
 
 ## 4. Acceptance criteria
 

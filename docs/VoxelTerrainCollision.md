@@ -88,7 +88,17 @@ dyn IG prims are deliberately non-collisionable (`ig_callback.cpp:219`).
   embedded (`t = 0`) and would otherwise pin it there even when walking away (finding
   §6.9). Hits whose **iso surface top** (top of the contiguous blocking-solid mass in the
   hit column) is within the walkable delta of the start ground are treated as terrain rise
-  (**auto-step zone**); real walls return the face normal + hit `t`. The hit comes back in
+  (**auto-step zone**); real walls return the face normal + hit `t`.
+  On a **rising walkable slope** the start-anchored test alone is not enough: `hitTop`
+  is a **raw** column top while the start ground is the 4-column **blend**, so the
+  uphill silhouette column reads up to a full voxel above the body's ground even when
+  the destination patch is walkable — descent free, climb blocked (one-way slope,
+  finding §6.13). A hit is therefore also excused when its top stays within
+  `g_WalkableGroundDelta` of the **blended ground sampled 0.1 m before the contact**
+  along the move (the ground the body is stepping onto, i.e. at the hit's own base).
+  The ground field ignores
+  `Object` voxels, so a wall or an overhang stays solid well above its own ground and
+  still blocks. The hit comes back in
   GLOBAL voxel coords while the grounds/feet cell are sector-local: `hitTop` must
   translate the hit back into the sector frame first (finding §6.6). The whole sweep is
   **skipped for an invalid start** (a body on an unwalkable cell): it is embedded in the
@@ -162,6 +172,14 @@ or hang. When touching ground code, keep all of these true:
    raises the hit top) moves the zone boundary with it — enlarging the step allowance is
    not a fix for anchor-related blocks. Anchoring on the start is what keeps a one-voxel
    bump followed by a dip from being read as a wall.
+   **A second, contact-anchored test covers rising slopes** (2026-12-01): `hitTop` is a
+   raw column top, `startGroundZ` a 4-column blend, so on a walkable staircase the uphill
+   silhouette column top sits a whole voxel above the blend at the body and no start-anchor
+   delta frees it without also freeing real walls (finding §6.13). A hit is excused when
+   `hitTop <= contactGroundZ + g_WalkableGroundDelta`, with `contactGroundZ` the blended
+   ground at the point 0.1 m **before** the contact along the move. Keep both tests: the
+   start anchor handles bump-then-dip, the contact anchor handles the uphill staircase;
+   neither replaces the other.
 4. **All meter→voxel conversions floor per axis.** `getVoxelAt` used to convert through
    the **truncating `CVectorI` float path** (`TVoxelPos(position)`): in the negative-y
    half of the world `trunc(−67658.88) = −67658` vs `floor = −67659` — a full-voxel error
@@ -392,6 +410,27 @@ harmless for movement; left as-is (visible in
     `GroundHeightBlendsAcrossASteepCellAndReportsItUnwalkable`,
     `BodyOnASteepFaceIsFreeToMoveOut`, `BodyOnATallFaceCanClimbOntoThePlateau`,
     `OneMetreFaceBlocksARealisticTickMove`, `CliffFaceBlocksBeforeTheTeleportOnTop`.
+13. **One-way walkable slope: descent works, climb reads as a wall** (found live
+    2026-12-01 on the cliff-edge walkability branch: the player walked down a ~41.5°
+    slope but could not climb back). Neither ground rule refuses: the destination patch
+    is walkable (normal `cos 41.5° = 0.75 > 0.65`) and the step delta is within one
+    voxel. The **wall sweep** did. `MVDBG5` showed winning ring hits on the slope's
+    stair-step column with `hitTop − startGround = 0.65…1.42 m` against a walkable delta
+    of `0.625 m`: `hitTop` is `getBlockingTopHeight`'s **raw column** top while
+    `startGroundZ` is the **bilinear blend** (invariant 8), and on a rising staircase the
+    uphill silhouette column is a full voxel above the blend at the body — the ring only
+    reaches it once the silhouette touches the body, which is always the uphill tick and
+    never the downhill one (the uphill column is behind the body). A 45° full-voxel
+    staircase reproduces it deterministically as a per-tick phase (body voxel x=110.5,
+    move 0.28 vox: `hitTop = 0.75` vs `startGround + delta = 0.625`). Fix: the
+    contact-ground excuse of §2/invariant 3 — excuse a hit whose top stays within
+    `g_WalkableGroundDelta` of the blended ground 0.1 m before the contact. Do **not**
+    loosen `g_WalkableGroundDelta` or `MaxWalkableNormalZ` for this: the raw-vs-blend gap
+    is a whole voxel, so any delta that freed the slope would also free real one-voxel
+    walls. A genuine floating mass above the slope still blocks — the live `d > 1.2`
+    outliers were a real obstacle at local `(12,19)`, not the slope. Regression tests:
+    `WalkableSteepSlopeIsClimbedAndDescended`,
+    `SteeperThanWalkableRampIsStillRefused` (2 voxels/column = 63°, still refused).
 
 100%-static-rule reminders: pack collision constants where they evolve (plan B6); when
 changing ground semantics, re-run the full dynworld exe set green before considering the
@@ -409,7 +448,7 @@ change landed (list + runner pitfalls in `docs/TestEnvironmentNotes.md`).
   reproduction `GroundHeightAtALiveCliffCellFollowsTheMeshNotTheColumn`
   (`CLiveCliffCellMap`), `SubThresholdWallDoesNotBlockButSolidDoes` with the partial-wall
   `t` refinement, `BlockingTopHeightUsesTheIsoCrossing`).
-- `ryzom_dynworld_move_collision_test` — 21 tests: flat free, wall face contact
+- `ryzom_dynworld_move_collision_test` — 23 tests: flat free, wall face contact
   `t`/normal, body flush against a wall walking away free / moving in blocked, 1-voxel
   auto-step accepted, 1 m face blocked at tick distance, cliff foot
   blocked, a body left on a steep face free to move out in any direction, a body on a
@@ -423,8 +462,11 @@ change landed (list + runner pitfalls in `docs/TestEnvironmentNotes.md`).
   `BodyHeightWallInZShiftedSectorStillBlocks`, finding §6.6). B7 updated the ground
   expectations to the iso values; the 2026-11-25 mesh alignment moved them all by half a
   voxel (`Gentle*` 0.998/0.498, shifted-sector 0.287 local, stand z 1.25) and added the
-  radius-ray wall contacts (`0.41875`, `0.291667`); all re-verified (21/21 after the
-  flush-wall, cliff-lip, steep-face and recovery regression tests). Note:
+  radius-ray wall contacts (`0.41875`, `0.291667`); all re-verified. The 2026-12-01
+  one-way-slope fix added `WalkableSteepSlopeIsClimbedAndDescended` and
+  `SteeperThanWalkableRampIsStillRefused` (a `CSlopeMap` fixture with a
+  `voxelsPerColumn` parameter: 1/voxel = 45° walkable, 2/voxels = 63° refused), both
+  directions climbing the same slope — 23/23. Note:
   `CCollisionSurfaceTemp` is ~384 KB, so a test holds **one** instance and reuses it
   (`testCylinderMove` clears `CollisionDescs`) — two in one frame overflow the default
   1 MB stack with `0xC00000FD` (`docs/TestEnvironmentNotes.md`).
