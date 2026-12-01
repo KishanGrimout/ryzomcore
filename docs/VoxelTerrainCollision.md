@@ -428,8 +428,9 @@ harmless for movement; left as-is (visible in
     loosen `g_WalkableGroundDelta` or `MaxWalkableNormalZ` for this: the raw-vs-blend gap
     is a whole voxel, so any delta that freed the slope would also free real one-voxel
     walls. A genuine floating mass above the slope still blocks — the live `d > 1.2`
-    outliers were a real obstacle at local `(12,19)`, not the slope. Regression tests:
-    `WalkableSteepSlopeIsClimbedAndDescended`,
+    outliers were a real obstacle at local `(12,19)`, not the slope. **Confirmed live
+    the same day**: the previously one-way slope is climbed up and down normally now.
+    Regression tests: `WalkableSteepSlopeIsClimbedAndDescended`,
     `SteeperThanWalkableRampIsStillRefused` (2 voxels/column = 63°, still refused).
 
 100%-static-rule reminders: pack collision constants where they evolve (plan B6); when

@@ -20,8 +20,8 @@ columns with no iso surface (no more walking on air past a cliff lip). Details:
 `docs/VoxelTerrainCollision.md` §8.4. Integration roadmap:
 `docs/LEGACY_DYNWORLD_INTEGRATION.md`.
 
-**Paused 2026-12-01.** The walkable-slope climb fix landed (follow-up section below),
-B0 and B5 are closed, B8 is dropped. Remaining work (B3 `doMove` clamp, B4 client UX,
+**Paused 2026-12-01.** The walkable-slope climb fix landed and is live-validated
+(follow-up section below), B0 and B5 are closed, B8 is dropped. Remaining work (B3 `doMove` clamp, B4 client UX,
 B6 tuning/perf/cleanup) reopens as separate tasks; the plan checkboxes and the
 open decisions in §6 stay as the handoff.
 
@@ -81,7 +81,8 @@ open decisions in §6 stay as the handoff.
   excused when its top stays within `g_WalkableGroundDelta` of the blended ground 0.1 m
   before the contact (details: `docs/VoxelTerrainCollision.md` §2 / invariant 3 /
   §6.13). Regression tests in the new `CSlopeMap` fixture (45° accepted, 63° refused);
-  move-collision suite 23/23, full dynworld set green, client rebuilt. Plan status:
+  move-collision suite 23/23, full dynworld set green, client rebuilt; live-validated
+  the same day (the slope is climbed up and down normally). Plan status:
   B0 closed (superseded), B5 closed (confirmed in play), B8 dropped (won't do); plan
   paused, remaining B3/B4/B6 reopen as separate tasks.
 
@@ -343,7 +344,7 @@ Proposed phases (2026-11-08, **B7 committed and implemented 2026-11-23**; analys
       full set still green. Live session reports since have confirmed no jitter, the
       float gone, walls blocking at the mesh face, cliff faces refused, walking away from
       a wall and no walking off cliff lips; the walkable-slope **climb** fix (2026-12-01)
-      is unit-validated, live retest deferred with the paused plan.
+      is unit- and live-validated (the slope is climbed up and down normally).
 - [x] **B8 — mesh-reuse collision (Option B).** **Dropped 2026-12-01** (user: won't do);
       B7's residual is accepted, no mesh-reuse work. Historical rationale: it was only to
       be taken if B7's residual (~¼ voxel worst case, MC lattice-edge interpolation vs
@@ -463,9 +464,9 @@ voxels, so their tops stay far above their own ground). No constant was loosened
 Regression tests added to the `CSlopeMap` fixture: `WalkableSteepSlopeIsClimbedAndDescended`
 (45° staircase, both directions) and `SteeperThanWalkableRampIsStillRefused` (63° still
 refused); 23/23 in the move-collision suite, full dynworld set green. Findings:
-`docs/VoxelTerrainCollision.md` §2 wall sweep / invariant 3 / §6.13. Pending: live
-client retest on the slope (`dyn_collisiondebug`), then a check that no `MVDBG5` false
-positive remains on walkable terrain.
+`docs/VoxelTerrainCollision.md` §2 wall sweep / invariant 3 / §6.13. **Validated live
+the same day**: the slope that could only be descended is now climbed up and down
+normally; no false `MVDBG5` block remained on walkable terrain.
 
 ## 4. Acceptance criteria
 
