@@ -20,6 +20,11 @@ columns with no iso surface (no more walking on air past a cliff lip). Details:
 `docs/VoxelTerrainCollision.md` §8.4. Integration roadmap:
 `docs/LEGACY_DYNWORLD_INTEGRATION.md`.
 
+**Paused 2026-12-01.** The walkable-slope climb fix landed (follow-up section below),
+B0 and B5 are closed, B8 is dropped. Remaining work (B3 `doMove` clamp, B4 client UX,
+B6 tuning/perf/cleanup) reopens as separate tasks; the plan checkboxes and the
+open decisions in §6 stay as the handoff.
+
 ## Reference documentation
 
 - `docs/VoxelTerrainCollision.md` — **system doc** for this plan's subject: system
@@ -70,6 +75,15 @@ columns with no iso surface (no more walking on air past a cliff lip). Details:
     by the radius-aware sweep (centre + 8 body-radius rays); both documented in
     `docs/VoxelTerrainCollision.md` §8.4. Thin-wall pass-through at a grazing angle is
     the remaining wall residual.
+- **2026-12-01** (branch `dev/dyn-cliff-edge-walkability`): walkable-slope climb fix —
+  the wall sweep compared a raw column blocking top against the blended start ground,
+  so a ~41.5° walkable slope could be descended but not climbed. A hit is now also
+  excused when its top stays within `g_WalkableGroundDelta` of the blended ground 0.1 m
+  before the contact (details: `docs/VoxelTerrainCollision.md` §2 / invariant 3 /
+  §6.13). Regression tests in the new `CSlopeMap` fixture (45° accepted, 63° refused);
+  move-collision suite 23/23, full dynworld set green, client rebuilt. Plan status:
+  B0 closed (superseded), B5 closed (confirmed in play), B8 dropped (won't do); plan
+  paused, remaining B3/B4/B6 reopen as separate tasks.
 
 ## 1. Verified current behavior (audit findings, 2026-11-07)
 
@@ -159,9 +173,10 @@ Keep `getMeanHeight` as the z provider; collision decides the accepted (x,y).
 
 ## 3. Phases
 
-- [ ] **B0 — Baseline.** Record current terrain behavior in a short note
-      (flat walk, cliff teleport, tunnel pass-through) with a client session — this is
-      the before/after comparison and confirms the stub diagnosis at runtime.
+- [x] **B0 — Baseline.** Closed 2026-12-01 as **superseded**: no standalone baseline note
+      was written, but the behavior it was meant to record is captured by the later live
+      sessions and their findings (flat walk free, cliff teleport, tunnel pass-through —
+      `docs/VoxelTerrainCollision.md` §§2/6), and B1/B2 shipped against that diagnosis.
 - [x] **B1 — Query helpers (no behavior change).** Done 2026-11-07 on
       `integration/legacy-dynworld`: added to `CMapBase`
       (`ryzom/common/src/game_share/dynworld/map.{h,cpp}`):
@@ -269,11 +284,12 @@ Keep `getMeanHeight` as the z provider; collision decides the accepted (x,y).
       `commands.cpp:5392-5395`): decide whether to keep it disabled (PACS z is
       authoritative) once movement is blocked. Decide ledge-fall behavior (see open
       questions).
-- [ ] **B5 — Server validation.** Verify GPMS2 reproduces the same accepted positions:
-      `movePlayer` finalPos ≠ targetPos ⇒ `TP:CORRECT` fires; client `checkPos()`
-      reverts the prediction; creature (non-ring path) and ring `checkMove` path both
-      behave (ring path todo at `move_checker.cpp:172-174` may need the same test
-      wired).
+- [x] **B5 — Server validation.** Closed 2026-12-01: **confirmed in play** (user
+      observation) — when the server disagrees with a move, the reposition happens
+      correctly. No code change needed. Not separately instrumented: the per-path
+      assertion (`movePlayer` finalPos ≠ targetPos ⇒ `TP:CORRECT`, ring `checkMove` at
+      `move_checker.cpp:172-174`) was not wired; it stays an option if a divergence bug
+      ever surfaces.
 - [ ] **B6 — Tuning, perf, cleanup.** Constants in a config layer (continent cfg or
       `client_default.cfg`-style); measure per-tick query cost (map reads race with
       generation — see issue #4 contention); strip temp logs per §5; update roadmap.
@@ -323,13 +339,15 @@ Proposed phases (2026-11-08, **B7 committed and implemented 2026-11-23**; analys
       unconditional and reporting walkability from its gradient
       (`MaxWalkableNormalZ = 0.65`); an unwalkable start position is left free to move out
       so a body left on a face is never trapped (follow-up section below).
-      Suites now 18/18 + 21/21; full set still green. Still to do: validate in a live
-      client session (no jitter, float gone, walls block at the mesh face, slopes walkable,
-      cliff faces refused, can walk away from a wall, no walking off cliff lips) before
-      considering B8.
-- [ ] **B8 — mesh-reuse collision (Option B, conditional).** Only taken if B7's
-      residual (~¼ voxel worst case, MC lattice-edge interpolation vs column
-      crossing) is visible in play or exact silhouettes become a requirement.
+      Suites were 18/18 + 21/21 at that point (23/23 after the 2026-12-01 slope fix);
+      full set still green. Live session reports since have confirmed no jitter, the
+      float gone, walls blocking at the mesh face, cliff faces refused, walking away from
+      a wall and no walking off cliff lips; the walkable-slope **climb** fix (2026-12-01)
+      is unit-validated, live retest deferred with the paused plan.
+- [x] **B8 — mesh-reuse collision (Option B).** **Dropped 2026-12-01** (user: won't do);
+      B7's residual is accepted, no mesh-reuse work. Historical rationale: it was only to
+      be taken if B7's residual (~¼ voxel worst case, MC lattice-edge interpolation vs
+      column crossing) showed in play or exact silhouettes became a requirement.
       Prerequisites and work items in system doc §8.3: factor `extractMesh` into
       the shared lib, per-sector mesh cache + triangle index on client and GPMS,
       dirty-sector re-extraction on SET_VOXEL, shared threshold constant +
@@ -527,5 +545,5 @@ Still open:
     checkbox in §3 and `docs/VoxelTerrainCollision.md` §8.4); the 2026-11-25 follow-up
     removed the half-voxel sampling offset and added the radius-aware sweep, so the
     residual is now only the marching-cubes lattice-vs-column approximation. Option B
-    (B8) stays a reserve gated on in-client measurement of that residual. The remaining
-    B3–B6 phases are scheduled after B7.
+    (B8) was **dropped 2026-12-01** — the residual is accepted. B5 is closed
+    (confirmed in play); B3/B4/B6 remain for a later task.
