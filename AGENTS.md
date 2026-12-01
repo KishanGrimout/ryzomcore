@@ -74,6 +74,7 @@ Plan/handoff docs:
 | `docs/DYNWORLD_TEXTURE_VARIATIONS_PLAN.md` | dyn landscape material texture variations — prefer 256×256 tiles, intra-mesh texture-group split (anti-tiling), `bindSet` rebind fix (**closed 2026-11-22**; knowledge in `docs/DynLandscapeTextureVariations.md`) |
 | `docs/DYNWORLD_MICROVEGETATION_PLAN.md` | GitHub issue #7 — reuse the stock NeL microvegetation system, planted client-side from extracted meshes on soft soil (audit, decisions D1–D4, phases P0–P5) |
 | `docs/VOXEL_PAGING_CONTENTION_PLAN.md` | voxel paging mutex contention — instrument, profile, optimize (decisions D1–D5, phases P0–P5; **closed 2026-11-20**, P4 async paging out of scope, markers kept; knowledge in `docs/VoxelVolumePaging.md`) |
+| `docs/DYNWORLD_MINIMAP_PLAN.md` | in-game minimap — ortho top-down render of the dyn terrain meshes into a render-target texture, north-up rectangular UI, dirty-driven debounced capture (decisions D1–D5, phases P0–P3) |
 
 Deployment-local (stay where they are, linked from here):
 
