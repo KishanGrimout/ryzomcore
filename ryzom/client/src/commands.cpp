@@ -5727,11 +5727,11 @@ NLMISC_COMMAND(dyn_usePP, "Toggle use of dyn landscape pixel program", "")
 }
 
 extern float g_shaderDebugMode;
-NLMISC_COMMAND(dyn_shaderdebug, "Select dynlandscape fragment debug mode", "<mode: 0=normal, 1=flat magenta, 2=unlit textured, 3=lighting only, 4=fog only, 5=texcoords as color, 6=normal color, 7=triplanar weights as color, 8=object normal as color>")
+NLMISC_COMMAND(dyn_shaderdebug, "Select dynlandscape fragment debug mode", "<mode: 0=normal, 1=flat magenta, 2=unlit textured, 3=sun+point lighting only, 4=fog only, 5=texcoords as color, 6=normal color, 7=triplanar weights as color, 8=object normal as color>")
 {
 	if (args.size() != 1)
 	{
-		nlinfo("dyn_shaderdebug: current mode = %g (0=normal, 1=magenta, 2=unlit texture, 3=lighting, 4=fog, 5=texcoords, 6=color+alpha1, 7=weights, 8=normal)", g_shaderDebugMode);
+		nlinfo("dyn_shaderdebug: current mode = %g (0=normal, 1=magenta, 2=unlit texture, 3=sun+point lighting, 4=fog, 5=texcoords, 6=color+alpha1, 7=weights, 8=normal)", g_shaderDebugMode);
 		return true;
 	}
 	float mode = (float)atoi(args[0].c_str());

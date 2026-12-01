@@ -23,10 +23,13 @@
 
 #include "game_share/dynworld/map_sector.h"
 
+#include <vector>
+
 class IRegionMesh;
 
 namespace NL3D
 {
+	class CPointLight;
 	class CVertexProgram;
 	class CPixelProgram;
 	class CVegetableManager;
@@ -129,6 +132,9 @@ public:
 	virtual void clear() override;
 	virtual void render(const NLMISC::CVector &refineCenter, const NLMISC::CVector &frontVector, const NLMISC::CPlane pyramid[NL3D_TESSBLOCK_NUM_CLIP_PLANE], bool doTileAddPass = false, bool doVegetables = true) override;
 	virtual void setDriver(NL3D::IDriver *drv);
+	/// Frame-scoped point-light handoff from the scene lighting traversal.
+	/// Only lights whose attenuation range reaches resident terrain are packed.
+	void setDynamicPointLights(const std::vector<NL3D::CPointLight*>& lights, const NLMISC::CVector& viewCenter);
 
 	virtual float getCameraCollision(const NLMISC::CVector &start, const NLMISC::CVector &end, float radius, bool cone) override;
 	virtual float getRayCollision(const NLMISC::CVector &start, const NLMISC::CVector &end) override;

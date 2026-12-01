@@ -1,6 +1,9 @@
 !!ARBfp1.0
 OPTION ARB_precision_hint_fastest;
 
+# The GL1 fallback only uses the sun. Point-light table evaluation is handled
+# by dyn_landscape_fp.glsl on GL3/GLES3, where the custom landscape-light UBO is available.
+
 PARAM c[1] = { { 1, 0 } };
 PARAM fogFactor = program.env[2];
 PARAM	IMV[4]	= { state.matrix.modelview.invtrans };

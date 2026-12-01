@@ -16,18 +16,21 @@
 //                     texCoord2 ((object normal, w = per-vertex alpha)).
 // Samplers          : sampler0 / sampler1 (CProgramIndex::Sampler0/1 names)
 //                     so the driver auto-binds material stage textures 0/1.
-// Consumed builtins : fogColor, fogParams (NlCamera); nlLights[0] entry the
-//                     sun in both light-table modes (render_trav stages the
-//                     sun as entry 0). User UBO member landscapeParams
+// Consumed builtins : fogColor, fogParams, cameraWorldPos, specularTexMtx
+//                     (NlCamera); nlLights[0] is the sun. User UBO members landscapeParams
 //                     (vec4: x = tighten [unused here], y = scale [unused
 //                     here], z = displayFactor, w = DEBUG MODE — see below).
+//                     landscapeLightingParams.x is the explicit count of
+//                     landscapePointLights entries, not the render traversal's
+//                     per-object light table.
 //
 // Semantics ported from the assembly:
 //   triplanar fetch: texture 1 on the X plane (coord zy, weight TEX1.x),
 //   Y plane (coord zx, weight TEX1.y), and Z plane (coord yx, weight
 //   TEX1.z) where the plane selector picks texture 0 for normal.z > 0
 //   (floor) and texture 1 otherwise (ceiling) — asm SLT/ABS/CMP chain.
-//   lighting: nlLights[0] ambient + LIT-clamped diffuse dot product.
+//   lighting: nlLights[0] ambient + diffuse, plus attenuated diffuse from
+//             the frame-scoped dynamic point-light handoff.
 //   fog: MAD_SAT/LRP linear pair == builtin applyFog linear branch.
 //   alpha: texCoord2.w * displayFactor (asm c[2].z).
 //
@@ -38,8 +41,8 @@
 //   1 — flat magenta: "does this pipeline draw anything at all?"
 //   2 — unlit textured: raw triplanar color, no light, no fog.
 //       "texture plumbing + VP TEX0/1/2 varyings", then test lighting...
-//   3 — lighting only: green base + sun ambient/diffuse product, no
-//       textures, no fog. "is nlLights[0] a usable sun?"
+//   3 — lighting only: green base + sun and handed-off point-light
+//       contributions, no textures, no fog. "is lighting data usable?"
 //   4 — fog only: grayscale fog factor, no textures, no light.
 //       "is ecPos / fogParams math sane?"
 //   5 — texcoords as color: fract(texCoord0.xyz). "is VP TEX0 sane?"
@@ -68,6 +71,37 @@
 // the world-cell torus slot tables only — system reference:
 // docs/DynLandscapeTextureVariations.md.)
 
+vec3 dynLandscapeLighting(vec3 normal, vec3 worldPos)
+{
+	float sunNdl = clamp(dot(normal, -nlLights[0].dirOrPos), 0.0, 1.0);
+	vec3 lighting = nlLights[0].ambient.rgb + nlLights[0].diffuse.rgb * sunNdl;
+	int lightCount = int(landscapeLightingParams.x + 0.5);
+	for (int i = 0; i < lightCount; ++i)
+	{
+		vec3 toLight = landscapePointLights[i].positionRange.xyz - worldPos;
+		float distanceSquared = dot(toLight, toLight);
+		float range = landscapePointLights[i].positionRange.w;
+		if (distanceSquared <= 0.000001 || distanceSquared > range * range)
+			continue;
+
+		float distanceToLight = sqrt(distanceSquared);
+		float ndl = max(dot(normal, toLight / distanceToLight), 0.0);
+		float fade = clamp((range - distanceToLight)
+			/ max(range - landscapePointLights[i].diffuse.a, 0.0001), 0.0, 1.0);
+		vec4 attenuationCoefficients = landscapePointLights[i].attenuation;
+		float attenuation = attenuationCoefficients.x
+			+ attenuationCoefficients.y * distanceToLight
+			+ attenuationCoefficients.z * distanceSquared;
+		lighting += landscapePointLights[i].diffuse.rgb * ndl * fade / max(attenuation, 0.0001);
+	}
+	return lighting;
+}
+
+vec3 dynLandscapeWorldPosition()
+{
+	return pzbCameraPos + (specularTexMtx * vec4(ecPos.xyz, 0.0)).xyz;
+}
+
 void main()
 {
 	int dbg = int(landscapeParams.w + 0.5);
@@ -93,8 +127,7 @@ void main()
 	if (dbg == 3)
 	{
 		vec3 n1 = normalize(texCoord2.xyz);
-		float ndlDbg = clamp(dot(n1, -nlLights[0].dirOrPos), 0.0, 1.0);
-		vec3 litDbg = nlLights[0].ambient.rgb + nlLights[0].diffuse.rgb * ndlDbg;
+		vec3 litDbg = dynLandscapeLighting(n1, dynLandscapeWorldPosition());
 		// green base so a fully-black light contribution stays visible as dark green
 		fragColor = vec4(vec3(0.0, 0.25, 0.0) + clamp(litDbg, 0.0, 1.0), 1.0);
 		return;
@@ -169,11 +202,9 @@ void main()
 		: texture(sampler1, vec2(tp.y, tp.x));
 	lit += zTex * texCoord1.z;
 
-	// Sun lighting, light table entry 0 (asm: state.light[0]). dirOrPos holds
-	// the raw world-space propagation direction, so the surface-to-light term
-	// is its negation; the asm LIT clamps the diffuse term to [0, 1].
-	float ndl = clamp(dot(n, -nlLights[0].dirOrPos), 0.0, 1.0);
-	vec3 color = lit.rgb * (nlLights[0].ambient.rgb + nlLights[0].diffuse.rgb * ndl);
+	// Keep the original sun-only contribution, then add only the current point
+	// lights explicitly handed off for this terrain frame.
+	vec3 color = lit.rgb * dynLandscapeLighting(n, dynLandscapeWorldPosition());
 
 	// Fog, linear branch — identical to the GL3 builtin applyFog and to the
 	// assembly's MAD_SAT/LRP pair: (fogParams.t - z) / (fogParams.t - fogParams.s)

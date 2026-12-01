@@ -112,3 +112,7 @@ extension point exists. Before editing a shared file, look for one:
 
 Any residual change in a shared file must be minimal, justified in the relevant plan or
 system doc, and marked strippable with the phase/validation that gates its removal.
+
+### Log parsing
+
+Client and shard logs can be very big. Don't read them directly. Instead, create scripts to extract the information and conclusions you need from the logs in order to save tokens.

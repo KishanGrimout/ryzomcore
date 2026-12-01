@@ -30,12 +30,16 @@
 #include "nel/3d/vegetable_manager.h"
 #include "nel/3d/vegetable_shape.h"
 #include "nel/3d/tile_vegetable_desc.h"
+#include "nel/3d/point_light.h"
 #include "nel/misc/fast_floor.h"
 #include "nel/misc/path.h"
 #include "nel/misc/file.h"
 
 #include "game_share/dynworld/material_library.h"
 #include "game_share/dynworld/vegetation_placement.h"
+
+#include <algorithm>
+#include <cmath>
 
 using namespace std;
 using namespace NLMISC;
@@ -55,13 +59,18 @@ namespace
 	static const char *DynLandscapeFragmentGLSLFile = "dyn_landscape_fp.glsl";
 
 	// Shared per-draw params block, declared in BOTH GLSL stages
-	// (x = tighten, y = scale, z = displayFactor, w = spare). The VP source
-	// registers it at UBBindingVertexProgram and the PP source at
-	// UBBindingPixelProgram; the same CUniformBuffer is bound to both binding
-	// points around the landscape draws.
+	// (landscapeParams: x = tighten, y = scale, z = displayFactor, w = debug;
+	// landscapeLightingParams.x = explicit count of the packed dynamic point
+	// lights). The VP source registers it at UBBindingVertexProgram and the PP
+	// source at UBBindingPixelProgram; the same CUniformBuffer is bound to both
+	// binding points around the landscape draws.
+	static const sint DynLandscapeMaxPointLights = 16;
+	static const sint DynLandscapePointLightStride = 3 * 16; // three std140 vec4 fields
 	struct CDynLandscapeUBOOffsets
 	{
 		sint Params;
+		sint LightingParams;
+		sint PointLights;
 	};
 	CDynLandscapeUBOOffsets s_LandscapeUBOOffsets;
 	NLMISC::CSmartPtr<CUniformBufferFormat> s_LandscapeUBFormat;
@@ -74,6 +83,13 @@ namespace
 		CUniformBufferFormat *fmt = new CUniformBufferFormat();
 		fmt->Name = "NlDynLandscape";
 		s_LandscapeUBOOffsets.Params = fmt->push("landscapeParams", CUniformBufferFormat::FloatVec4);
+		s_LandscapeUBOOffsets.LightingParams = fmt->push("landscapeLightingParams", CUniformBufferFormat::FloatVec4);
+		CUniformBufferFormat pointLightFormat;
+		pointLightFormat.push("positionRange", CUniformBufferFormat::FloatVec4);
+		pointLightFormat.push("diffuse", CUniformBufferFormat::FloatVec4);
+		pointLightFormat.push("attenuation", CUniformBufferFormat::FloatVec4);
+		s_LandscapeUBOOffsets.PointLights = fmt->pushStruct("landscapePointLights", "DynLandscapePointLight",
+			pointLightFormat, DynLandscapeMaxPointLights);
 		s_LandscapeUBFormat = fmt;
 		s_LandscapeUB = new CUniformBuffer();
 		s_LandscapeUB->Format = *fmt;
@@ -321,6 +337,139 @@ void CDynLandscape::clearGeneratedMeshes()
 	{
 		m_regionsList[i].clear();
 	}
+}
+
+// ****************************************************************************
+void CDynLandscape::setDynamicPointLights(const std::vector<CPointLight*>& lights, const CVector& viewCenter)
+{
+	if (!s_LandscapeUB)
+		return;
+
+	// Build a conservative world-space extent from terrain that can be rendered
+	// this frame. Region bounds are local to their sector; use the exact same
+	// translation and scale as renderRegions/renderTransitions.
+	bool hasTerrainBounds = false;
+	CVector terrainMin;
+	CVector terrainMax;
+	auto includeMesh = [&](uint lod, TGenericSectorId sectorId, CRegionMesh* mesh)
+	{
+		if (mesh == nullptr || mesh->m_submeshes.empty())
+			return;
+
+		CVectorI sectorPos;
+		CSectorLod::idToPos(lod, sectorId, sectorPos);
+		const float scale = CSectorLod::getVoxelSize(lod) * pow(2.f, (float)lod);
+		const float sideSize = CSectorLod::getSideSize(lod);
+		CMatrix transform;
+		transform.identity();
+		transform.translate(CVector(sectorPos.x * sideSize, sectorPos.y * sideSize, sectorPos.z * sideSize));
+		transform.setScale(scale);
+		const CAABBox worldBounds = CAABBox::transformAABBox(transform, mesh->m_bv);
+		const CVector boundsMin = worldBounds.getMin();
+		const CVector boundsMax = worldBounds.getMax();
+		if (!hasTerrainBounds)
+		{
+			terrainMin = boundsMin;
+			terrainMax = boundsMax;
+			hasTerrainBounds = true;
+		}
+		else
+		{
+			terrainMin.x = std::min(terrainMin.x, boundsMin.x);
+			terrainMin.y = std::min(terrainMin.y, boundsMin.y);
+			terrainMin.z = std::min(terrainMin.z, boundsMin.z);
+			terrainMax.x = std::max(terrainMax.x, boundsMax.x);
+			terrainMax.y = std::max(terrainMax.y, boundsMax.y);
+			terrainMax.z = std::max(terrainMax.z, boundsMax.z);
+		}
+	};
+
+	for (uint lod = 0; lod < LOD_COUNT; ++lod)
+	{
+		for (const auto& entry : m_regionsList[lod])
+		{
+			CRegionMesh* mesh = static_cast<CRegionMesh*>(entry.second.getPtr());
+			if (mesh != nullptr && mesh->m_displayFactor >= 1.f)
+				includeMesh(lod, entry.first, mesh);
+		}
+	}
+	for (const auto& transitionPtr : m_transitionsList)
+	{
+		CSectorTransition* transition = transitionPtr.getPtr();
+		if (transition == nullptr)
+			continue;
+		if (transition->m_previousFactor < 1.f)
+		{
+			for (uint i = 0; i < transition->m_previousMeshes.size(); ++i)
+				includeMesh(transition->m_previousLod, transition->m_previousSectorIds[i],
+					static_cast<CRegionMesh*>(transition->m_previousMeshes[i].getPtr()));
+		}
+		else if (transition->m_nextFactor < 1.f)
+		{
+			for (uint i = 0; i < transition->m_nextMeshes.size(); ++i)
+				includeMesh(transition->m_nextLod, transition->m_nextSectorIds[i],
+					static_cast<CRegionMesh*>(transition->m_nextMeshes[i].getPtr()));
+		}
+	}
+
+	struct CLightCandidate
+	{
+		CPointLight* Light;
+		float ViewDistanceSquared;
+	};
+	std::vector<CLightCandidate> candidates;
+	if (hasTerrainBounds)
+	{
+		for (CPointLight* light : lights)
+		{
+			// Ambient IG lights are not dynamic point-light sources for terrain.
+			if (light == nullptr || light->getType() != CPointLight::PointLight)
+				continue;
+
+			const CVector& position = light->getPosition();
+			// Match CLightingManager's finite query radius for lights with
+			// attenuation disabled. Attenuated lights use their declared range.
+			const float range = light->getAttenuationEnd() > 0.f ? light->getAttenuationEnd() : 1000.f;
+			const float dx = std::max(std::max(terrainMin.x - position.x, 0.f), position.x - terrainMax.x);
+			const float dy = std::max(std::max(terrainMin.y - position.y, 0.f), position.y - terrainMax.y);
+			const float dz = std::max(std::max(terrainMin.z - position.z, 0.f), position.z - terrainMax.z);
+			if (dx * dx + dy * dy + dz * dz > range * range)
+				continue;
+
+			candidates.push_back({ light, (position - viewCenter).sqrnorm() });
+		}
+	}
+
+	// Keep the lights nearest the active view first. In particular, the
+	// player's worn lamp is local to the view and must not be crowded out by
+	// unrelated background lights when the bounded array overflows.
+	std::sort(candidates.begin(), candidates.end(), [](const CLightCandidate& a, const CLightCandidate& b)
+	{
+		return a.ViewDistanceSquared < b.ViewDistanceSquared;
+	});
+	const uint count = (uint)std::min(candidates.size(), (size_t)DynLandscapeMaxPointLights);
+
+	s_LandscapeUB->lock();
+	s_LandscapeUB->set(s_LandscapeUBOOffsets.LightingParams, (float)count, 0.f, 0.f, 0.f);
+	for (uint i = 0; i < count; ++i)
+	{
+		CLight driverLight;
+		candidates[i].Light->setupDriverLightRaw(driverLight);
+		const CVector& position = driverLight.getPosition();
+		const CRGBA diffuse = driverLight.getDiffuse();
+		const sint lightOffset = s_LandscapeUBOOffsets.PointLights + (sint)i * DynLandscapePointLightStride;
+		const float invColorScale = 1.f / 255.f;
+		s_LandscapeUB->set(lightOffset,
+			position.x, position.y, position.z,
+			candidates[i].Light->getAttenuationEnd() > 0.f ? candidates[i].Light->getAttenuationEnd() : 1000.f);
+		s_LandscapeUB->set(lightOffset + 16,
+			diffuse.R * invColorScale, diffuse.G * invColorScale, diffuse.B * invColorScale,
+			candidates[i].Light->getAttenuationBegin());
+		s_LandscapeUB->set(lightOffset + 32,
+			driverLight.getConstantAttenuation(), driverLight.getLinearAttenuation(),
+			driverLight.getQuadraticAttenuation(), 0.f);
+	}
+	s_LandscapeUB->unlock();
 }
 
 // ****************************************************************************
@@ -1862,7 +2011,8 @@ bool CDynLandscape::setupPrograms()
 	}
 
 	m_PP = new CPixelProgram();
-	// arbfp1 — GL1 fallback
+	// arbfp1 — GL1 fallback; this legacy path retains sun-only lighting because
+	// it has no custom landscape point-light UBO.
 	{
 		IProgram::CSource *source = new IProgram::CSource();
 		source->Features.MaterialFlags = CProgramFeatures::TextureStages;

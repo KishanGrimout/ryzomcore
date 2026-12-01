@@ -218,8 +218,16 @@ void	CDynLandscapeModel::clipAndRenderLandscape()
 
 			// current visible Dynamic light list are registered in LightTrav::LightingManager
 			CLightTrav		&lightTrav= scene->getLightTrav();
-			// Get all dynamic light list, and light landscape with it.
-			Landscape->computeDynamicLighting(lightTrav.LightingManager.getAllDynamicLightList());
+			// Share this exact current list with the custom voxel-terrain shader;
+			// stock computeDynamicLighting only updates patch lightmaps.
+			const std::vector<CPointLight*>& dynamicLights = lightTrav.LightingManager.getAllDynamicLightList();
+			static_cast<CDynLandscape*>(Landscape)->setDynamicPointLights(dynamicLights, clipTrav.CamPos);
+			Landscape->computeDynamicLighting(dynamicLights);
+		}
+		else
+		{
+			static const std::vector<CPointLight*> noDynamicLights;
+			static_cast<CDynLandscape*>(Landscape)->setDynamicPointLights(noDynamicLights, clipTrav.CamPos);
 		}
 	}
 
