@@ -136,6 +136,16 @@ public:
 	/// Only lights whose attenuation range reaches resident terrain are packed.
 	void setDynamicPointLights(const std::vector<NL3D::CPointLight*>& lights, const NLMISC::CVector& viewCenter);
 
+	/// Minimap support: render the resident terrain meshes orthographically
+	/// from above into the currently bound render target, covering a square of
+	/// \a extent meters centered on \a center (world x/y). Coarse lods are
+	/// drawn first and the depth buffer is cleared between lods, so the finest
+	/// resident mesh always wins over a coarser one. Returns the number of
+	/// region meshes drawn. The caller owns the render target and the driver
+	/// camera state (save/restore); the pass leaves the shader/material state
+	/// as it found it.
+	uint renderTopDown(const NLMISC::CVector &center, float extent);
+
 	virtual float getCameraCollision(const NLMISC::CVector &start, const NLMISC::CVector &end, float radius, bool cone) override;
 	virtual float getRayCollision(const NLMISC::CVector &start, const NLMISC::CVector &end) override;
 
@@ -222,6 +232,8 @@ public:
 	TTransitionContainer m_transitionsList;
 
 private:
+	void beginRegionDraw();
+	void endRegionDraw();
 	void renderRegions(const NLMISC::CPlane* pyramid, sint nbPlanes);
 	void renderRegion(const CRegionMesh* mesh, const NLMISC::CMatrix& matrix);
 	void renderTransitions(const NLMISC::CPlane* pyramid, sint nbPlanes);
@@ -270,6 +282,11 @@ private:
 	NL3D::CVertexProgram* m_VP;
 	NL3D::CPixelProgram* m_PP;
 	NL3D::CMaterial m_Mat;
+
+	/// Set by beginRegionDraw(): the matching endRegionDraw() must unbind the
+	/// shared params UBO from those stages.
+	bool m_glslVPActive;
+	bool m_glslPPActive;
 
 	/// vegetable blocks, keyed by (lod, sectorId). Blocks are created only
 	/// for meshes with a non-empty placement set (a block with zero plantable

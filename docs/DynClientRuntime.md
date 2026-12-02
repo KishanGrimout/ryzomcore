@@ -61,9 +61,11 @@ together with the dyn session routing, never partially.
   recursively — a directory inside `data/` is automatically on `CPath` (this is why the
   shaders dir needs no extra registration once copied under `data/`).
 
-## 5. Debug command catalog (`#if !FINAL_VERSION` block, `commands.cpp`)
+## 5. Debug command catalog (`#if !FINAL_VERSION` block, `commands.cpp`; the `dynworld/*.cpp` probe commands register themselves)
 
-19 `NLMISC_COMMAND(dyn_*)` commands (added U-C7, all resolve live):
+19 `NLMISC_COMMAND(dyn_*)` commands in the shared block (added U-C7, all resolve
+live); the dynworld-owned files add the vegetable/texture-variation/minimap probes
+listed below.
 
 - Terrain/voxel: `dyn_setvoxel`, `dyn_addvoxel`, `dyn_voxelselection` (usage + the
   selection-cube default-off caveat → `docs/VoxelMessageChain.md` §4).
@@ -86,6 +88,15 @@ together with the dyn session routing, never partially.
   (ground truth behind the mode-9 colors). System reference for the whole
   variation mechanism: `docs/DynLandscapeTextureVariations.md`.
 - Position/camera: `dyn_refreshpos`, `dyn_igdist`, `dyn_prefetchextents`.
+- Minimap capture (`dynworld/minimap_capture.cpp`): `dyn_minimap` — top-down
+  ortho capture of the resident dyn terrain meshes into an offscreen render
+  target. `state` (default) dumps the capture state, `capture [<extent>]`
+  re-renders on the next frame, `tga [<extent>]` does the same plus writes
+  `minimap_capture.tga` (32-bit, upright) into the client working directory,
+  `size <px>` / `extent <m>` set the image side and the captured square (default
+  1024 px / 512 m, clamped to the window at capture time). The image uses the
+  production landscape shader (real tiles + voxel edits), so fog is the only
+  pass-level effect neutralized.
 - Lod/render switches: `dyn_baselod`, `dyn_maxlod`, `dyn_fardist`, `dyn_useVP`,
   `dyn_usePP`, `dyn_reloadenvconfig`, `dyn_renderoldlandscape`.
 - Movement: `dyn_snap` — toggles `g_noSnap` (`entity_cl.cpp`: client PACS ground-snap is

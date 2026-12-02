@@ -87,3 +87,36 @@ From the 2026-11-08 session (root-cause hunting near invisible walls):
 - All Phase-2 validations originally recorded in Debug were re-verified in Release
   (2026-10-21): `nelmisc_r`, `nelpacs_r`, `nel3d_r`, `ryzom_gameshare_r`, `nel_misc_test`,
   plus consumer canaries `zone_lighter.exe`/`ig_lighter.exe`/`unbuild_land.exe`.
+
+### 4.1 Building the client from a fresh worktree (recipe + traps)
+
+A new worktree has no `build/`; a fresh configure of the full client needs the external
+package roots (a bare `-DEXTERNAL_PATH` is not enough: ZLIB, PNG, libxml2, … are looked up
+by `FIND_PACKAGE` through `CMAKE_PREFIX_PATH`, not through `EXTERNAL_PATH`):
+
+```
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 ^
+  -DEXTERNAL_PATH=D:/Programmation/2022q2_external_v143_x64 ^
+  -DANL_INCLUDE_DIR=D:/Programmation/ANL ^
+  -DANL_LIBRARY=D:/Programmation/ANL/ANL/Build_2017/Noise/Release/Noise.lib ^
+  -DPOLYVOX_INCLUDE_DIR=D:/Programmation/polyvox/include ^
+  "-DCMAKE_PREFIX_PATH=<external>/zlib;<external>/openssl;<external>/curl;<external>/libjpeg;<external>/libpng;<external>/libxml2;<external>/freetype;<external>/ogg;<external>/vorbis;<external>/openal-soft;<external>/lua;<external>/luabind;<external>/mariadb-connector-c;<external>/boost" ^
+  -DCMAKE_BUILD_TYPE=Release -DWITH_RYZOM=ON -DWITH_RYZOM_CLIENT=ON -DWITH_STATIC=ON ^
+  -DWITH_STATIC_LIBXML2=OFF -DWITH_EXTERNAL=OFF -DWITH_QT5=OFF -DFINAL_VERSION=OFF
+cmake --build build --config Release --target ryzom_client --parallel 8
+```
+
+- `WITH_STATIC_LIBXML2` defaults to `WITH_STATIC`, i.e. **ON**, which defines
+  `LIBXML_STATIC` for every target — but the provided external tree only ships the
+  **DLL import** `libxml2.lib` (it exports `__imp_xmlFree`, not `xmlFree`). The client then
+  fails at link with `unresolved external symbol xmlFree` in `nelmisc_r.lib`,
+  `nelgeorges_r.lib`, `nelsound_r.lib`. Set `WITH_STATIC_LIBXML2=OFF` (as the main build
+  tree does). Changing it flips a global compile definition → full rebuild.
+- `FINAL_VERSION` defaults to **ON** (exe `ryzom_client_r.exe`) and compiles out the
+  `#if !FINAL_VERSION` debug command blocks; the sandbox/validation client is the
+  `FINAL_VERSION=OFF` build, i.e. `ryzom_client_dev_r.exe`.
+- Output: `build\bin\Release\ryzom_client_dev_r.exe`; the dynworld `*.cpp` are picked up by
+  the `FILE(GLOB dynworld/*.cpp dynworld/*.h)` in `ryzom/client/src/CMakeLists.txt`, so a
+  new file needs a re-configure (`ZERO_CHECK`) before it is compiled.
+- Full client Release build ≈ 40 min on 8 cores from scratch; a single-file change rebuilds
+  only that object + link.

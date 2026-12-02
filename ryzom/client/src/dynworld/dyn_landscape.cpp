@@ -22,6 +22,7 @@
 #include "dynworld/dyn_continent.h"
 #include "dynworld/map_client.h"
 #include "dynworld/dyn_landscape_user.h"
+#include "dynworld/minimap_capture.h"
 
 #include "nel/3d/vertex_program.h"
 #include "nel/3d/pixel_program.h"
@@ -31,9 +32,13 @@
 #include "nel/3d/vegetable_shape.h"
 #include "nel/3d/tile_vegetable_desc.h"
 #include "nel/3d/point_light.h"
+#include "nel/3d/water_reflection_manager.h"
 #include "nel/misc/fast_floor.h"
 #include "nel/misc/path.h"
 #include "nel/misc/file.h"
+
+#include <algorithm>
+#include <cfloat>
 
 #include "game_share/dynworld/material_library.h"
 #include "game_share/dynworld/vegetation_placement.h"
@@ -273,6 +278,8 @@ CDynLandscape::CDynLandscape()
 {
 	m_VP = NULL;
 	m_PP = NULL;
+	m_glslVPActive = false;
+	m_glslPPActive = false;
 	m_vegetMergedAtlasInstalled = false;
 
 	readShaderFiles();
@@ -1581,16 +1588,8 @@ void CDynLandscape::logVegetStats() const
 		(uint)_VegetableManager->getNumVegetableFaceRendered(),
 		vegetBlocks, vegetEntries, vegetBlockIgs);
 }
-void CDynLandscape::render(const CVector &refineCenter, const CVector &frontVector, const CPlane pyramid[NL3D_TESSBLOCK_NUM_CLIP_PLANE], bool doTileAddPass /*= false*/, bool doVegetables /*= true*/)
+void CDynLandscape::beginRegionDraw()
 {
-	if (g_rebuildShaders)
-	{
-		g_rebuildShaders = false;
-		reloadPrograms();
-	}
-
-	_Driver->setupFog(_Driver->getFogStart(), _Driver->getFogEnd(), _Driver->getFogColor());
-
 	if (g_useVP && m_VP != NULL)
 	{
 		bool vpok = _Driver->activeVertexProgram(m_VP);
@@ -1611,23 +1610,25 @@ void CDynLandscape::render(const CVector &refineCenter, const CVector &frontVect
 		m_Mat.setTexCoordGenMode(0, g_texCoordGenMode);
 	}
 
-	bool glslVP = (g_useVP && m_VP != NULL && isGLSLProfile(m_VP->profile()));
-	bool glslPP = (g_usePP && m_PP != NULL && isGLSLProfile(m_PP->profile()));
+	m_glslVPActive = (g_useVP && m_VP != NULL && isGLSLProfile(m_VP->profile()));
+	m_glslPPActive = (g_usePP && m_PP != NULL && isGLSLProfile(m_PP->profile()));
 	// Shared params UBO: the same buffer feeds both stages (block
 	// NlDynLandscape declared in both GLSL sources).
-	if (glslVP)
+	if (m_glslVPActive)
 		_Driver->bindUniformBuffer(NL3D::UBBindingVertexProgram, s_LandscapeUB);
-	if (glslPP)
+	if (m_glslPPActive)
 		_Driver->bindUniformBuffer(NL3D::UBBindingPixelProgram, s_LandscapeUB);
+}
 
-	renderRegions(pyramid, NL3D_TESSBLOCK_NUM_CLIP_PLANE);
-	renderTransitions(pyramid, NL3D_TESSBLOCK_NUM_CLIP_PLANE);
-
+void CDynLandscape::endRegionDraw()
+{
 	// unbind user UBOs
-	if (glslVP)
+	if (m_glslVPActive)
 		_Driver->bindUniformBuffer(NL3D::UBBindingVertexProgram, nullptr);
-	if (glslPP)
+	if (m_glslPPActive)
 		_Driver->bindUniformBuffer(NL3D::UBBindingPixelProgram, nullptr);
+	m_glslVPActive = false;
+	m_glslPPActive = false;
 
 	// reset texture
 	m_Mat.setTexture(0, NULL);
@@ -1637,6 +1638,24 @@ void CDynLandscape::render(const CVector &refineCenter, const CVector &frontVect
 	_Driver->activeVertexProgram(NULL);
 	_Driver->activePixelProgram(NULL);
 	_Driver->setupModelMatrix(CMatrix::Identity);
+}
+
+void CDynLandscape::render(const CVector &refineCenter, const CVector &frontVector, const CPlane pyramid[NL3D_TESSBLOCK_NUM_CLIP_PLANE], bool doTileAddPass /*= false*/, bool doVegetables /*= true*/)
+{
+	if (g_rebuildShaders)
+	{
+		g_rebuildShaders = false;
+		reloadPrograms();
+	}
+
+	_Driver->setupFog(_Driver->getFogStart(), _Driver->getFogEnd(), _Driver->getFogColor());
+
+	beginRegionDraw();
+
+	renderRegions(pyramid, NL3D_TESSBLOCK_NUM_CLIP_PLANE);
+	renderTransitions(pyramid, NL3D_TESSBLOCK_NUM_CLIP_PLANE);
+
+	endRegionDraw();
 
 	// Probe: stock microvegetation render through the embedded
 	// CVegetableManager. No dynamic lightmap in dyn sessions (NULL), sun
@@ -1674,6 +1693,14 @@ void CDynLandscape::render(const CVector &refineCenter, const CVector &frontVect
 	}
 
 	renderSelectedVoxel();
+
+	// Minimap capture probe: run the pending top-down pass while the landscape's
+	// meshes are unlocked and the driver state is a known baseline. The water
+	// reflection pass re-renders the scene with world clip planes enabled (and
+	// its own camera), which would cut the top-down view: only the main pass
+	// captures.
+	if (!NL3D::CWaterReflectionManager::isAnyRenderingReflection())
+		dynMinimapCapture().pump(*_Driver, *this, refineCenter);
 }
 
 void CDynLandscape::renderRegion(const CRegionMesh* mesh, const CMatrix& matrix)
@@ -1781,6 +1808,111 @@ void CDynLandscape::renderRegions(const CPlane* pyramid, sint nbPlanes)
 			++it;
 		}
 	}
+}
+
+uint CDynLandscape::renderTopDown(const CVector &center, float extent)
+{
+	const float halfExtent = extent * 0.5f;
+
+	struct TMeshDraw
+	{
+		CRegionMesh *Mesh;
+		CMatrix Matrix;
+	};
+
+	// Gather the resident meshes overlapping the captured square (x/y only:
+	// the z range is derived from them just below) and compute that z range.
+	std::vector<TMeshDraw> draws[LOD_COUNT];
+	float minZ = FLT_MAX;
+	float maxZ = -FLT_MAX;
+
+	for (uint lod = 0; lod < LOD_COUNT; ++lod)
+	{
+		const float lodFactor = pow(2.f, float(lod));
+		const float scale = CSectorLod::getVoxelSize(lod) * lodFactor;
+		const float sideSize = CSectorLod::getSideSize(lod);
+
+		TRegionModelContainer::const_iterator it = m_regionsList[lod].begin();
+		TRegionModelContainer::const_iterator end = m_regionsList[lod].end();
+		for (; it != end; ++it)
+		{
+			CRegionMesh *mesh = static_cast<CRegionMesh*>(it->second.getPtr());
+			if (mesh->m_displayFactor < 1.f)
+				continue;
+
+			NLMISC::CVectorI posI;
+			CSectorLod::idToPos(lod, it->first, posI);
+			const NLMISC::CVector posF(posI.x * sideSize, posI.y * sideSize, posI.z * sideSize);
+
+			CMatrix mtx;
+			mtx.identity();
+			mtx.translate(posF);
+			mtx.setScale(scale);
+
+			// World-space mesh bounds, from the mesh-local bounding box.
+			const CAABBox worldBv = CAABBox::transformAABBox(mtx, mesh->m_bv);
+			const CVector bvMin = worldBv.getMin();
+			const CVector bvMax = worldBv.getMax();
+			if (bvMax.x < center.x - halfExtent || bvMin.x > center.x + halfExtent)
+				continue;
+			if (bvMax.y < center.y - halfExtent || bvMin.y > center.y + halfExtent)
+				continue;
+
+			minZ = std::min(minZ, bvMin.z);
+			maxZ = std::max(maxZ, bvMax.z);
+
+			TMeshDraw draw;
+			draw.Mesh = mesh;
+			draw.Matrix = mtx;
+			draws[lod].push_back(draw);
+		}
+	}
+
+	if (maxZ < minZ)
+		return 0; // nothing resident in the captured square
+
+	// Top-down camera: the NeL 2D view basis (columns +X, +Z, -Y — the same
+	// rotation CDriverUser::setMatrixMode2D uses), so world +X maps to the image
+	// right, +Y to the image top (north up) and the view looks down -Z. An
+	// identity rotation would look along world +Y instead. The eye sits above
+	// the tallest captured mesh, so the whole height span fits between the near
+	// and far planes; setupViewMatrixEx takes the position from \a eye, the
+	// matrix position is ignored.
+	const float margin = 5.f + extent * 0.02f;
+	const CVector eye(center.x, center.y, maxZ + margin);
+	const float znear = 1.f;
+	const float zfar = (eye.z - minZ) + margin;
+
+	CMatrix view;
+	view.identity();
+	view.setRot(CVector(1.f, 0.f, 0.f), CVector(0.f, 0.f, 1.f), CVector(0.f, -1.f, 0.f), true);
+	_Driver->setupViewMatrixEx(view, eye);
+
+	CMatrix proj;
+	proj.ortho(-halfExtent, halfExtent, -halfExtent, halfExtent, znear, zfar);
+	_Driver->setFrustumMatrix(proj);
+
+	beginRegionDraw();
+
+	uint meshCount = 0;
+	// Coarse lods first, finest last. The depth buffer is cleared between
+	// lods: the finest resident mesh always wins over a coarser one, while
+	// areas only covered by a coarse mesh keep their image. Inside one lod the
+	// depth test resolves self occlusion.
+	for (sint lod = LOD_COUNT - 1; lod >= 0; --lod)
+	{
+		if (draws[lod].empty())
+			continue;
+		_Driver->clearZBuffer();
+		for (uint i = 0; i < draws[lod].size(); ++i)
+		{
+			renderRegion(draws[lod][i].Mesh, draws[lod][i].Matrix);
+			++meshCount;
+		}
+	}
+
+	endRegionDraw();
+	return meshCount;
 }
 
 void CDynLandscape::renderTransitions(const CPlane* pyramid, sint nbPlanes)

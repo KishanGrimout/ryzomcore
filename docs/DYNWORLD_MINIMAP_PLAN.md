@@ -100,14 +100,53 @@ Decisions confirmed with the product owner:
   scope; if a driver lacks RT support the minimap simply stays empty (log
   once).
 
+### D1 as built (P0)
+
+The paragraph above is the accepted design; the pass itself is realized slightly
+differently, for reasons found in the code:
+
+- **The pass lives in `CDynLandscape::renderTopDown()`**
+  (`dynworld/dyn_landscape.{h,cpp}`), not in the capture class: only the
+  landscape owns the material, the user UBO and the region rendering plumbing,
+  so the pass reuses `renderRegion()` instead of duplicating it. The capture
+  class (`dynworld/minimap_capture.{h,cpp}`) keeps the render target, the
+  request/debounce state, the driver save/restore, timing and the TGA dump.
+- **The real landscape VP/PP + UBO path is used, NOT a simplified material.**
+  The builtin texgen path renders these meshes black (the region mesh
+  attributes and triplanar coordinate contract are shader-side, see the
+  headers of `ryzom/client/data/shaders/dyn_landscape_vp.glsl`), so "disable
+  the custom programs for this pass" is not viable. The pass therefore runs the
+  production shader and neutralizes fog by pushing the fog planes out of the
+  terrain height range (the scene fragment stage applies linear fog from
+  `fogParams` without consulting the fog enable flag).
+- **Camera:** the NeL 2D view basis (columns +X, +Z, −Y, i.e. the same rotation
+  `CDriverUser::setMatrixMode2D()` uses — world +X → image right, +Y → image
+  top = north up, view looking down −Z), translated above the tallest captured
+  mesh; an identity rotation would look along world +Y, not down. The ortho
+  projection is built with `CMatrix::ortho` and installed through
+  `setFrustumMatrix()` — this never touches `_OODeltaZ`, and the saved frustum is
+  restored with `setFrustumMatrix()` (view matrix via `setupViewMatrixEx()`
+  with the camera position recovered from the saved inverse view).
+- **Mesh selection:** region meshes only (`m_displayFactor >= 1`),
+  transition/skirt meshes skipped; a per-mesh world-AABB overlap test on x/y
+  against the captured square; lods drawn coarse → fine with a Z clear between
+  lods so the finest resident mesh always wins.
+- **Read-back:** `IDriver::getBufferPart()` while the capture FBO is still
+  bound, then `CBitmap::flipV()` (getBufferPart keeps the GL bottom-up order),
+  written as a 32-bit TGA into the client's current directory.
+- **Command registration:** `dyn_minimap` is registered from
+  `dynworld/minimap_capture.cpp` like the other `dyn_*` probe commands, so P0
+  needs **no shared-file change at all**.
+
 ## 5. Footprint discipline (dynworld rules)
 
 | Touch | Type |
 |---|---|
 | `ryzom/client/src/dynworld/minimap*.h/.cpp` (capture + view class) | dynworld-owned, no gate |
+| `dyn_landscape.{h,cpp}` — top-down pass (`renderTopDown`) + pump call | dynworld-owned, no gate |
 | `dyn_landscape_user.cpp` commit points → mark dirty | dynworld-owned, no gate |
 | `interface_v3/register_interface_elements.cpp` (register view) | shared **minimal residual** — one registration line, justified here |
-| `interface_v3/commands.cpp` `dyn_minimap*` commands | shared file, follows the existing `#if !FINAL_VERSION` `dyn_*` convention |
+| `interface_v3/commands.cpp` `dyn_minimap*` commands | shared file, follows the existing `#if !FINAL_VERSION` `dyn_*` convention — **not used in P0**, the command is registered in `dynworld/minimap_capture.cpp` instead |
 | `data/gamedev/interfaces_v3/*.xml` | client data, fine |
 
 ## 6. Phases & acceptance criteria
@@ -167,7 +206,27 @@ a TGA for offline inspection). No UI yet.
 
 ## 8. Progress
 
-- [ ] P0 capture prototype
+- [ ] P0 capture prototype — **implemented 2026-12-02, build/validation pending**
+  - `dynworld/minimap_capture.{h,cpp}`: render target (`CTextureOffscreen`,
+    depth+stencil, no mipmaps, clamp), request state, driver save/restore,
+    read-back, TGA dump, timing/counters, `dyn_minimap` command.
+  - `dynworld/dyn_landscape.{h,cpp}`: `renderTopDown(center, extent)`, the
+    `beginRegionDraw()`/`endRegionDraw()` extraction shared with `render()`,
+    and the pump call at the end of `render()` (skipped while a water
+    reflection pass is rendering).
+  - Command surface: `dyn_minimap` (state), `dyn_minimap capture [<extent>]`,
+    `dyn_minimap tga [<extent>]` (writes `minimap_capture.tga` in the client
+    working directory), `dyn_minimap size <px>`, `dyn_minimap extent <m>`.
+  - Capture center: the landscape refine center (player position), so the
+    captured square follows the camera; texture = 1024 px by default, 512 m.
+  - Compiled and linked clean (Release client, 2026-12-02); the worktree client
+    build recipe (external package roots, the `LIBXML_STATIC` link trap,
+    `FINAL_VERSION=OFF` for the sandbox client name) is in
+    `docs/TestEnvironmentNotes.md` §4.1.
+  - Still to do for P0 sign-off: run in the sandbox, check AC0.1 (textured
+    terrain, edits visible), AC0.2 (`dyn_shaderdebug` + visual comparison of the
+    frame after a capture), AC0.3 (record the `DYNMINI: capture #n ... ms` line
+    here and in the eventual system doc).
 - [ ] P1 dirty tracking & lifecycle
 - [ ] P2 UI integration
 - [ ] P3 validation & doc consolidation
