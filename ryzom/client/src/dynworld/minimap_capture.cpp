@@ -1,4 +1,4 @@
-// DynWorld - in-game minimap, capture side
+// DynWorld - in-game map, capture side
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as
@@ -36,19 +36,18 @@
 #include "nel/misc/time_nl.h"
 
 #include <algorithm>
+#include <cmath>
 
 using namespace NLMISC;
 using namespace NL3D;
 
-// Default TGA written next to the client executable (its working directory).
-static const char *MinimapCaptureFile = "minimap_capture.tga";
+const float CDynMinimapCapture::TileMeters = 256.f;
+const uint CDynMinimapCapture::TilePixels = 512;
 
-// Minimum / maximum sides accepted by the debug command; the effective image
-// is also clamped to the window by the read-back path.
-static const uint MinimapMinSize = 16;
-static const uint MinimapMaxSize = 4096;
-static const float MinimapMinExtent = 16.f;
-static const float MinimapMaxExtent = 8192.f;
+// Debug dumps written next to the client executable (its working directory).
+// The writer follows the extension, so both formats are one argument away.
+static const char *MinimapCaptureTgaFile = "minimap_capture.tga";
+static const char *MinimapCapturePngFile = "minimap_capture.png";
 
 // Fog planes pushed out of the landscape height range for the capture pass:
 // the landscape fragment stage applies linear fog from fogParams without
@@ -56,77 +55,189 @@ static const float MinimapMaxExtent = 8192.f;
 static const float MinimapFogStart = 1000000.f;
 static const float MinimapFogEnd = 10000000.f;
 
+// Safety cap for a single dirty rectangle (a coarse lod mesh can cover a lot
+// of ground; a corrupt AABB must not queue the whole world).
+static const sint32 MinimapMaxDirtyTilesPerAxis = 16;
+
 CDynMinimapCapture::CDynMinimapCapture()
-	: _Size(1024)
-	, _Extent(512.f)
-	, _Pending(false)
-	, _AllocatedSize(0)
+	: _ForceCapture(false)
+	, _HaveForcedTile(false)
+	, _ForcedTile(0, 0)
+	, _Auto(true)
+	, _HaveReveal(false)
+	, _LastRevealX(0)
+	, _LastRevealY(0)
+	, _RevealRadius(1)
+	, _ResidentBudget(16)
+	, _DebounceMs(1000)
+	, _LastCaptureTime(0)
+	, _LastTexture(nullptr)
 	, _CaptureCount(0)
 	, _LastCaptureMs(0.0)
 	, _LastMeshCount(0)
-	, _LastImageSize(0)
+	, _LastTileX(0)
+	, _LastTileY(0)
 	, _LastCenter(CVector::Null)
 {
 }
 
-void CDynMinimapCapture::requestCapture()
+CDynMinimapCapture::TTileKey CDynMinimapCapture::playerTile(const CVector& pos)
 {
-	_DumpFileName.clear();
-	_Pending = true;
+	return TTileKey(
+		(sint32)std::floor(pos.x / TileMeters),
+		(sint32)std::floor(pos.y / TileMeters));
 }
 
-void CDynMinimapCapture::requestCaptureToFile(const std::string& fileName)
+CVector CDynMinimapCapture::tileCenter(TTileKey key)
 {
-	_DumpFileName = fileName;
-	_Pending = true;
+	// double keeps the center exact at large world coordinates.
+	const double x = (double(key.first) + 0.5) * double(TileMeters);
+	const double y = (double(key.second) + 0.5) * double(TileMeters);
+	return CVector((float)x, (float)y, 0.f);
 }
 
-void CDynMinimapCapture::setSize(uint size)
+void CDynMinimapCapture::enqueue(TTileKey key, const char* reason)
 {
-	_Size = std::min(std::max(size, MinimapMinSize), MinimapMaxSize);
+	if (!_Queued.insert(key).second)
+		return;
+	_Queue.push_back(key);
+	_QueueReasons[key] = reason != nullptr ? reason : "auto";
 }
 
-void CDynMinimapCapture::setExtent(float extent)
+void CDynMinimapCapture::dequeue(TTileKey key)
 {
-	_Extent = std::min(std::max(extent, MinimapMinExtent), MinimapMaxExtent);
+	if (_Queued.erase(key) == 0)
+		return;
+	for (std::deque<TTileKey>::iterator it = _Queue.begin(); it != _Queue.end(); ++it)
+	{
+		if (*it == key)
+		{
+			_Queue.erase(it);
+			break;
+		}
+	}
+	_QueueReasons.erase(key);
 }
 
-void CDynMinimapCapture::ensureRenderTarget(IDriver& driver, uint size)
+void CDynMinimapCapture::revealAround(const CVector& playerPos)
 {
-	if (_Texture.getPtr() != nullptr && _AllocatedSize == size)
+	const TTileKey center = playerTile(playerPos);
+	if (_HaveReveal && center.first == _LastRevealX && center.second == _LastRevealY)
+		return;
+	_HaveReveal = true;
+	_LastRevealX = center.first;
+	_LastRevealY = center.second;
+
+	const sint32 radius = (sint32)_RevealRadius;
+	for (sint32 dy = -radius; dy <= radius; ++dy)
+	{
+		for (sint32 dx = -radius; dx <= radius; ++dx)
+		{
+			const TTileKey key(center.first + dx, center.second + dy);
+			std::map<TTileKey, STile>::const_iterator it = _Tiles.find(key);
+			// Missing tiles are revealed; blank tiles are retried when the
+			// player comes back (meshes may have been paged in since).
+			if (it == _Tiles.end() || !it->second.Captured || it->second.Blank)
+				enqueue(key, "reveal");
+		}
+	}
+}
+
+void CDynMinimapCapture::markDirtyRect(const CVector& worldMin, const CVector& worldMax, const char* reason)
+{
+	float minX = std::min(worldMin.x, worldMax.x);
+	float maxX = std::max(worldMin.x, worldMax.x);
+	float minY = std::min(worldMin.y, worldMax.y);
+	float maxY = std::max(worldMin.y, worldMax.y);
+
+	sint32 tx0 = (sint32)std::floor(minX / TileMeters);
+	sint32 tx1 = (sint32)std::floor(maxX / TileMeters);
+	sint32 ty0 = (sint32)std::floor(minY / TileMeters);
+	sint32 ty1 = (sint32)std::floor(maxY / TileMeters);
+
+	// The max bound exactly on a tile border must not reveal the next tile
+	// unless the geometry actually reaches into it (floor already does this
+	// for the max side; this comment documents the inclusive test below).
+	if (tx1 - tx0 > MinimapMaxDirtyTilesPerAxis)
+	{
+		// Keep the tiles nearest the min corner rather than looping the world.
+		tx1 = tx0 + MinimapMaxDirtyTilesPerAxis;
+		nlwarning("DYNMINI: dirty rect spans too many tiles on x, clamped");
+	}
+	if (ty1 - ty0 > MinimapMaxDirtyTilesPerAxis)
+	{
+		ty1 = ty0 + MinimapMaxDirtyTilesPerAxis;
+		nlwarning("DYNMINI: dirty rect spans too many tiles on y, clamped");
+	}
+
+	for (sint32 ty = ty0; ty <= ty1; ++ty)
+		for (sint32 tx = tx0; tx <= tx1; ++tx)
+			enqueue(TTileKey(tx, ty), reason);
+}
+
+void CDynMinimapCapture::invalidateAll()
+{
+	_Tiles.clear();
+	_Queue.clear();
+	_Queued.clear();
+	_QueueReasons.clear();
+	_HaveReveal = false;
+	_LastTexture = nullptr;
+	_LastCaptureTime = 0;
+	nlinfo("DYNMINI: tile store cleared");
+}
+
+NL3D::ITexture* CDynMinimapCapture::getTileTexture(sint32 tx, sint32 ty) const
+{
+	std::map<TTileKey, STile>::const_iterator it = _Tiles.find(TTileKey(tx, ty));
+	if (it == _Tiles.end() || it->second.Texture.getPtr() == nullptr)
+		return nullptr;
+	return it->second.Texture;
+}
+
+void CDynMinimapCapture::ensureTileTexture(IDriver& driver, TTileKey key, STile& tile)
+{
+	(void)key;
+	if (tile.Texture.getPtr() != nullptr)
 		return;
 
 	CTextureOffscreen *tex = new CTextureOffscreen();
 	tex->setNeedsDepthStencil(true);
 	tex->setRenderTarget(true);
 	tex->setReleasable(false);
-	tex->resize((sint32)size, (sint32)size, CBitmap::RGBA);
+	tex->resize((sint32)TilePixels, (sint32)TilePixels, CBitmap::RGBA);
 	tex->setFilterMode(ITexture::Linear, ITexture::LinearMipMapOff);
 	tex->setWrapS(ITexture::Clamp);
 	tex->setWrapT(ITexture::Clamp);
 	// Allocate the device texture up front so the first pass does not have to.
 	driver.setupTexture(*tex);
-
-	_Texture = tex;
-	_AllocatedSize = size;
-	nlinfo("DYNMINI: render target %ux%u created", size, size);
+	tile.Texture = tex;
 }
 
-void CDynMinimapCapture::dumpToFile(IDriver& driver, uint size, const std::string& fileName)
+void CDynMinimapCapture::trimResidentTiles()
 {
-	CBitmap bitmap;
-	CRect rect(0, 0, (sint32)size, (sint32)size);
-	driver.getBufferPart(bitmap, rect);
-	if (bitmap.getWidth() == 0 || bitmap.getHeight() == 0)
+	while (_Tiles.size() > _ResidentBudget)
 	{
-		nlwarning("DYNMINI: read-back failed for a %u px capture", size);
-		return;
+		std::map<TTileKey, STile>::iterator lru = _Tiles.end();
+		for (std::map<TTileKey, STile>::iterator it = _Tiles.begin(); it != _Tiles.end(); ++it)
+		{
+			// Never drop a tile that is still pending a capture.
+			if (_Queued.find(it->first) != _Queued.end())
+				continue;
+			if (lru == _Tiles.end() || it->second.LastUse < lru->second.LastUse)
+				lru = it;
+		}
+		if (lru == _Tiles.end())
+			break;
+
+		if (lru->first.first == _LastTileX && lru->first.second == _LastTileY)
+			_LastTexture = nullptr;
+		_Tiles.erase(lru);
 	}
+}
 
-	// getBufferPart() keeps the OpenGL bottom-up row order (getBuffer()
-	// flips it), so flip before writing an upright TGA.
-	bitmap.flipV();
-
+static void writeBitmapToFile(CBitmap& bitmap, const std::string& fileName)
+{
 	const std::string path = CPath::standardizePath(CPath::getCurrentPath()) + fileName;
 	COFile file;
 	if (!file.open(path))
@@ -134,35 +245,155 @@ void CDynMinimapCapture::dumpToFile(IDriver& driver, uint size, const std::strin
 		nlwarning("DYNMINI: cannot open '%s' for writing", path.c_str());
 		return;
 	}
-	bitmap.writeTGA(file, 32);
+
+	// Format follows the extension: PNG (smaller, lossless, no converter
+	// needed to view it) or TGA. Both are written from the same upright bitmap.
+	const std::string lower = NLMISC::toLower(fileName);
+	const bool png = lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".png") == 0;
+	const bool ok = png ? bitmap.writePNG(file, 32) : bitmap.writeTGA(file, 32);
 	file.close();
+	if (!ok)
+	{
+		nlwarning("DYNMINI: cannot write '%s'", path.c_str());
+		return;
+	}
 	nlinfo("DYNMINI: wrote %s (%ux%u)", path.c_str(), bitmap.getWidth(), bitmap.getHeight());
 }
 
-void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const CVector& center)
+void CDynMinimapCapture::dumpToFile(IDriver& driver, const std::string& fileName)
 {
-	if (!_Pending)
-		return;
-	_Pending = false;
-
-	// The read-back is clipped to the window rectangle, so a capture larger
-	// than the window would silently come back cropped: clamp up front and
-	// keep the image square (the projection is square too).
+	// getBufferPart() clips to the window even though the pixels come from the
+	// bound tile FBO: a window smaller than the tile would silently crop the
+	// dump. Keep the read inside both and warn when that happens.
 	uint32 windowWidth = 0, windowHeight = 0;
 	driver.getWindowSize(windowWidth, windowHeight);
-	const uint size = std::min(_Size, (uint)std::min(windowWidth, windowHeight));
-	if (size < MinimapMinSize)
+	const uint size = std::min(TilePixels, (uint)std::min(windowWidth, windowHeight));
+	if (size < TilePixels)
+		nlwarning("DYNMINI: window %ux%u is smaller than the %u px tile, dump is cropped",
+			(uint)windowWidth, (uint)windowHeight, TilePixels);
+
+	CBitmap bitmap;
+	CRect rect(0, 0, (sint32)size, (sint32)size);
+	driver.getBufferPart(bitmap, rect);
+	if (bitmap.getWidth() == 0 || bitmap.getHeight() == 0)
 	{
-		nlinfo("DYNMINI: capture skipped, window too small (%ux%u)", (uint)windowWidth, (uint)windowHeight);
+		nlwarning("DYNMINI: read-back failed for a %u px tile", TilePixels);
 		return;
 	}
 
-	ensureRenderTarget(driver, size);
-	if (_Texture.getPtr() == nullptr)
+	// getBufferPart() keeps the OpenGL bottom-up row order (getBuffer()
+	// flips it), so flip before writing an upright image.
+	bitmap.flipV();
+	writeBitmapToFile(bitmap, fileName);
+}
+
+void CDynMinimapCapture::dumpMontage(IDriver& driver, const std::string& fileName)
+{
+	// Bounding box of the tiles that actually hold an image.
+	sint32 minX = 0, maxX = -1, minY = 0, maxY = -1;
+	for (std::map<TTileKey, STile>::const_iterator it = _Tiles.begin(); it != _Tiles.end(); ++it)
 	{
-		nlwarning("DYNMINI: no render target, capture skipped");
+		if (!it->second.Captured || it->second.Texture.getPtr() == nullptr)
+			continue;
+		if (maxX < minX)
+		{
+			minX = maxX = it->first.first;
+			minY = maxY = it->first.second;
+		}
+		else
+		{
+			minX = std::min(minX, it->first.first);
+			maxX = std::max(maxX, it->first.first);
+			minY = std::min(minY, it->first.second);
+			maxY = std::max(maxY, it->first.second);
+		}
+	}
+	if (maxX < minX)
+	{
+		nlinfo("DYNMINI: montage: no stored tiles");
 		return;
 	}
+
+	// Keep the image bounded: at most 6x6 tiles (3072 px), centered on the
+	// last captured tile when the explored area is larger.
+	const sint32 maxSpan = 6;
+	if (maxX - minX + 1 > maxSpan)
+	{
+		const sint32 center = _CaptureCount > 0 ? _LastTileX : (minX + maxX) / 2;
+		minX = std::max(minX, center - maxSpan / 2);
+		maxX = std::min(maxX, minX + maxSpan - 1);
+	}
+	if (maxY - minY + 1 > maxSpan)
+	{
+		const sint32 center = _CaptureCount > 0 ? _LastTileY : (minY + maxY) / 2;
+		minY = std::max(minY, center - maxSpan / 2);
+		maxY = std::min(maxY, minY + maxSpan - 1);
+	}
+
+	const sint32 tilesX = maxX - minX + 1;
+	const sint32 tilesY = maxY - minY + 1;
+	const uint32 width = (uint32)tilesX * TilePixels;
+	const uint32 height = (uint32)tilesY * TilePixels;
+
+	CBitmap montage;
+	montage.resize(width, height, CBitmap::RGBA);
+	uint8 *pixels = montage.getPixels().getPtr();
+	for (uint32 i = 0; i < width * height; ++i)
+	{
+		pixels[i * 4 + 0] = 26;
+		pixels[i * 4 + 1] = 26;
+		pixels[i * 4 + 2] = 30;
+		pixels[i * 4 + 3] = 255;
+	}
+
+	ITexture *saveTarget = driver.getRenderTarget();
+	CViewport saveViewport;
+	driver.getViewport(saveViewport);
+	uint32 composed = 0;
+	for (sint32 ty = minY; ty <= maxY; ++ty)
+	{
+		for (sint32 tx = minX; tx <= maxX; ++tx)
+		{
+			std::map<TTileKey, STile>::const_iterator it = _Tiles.find(TTileKey(tx, ty));
+			if (it == _Tiles.end() || !it->second.Captured || it->second.Texture.getPtr() == nullptr)
+				continue;
+			if (!driver.setRenderTarget(it->second.Texture, 0, 0, TilePixels, TilePixels))
+				continue;
+
+			CBitmap tileBitmap;
+			CRect rect(0, 0, (sint32)TilePixels, (sint32)TilePixels);
+			driver.getBufferPart(tileBitmap, rect);
+			if (tileBitmap.getWidth() == 0 || tileBitmap.getHeight() == 0)
+				continue;
+			tileBitmap.flipV();
+
+			// North up: the highest tile row goes to the top of the image.
+			const sint32 dx = (tx - minX) * (sint32)TilePixels;
+			const sint32 dy = (maxY - ty) * (sint32)TilePixels;
+			montage.blit(&tileBitmap, dx, dy);
+			++composed;
+		}
+	}
+	driver.setRenderTarget(saveTarget);
+	driver.setupViewport(saveViewport);
+
+	nlinfo("DYNMINI: montage %dx%d tiles (%u composed), %ux%u px",
+		tilesX, tilesY, composed, width, height);
+	writeBitmapToFile(montage, fileName);
+}
+
+bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, TTileKey key,
+	const std::string& reason, const std::string& dumpFileName)
+{
+	STile& tile = _Tiles[key];
+	ensureTileTexture(driver, key, tile);
+	if (tile.Texture.getPtr() == nullptr)
+	{
+		nlwarning("DYNMINI: no texture for tile (%d, %d), capture skipped", key.first, key.second);
+		return false;
+	}
+
+	const CVector center = tileCenter(key);
 
 	// Save the driver state the pass is about to change. The view matrix is
 	// restored through setupViewMatrixEx() with the camera position carried by
@@ -179,7 +410,7 @@ void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const C
 
 	const sint64 startMs = CTime::getLocalTime();
 	bool rendered = false;
-	if (driver.setRenderTarget(_Texture, 0, 0, size, size))
+	if (driver.setRenderTarget(tile.Texture, 0, 0, TilePixels, TilePixels))
 	{
 		CViewport fullViewport;
 		fullViewport.initFullScreen();
@@ -195,18 +426,19 @@ void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const C
 		// later passes set the mask they need).
 		driver.setColorMask(true, true, true, true);
 		// Neutral background under the resident meshes (holes at the edge of
-		// the loaded area); opaque so a UI quad can draw it as-is.
+		// the loaded area); opaque so a map view can draw it as-is.
 		driver.clear2D(CRGBA(26, 26, 30, 255));
 
-		_LastMeshCount = landscape.renderTopDown(center, _Extent);
+		_LastMeshCount = landscape.renderTopDown(center, TileMeters);
 		rendered = true;
 
-		if (!_DumpFileName.empty())
-			dumpToFile(driver, size, _DumpFileName);
+		if (!dumpFileName.empty())
+			dumpToFile(driver, dumpFileName);
 	}
 	else
 	{
-		nlwarning("DYNMINI: cannot bind the %ux%u render target, capture skipped", size, size);
+		nlwarning("DYNMINI: cannot bind the %ux%u render target, tile (%d, %d) skipped",
+			TilePixels, TilePixels, key.first, key.second);
 	}
 
 	// Restore in reverse order: render target and viewport first (the read-back
@@ -219,15 +451,117 @@ void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const C
 	driver.setupFog(saveFogStart, saveFogEnd, saveFogColor);
 
 	if (!rendered)
-		return;
+	{
+		// Keep the tile queued so the next frame retries instead of leaving a
+		// permanently empty map.
+		enqueue(key, reason.c_str());
+		return false;
+	}
+
+	tile.Captured = true;
+	tile.Blank = (_LastMeshCount == 0);
+	tile.LastUse = CTime::getLocalTime();
 
 	_LastCaptureMs = double(CTime::getLocalTime() - startMs);
-	_LastImageSize = size;
+	_LastTileX = key.first;
+	_LastTileY = key.second;
 	_LastCenter = center;
+	_LastTexture = tile.Texture;
+	_LastCaptureTime = CTime::getLocalTime();
+	_LastCaptureReason = reason;
 	++_CaptureCount;
 
-	nlinfo("DYNMINI: capture #%u: %ux%u px, %.0f m square at (%.1f, %.1f, %.1f), %u meshes, %.2f ms",
-		_CaptureCount, size, size, _Extent, center.x, center.y, center.z, _LastMeshCount, _LastCaptureMs);
+	nlinfo("DYNMINI: capture #%u (%s): tile (%d, %d) %ux%u px, %.0f m, center (%.1f, %.1f), %u meshes, %.2f ms",
+		_CaptureCount, reason.c_str(), key.first, key.second, TilePixels, TilePixels,
+		TileMeters, center.x, center.y, _LastMeshCount, _LastCaptureMs);
+
+	trimResidentTiles();
+	return true;
+}
+
+void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const CVector& center)
+{
+	if (_Auto)
+		revealAround(center);
+
+	// Debug montage of everything stored: run before the capture work so it
+	// reflects the current store even when no tile is queued.
+	if (!_MontageFileName.empty())
+	{
+		const std::string file = _MontageFileName;
+		_MontageFileName.clear();
+		dumpMontage(driver, file);
+	}
+
+	// Forced capture (debug command): bypass the debounce and capture a
+	// specific tile (or the player tile) immediately, so `dyn_minimap png`
+	// always dumps the expected tile.
+	if (_ForceCapture)
+	{
+		_ForceCapture = false;
+		const TTileKey key = _HaveForcedTile ? _ForcedTile : playerTile(center);
+		_HaveForcedTile = false;
+		dequeue(key);
+		const std::string dump = _DumpFileName;
+		_DumpFileName.clear();
+		captureTile(driver, landscape, key, "command", dump);
+		return;
+	}
+
+	if (_Queue.empty())
+		return;
+
+	// Debounce: keep the queue intact and retry next frame, so paging storms
+	// and edit bursts coalesce into one batch per window.
+	if (CTime::getLocalTime() - _LastCaptureTime < (sint64)_DebounceMs)
+		return;
+
+	// Up to two tiles per window: a freshly paged-in neighbourhood appears
+	// without one second per tile, while a batch stays ~20 ms once per second.
+	for (uint i = 0; i < 2 && !_Queue.empty(); ++i)
+	{
+		const TTileKey key = _Queue.front();
+		_Queue.pop_front();
+		_Queued.erase(key);
+
+		std::string reason = "auto";
+		std::map<TTileKey, std::string>::iterator reasonIt = _QueueReasons.find(key);
+		if (reasonIt != _QueueReasons.end())
+		{
+			reason = reasonIt->second;
+			_QueueReasons.erase(reasonIt);
+		}
+
+		if (!captureTile(driver, landscape, key, reason, std::string()))
+			break;
+	}
+}
+
+void CDynMinimapCapture::requestCapture()
+{
+	_HaveForcedTile = false;
+	_DumpFileName.clear();
+	_ForceCapture = true;
+}
+
+void CDynMinimapCapture::requestCaptureToFile(const std::string& fileName)
+{
+	_HaveForcedTile = false;
+	_DumpFileName = fileName;
+	_ForceCapture = true;
+}
+
+void CDynMinimapCapture::requestTileCapture(sint32 tx, sint32 ty, const std::string& fileName)
+{
+	_ForcedTile = TTileKey(tx, ty);
+	_HaveForcedTile = true;
+	_DumpFileName = fileName;
+	_ForceCapture = true;
+}
+
+void CDynMinimapCapture::requestMontage(const std::string& fileName)
+{
+	_MontageFileName = fileName;
 }
 
 CDynMinimapCapture& dynMinimapCapture()
@@ -242,52 +576,93 @@ CDynMinimapCapture& dynMinimapCapture()
 // Debug command. Registered from here rather than from interface_v3/commands.cpp
 // so the dynworld headers (nel/3d scene side) stay out of the client command
 // translation unit, following the other dyn_* probe commands.
-NLMISC_COMMAND(dyn_minimap, "Capture the dyn terrain top-down into the minimap render target",
-	"[state | capture [<extent>] | tga [<extent>] | size <px> | extent <m>]")
+NLMISC_COMMAND(dyn_minimap, "Capture/query the dyn terrain map tile store",
+	"[state | capture | png [<file>] | tga [<file>] | tile <tx> <ty> [<file>] | "
+	"montage [<file>] | reveal <radius> | auto [on|off] | debounce <ms> | clear]")
 {
 	CDynMinimapCapture &capture = dynMinimapCapture();
 
 	const std::string sub = args.empty() ? "state" : NLMISC::toLower(args[0]);
 
-	if (sub == "size")
+	if (sub == "auto" || sub == "debounce")
 	{
-		uint size = 0;
-		if (args.size() < 2 || !fromString(args[1], size) || size < MinimapMinSize || size > MinimapMaxSize)
+		if (sub == "debounce")
 		{
-			nlinfo("DYNMINI: usage: dyn_minimap size <px> (%u..%u)", MinimapMinSize, MinimapMaxSize);
-			return true;
-		}
-		capture.setSize(size);
-		nlinfo("DYNMINI: capture size set to %u px (window permitting)", capture.getSize());
-		return true;
-	}
-
-	if (sub == "extent")
-	{
-		float extent = 0.f;
-		if (args.size() < 2 || !fromString(args[1], extent) || extent < MinimapMinExtent)
-		{
-			nlinfo("DYNMINI: usage: dyn_minimap extent <m> (>= %.0f)", MinimapMinExtent);
-			return true;
-		}
-		capture.setExtent(extent);
-		nlinfo("DYNMINI: capture extent set to %.0f m", capture.getExtent());
-		return true;
-	}
-
-	if (sub == "capture" || sub == "tga")
-	{
-		if (args.size() > 1)
-		{
-			float extent = 0.f;
-			if (!fromString(args[1], extent) || extent < MinimapMinExtent)
+			uint ms = 0;
+			if (args.size() < 2 || !fromString(args[1], ms))
 			{
-				nlinfo("DYNMINI: usage: dyn_minimap %s [<extent m>]", sub.c_str());
+				nlinfo("DYNMINI: usage: dyn_minimap debounce <ms> (current %u)", capture.getDebounceMs());
 				return true;
 			}
-			capture.setExtent(extent);
+			capture.setDebounceMs(ms);
+			nlinfo("DYNMINI: auto capture debounce set to %u ms", capture.getDebounceMs());
+			return true;
 		}
 
+		bool enable = !capture.isAuto();
+		if (args.size() > 1)
+		{
+			const std::string value = NLMISC::toLower(args[1]);
+			if (value == "on" || value == "1")
+				enable = true;
+			else if (value == "off" || value == "0")
+				enable = false;
+			else
+			{
+				nlinfo("DYNMINI: usage: dyn_minimap auto [on|off]");
+				return true;
+			}
+		}
+		capture.setAuto(enable);
+		nlinfo("DYNMINI: auto capture %s (debounce %u ms)", capture.isAuto() ? "on" : "off", capture.getDebounceMs());
+		return true;
+	}
+
+	if (sub == "reveal")
+	{
+		uint radius = 0;
+		if (args.size() < 2 || !fromString(args[1], radius))
+		{
+			nlinfo("DYNMINI: usage: dyn_minimap reveal <radius tiles> (current %u)", capture.getRevealRadius());
+			return true;
+		}
+		capture.setRevealRadius(radius);
+		nlinfo("DYNMINI: reveal radius set to %u tiles", capture.getRevealRadius());
+		return true;
+	}
+
+	if (sub == "clear")
+	{
+		capture.invalidateAll();
+		return true;
+	}
+
+	if (sub == "montage")
+	{
+		const std::string file = args.size() > 1 ? args[1] : std::string("minimap_montage.png");
+		capture.requestMontage(file);
+		nlinfo("DYNMINI: montage requested -> %s", file.c_str());
+		return true;
+	}
+
+	if (sub == "tile")
+	{
+		sint32 tx = 0, ty = 0;
+		if (args.size() < 3 || !fromString(args[1], tx) || !fromString(args[2], ty))
+		{
+			nlinfo("DYNMINI: usage: dyn_minimap tile <tx> <ty> [<file>]");
+			return true;
+		}
+		std::string file = args.size() > 3 ? args[3] : ("minimap_tile_" + toString(tx) + "_" + toString(ty) + ".png");
+		if (!file.empty() && file.find('.') == std::string::npos)
+			file += ".png";
+		capture.requestTileCapture(tx, ty, file);
+		nlinfo("DYNMINI: tile (%d, %d) capture requested -> %s", tx, ty, file.c_str());
+		return true;
+	}
+
+	if (sub == "capture" || sub == "tga" || sub == "png")
+	{
 		extern bool IsInDynWorldSession;
 		if (!IsInDynWorldSession)
 		{
@@ -297,15 +672,18 @@ NLMISC_COMMAND(dyn_minimap, "Capture the dyn terrain top-down into the minimap r
 
 		if (sub == "tga")
 		{
-			capture.requestCaptureToFile(MinimapCaptureFile);
-			nlinfo("DYNMINI: capture + TGA requested (%.0f m, %u px max)",
-				capture.getExtent(), capture.getSize());
+			capture.requestCaptureToFile(args.size() > 1 ? args[1] : std::string(MinimapCaptureTgaFile));
+			nlinfo("DYNMINI: capture + file requested -> %s", args.size() > 1 ? args[1].c_str() : MinimapCaptureTgaFile);
+		}
+		else if (sub == "png")
+		{
+			capture.requestCaptureToFile(args.size() > 1 ? args[1] : std::string(MinimapCapturePngFile));
+			nlinfo("DYNMINI: capture + file requested -> %s", args.size() > 1 ? args[1].c_str() : MinimapCapturePngFile);
 		}
 		else
 		{
 			capture.requestCapture();
-			nlinfo("DYNMINI: capture requested (%.0f m, %u px max)",
-				capture.getExtent(), capture.getSize());
+			nlinfo("DYNMINI: capture requested");
 		}
 		return true;
 	}
@@ -313,13 +691,18 @@ NLMISC_COMMAND(dyn_minimap, "Capture the dyn terrain top-down into the minimap r
 	if (sub == "state")
 	{
 		const CVector &center = capture.getLastCenter();
-		nlinfo("DYNMINI: state: size=%u px extent=%.0f m pending=%d captures=%u lastImage=%u px lastMeshes=%u lastMs=%.2f lastCenter=(%.1f, %.1f, %.1f) texture=%p",
-			capture.getSize(), capture.getExtent(), (int)capture.isCapturePending(),
-			capture.getCaptureCount(), capture.getLastImageSize(), capture.getLastMeshCount(),
-			capture.getLastCaptureMs(), center.x, center.y, center.z, capture.getTexture());
+		nlinfo("DYNMINI: state: tiles=%u queued=%u reveal=%u auto=%d debounce=%u ms forced=%d captures=%u lastReason=%s "
+			"lastTile=(%d, %d) lastImage=%u px lastMeshes=%u lastMs=%.2f lastCenter=(%.1f, %.1f, %.1f) texture=%p",
+			capture.getStoredTileCount(), capture.getQueuedTileCount(), capture.getRevealRadius(),
+			(int)capture.isAuto(), capture.getDebounceMs(), (int)capture.isDirty(),
+			capture.getCaptureCount(), capture.getLastCaptureReason().c_str(),
+			capture.getLastTileX(), capture.getLastTileY(), CDynMinimapCapture::TilePixels,
+			capture.getLastMeshCount(), capture.getLastCaptureMs(),
+			center.x, center.y, center.z, capture.getTexture());
 		return true;
 	}
 
-	nlinfo("DYNMINI: usage: dyn_minimap [state | capture [<extent>] | tga [<extent>] | size <px> | extent <m>]");
+	nlinfo("DYNMINI: usage: dyn_minimap [state | capture | png [<file>] | tga [<file>] | "
+		"tile <tx> <ty> [<file>] | montage [<file>] | reveal <radius> | auto [on|off] | debounce <ms> | clear]");
 	return true;
 }

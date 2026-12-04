@@ -9,17 +9,25 @@
 
 ## 1. Goal
 
-An in-game minimap for dyn worlds whose terrain imagery is **generated from the
-terrain meshes themselves**: an orthographic top-down render of the resident
-`CRegionMesh`es into a render-target texture, displayed in a **north-up
-rectangular** UI window with entity dots on top.
+An in-game map for dyn worlds whose terrain imagery is **generated from the
+terrain meshes themselves**: orthographic top-down renders of the
+`CRegionMesh`es, stored as **world-anchored tiles** and accumulated into a
+persistent map of the areas the player has explored. The map is browsable
+(pan/zoom, explorer-style) and is displayed north-up with the player marker and
+entity dots on top. A small HUD minimap is one viewport over the same tile
+store, not a separate always-recentered image.
 
 Decisions confirmed with the product owner:
 
 - **Form factor: north-up rectangle.** Own UI group (not the circular HUD
-  radar), camera-independent orientation, player marker centered or tracked.
+  radar), camera-independent orientation, player marker tracked on the map.
+- **Growth by exploration, persisted.** The map is not an always-centered view
+  of the surroundings: each visited area is captured once into a fixed
+  world grid and stays on the map, so the player can later look at everything
+  explored. Exploration accumulates across sessions and is never erased by
+  moving away; terrain edits only refresh the affected tiles.
 - **Freshness: on terrain change, asynchronous.** The image does not need to
-  be super fresh: re-capture only when nearby terrain meshes change (voxel
+  be super fresh: re-capture only when the affected terrain tiles change (voxel
   edits, region paging), debounced and budgeted — never a per-frame render.
 
 ## 2. Why meshes (and what that buys)
@@ -41,54 +49,73 @@ Decisions confirmed with the product owner:
 | Region meshes per (lod, sectorId), world matrix = translate(posF)·scale | `dyn_landscape.cpp:1745` `renderRegions`, `renderRegion` at `:1678` |
 | Mesh commit points (all dynworld-owned files) | `dyn_landscape_user.cpp:438` (mesh visible), `:1367` (transition), `:1528` (deferred command) |
 | Driver render-to-texture: `IDriver::setRenderTarget(ITexture*, …)`, texture needs `ITexture::setRenderTarget(true)` | `nel/include/nel/3d/driver.h:1062`; worked example: `nel/src/3d/water_env_map.cpp:131-227` (setup → render → `setRenderTarget(nullptr)` restore) |
-| Stock radar is spots-only over a static `w_radar.tga` (`compass.xml:388,401`); entity-iteration + spot-draw pattern to reuse | `interface_v3/view_radar.cpp` `draw()` |
+| Stock radar is a round HUD bezel (`w_radar.png` is only the frame/crosshair art, `compass.xml:388`), with entity/landmark **spots** drawn over it by `CViewRadar::draw()` — no terrain imagery | `interface_v3/view_radar.cpp`, `graphics/interfaces/v3/w_radar.png` |
+| Stock world map (`CGroupMap`, M key) draws a **single pre-baked island texture** `<Island>_sp.tga` with zoom/pan; those cartographer exports are 4096²–8192² (up to 64 MB TGA per island) and completely static | `interface_v3/group_map.cpp` (`loadMap`, `worldToMap`, `ISLAND_PIXEL_PER_METER`) |
+| Stock fog of war is an 8-bit explored mask per continent (`IFogOfWar`: world bounds + pixel grid, 0 = unexplored) intended as an overlay on the island map — **stubbed out** (`load`/`save`/`explored` commented "see this when server ready"), so there is no working exploration state to reuse, only the data model | `ryzom/common/src/game_share/fog_of_war.h`, `continent.{h,cpp}` `CFogOfWar` |
 | UI view registration point (shared file, one-line change) | `interface_v3/register_interface_elements.cpp` |
 | UI draws through `CViewRenderer` (file-backed textures); a dynamic RT texture must be drawn by the view itself via the driver | `nel/include/nel/gui/view_renderer.h` (`CTextureId` has no dynamic-texture path) |
 | Dyn-session gating flag for UI visibility | `IsInDynWorldSession` (`docs/DynClientRuntime.md` §1) |
 
+Stock survey note (2026-12-03, after checking the actual assets): the HUD
+"radar" is a 128² round bezel with a crosshair (`w_radar.png`) plus entity
+spots — it carries no terrain. The real stock map is the `CGroupMap` window,
+which draws one large pre-baked `_sp.tga` per island (`ISLAND_PIXEL_PER_METER`,
+`SMap` world bounds from the world sheet) with zoom/pan and a (disabled) fog
+mask over it. So everything the stock client shows is static cartography; a map
+built from live dyn meshes, with real exploration accumulation, is new work.
+
 ## 4. Design decisions
 
-- **D1 — Capture = ortho top-down pass over resident meshes.** A dedicated
-  dynworld-owned class (e.g. `CDynMinimapCapture` in
-  `ryzom/client/src/dynworld/minimap*.cpp/h`) owns:
-  - an `NL3D::ITexture` render target (`setRenderTarget(true)`, e.g. 1024×1024
-    RGBA, wrapped in `CTextureUser` for driver calls);
-  - a capture entry point that: saves driver state → `setRenderTarget` →
-    clear → sets an ortho frustum + top-down camera (looking down −Z, world
-    +X right, +Y up = north up) → iterates `m_regionsList` reusing the
-    `renderRegions` matrix math with a **simplified material** (unlit
-    diffuse-top texture, no fog, no landscape VP/PP — disable the custom
-    programs for this pass so the builtin pipeline texmods the tile) →
-    restores render target and state.
-  - Depth testing ON with a z-range covering the terrain height span, so
-    closer/finer geometry wins over coarse far-lod meshes where lods overlap.
-- **D2 — Dirty-driven, debounced, main-thread.** "Asynchronous" means
-  *scheduled*, not off-thread (the driver render pass must run on the render
-  thread, like water env map updates). Triggers mark a dirty flag:
-  - region mesh inserted/replaced within the capture extent (hook at the
-    `dyn_landscape_user.cpp` commit points — dynworld-owned);
-  - player moved more than `extent/4` from the last capture center
-    (re-center + recapture);
-  - explicit command (`dyn_minimap capture`).
-  A per-frame pump coalesces dirty flags and captures at most once per
-  debounce window (start: ≥ 1 s between captures; budget: one capture per
-  frame max, optionally split per-lod into consecutive frames if a capture
-  measurably spikes frame time — measure in P1 before adding splitting).
-- **D3 — Extent & lods.** Capture covers a square around the player
-  (default 512 m, config var + debug command). Prefer lod 0 meshes near the
-  center; higher lods fill the outer area. All resident meshes of a lod may
-  be rendered; the depth test plus lod ring layout makes explicit filtering
-  unnecessary at first (verify in P0).
-- **D4 — UI: dynworld-owned view class.** New `CViewDynMinimap`
-  (dynworld client file) derives from `CViewBase`:
-  - `draw()`: flush pending UI quads, then draw the RT texture as a quad via
-    `CViewRenderer::getDriver()` with UI render states re-established
-    afterwards (the RT is not a `CViewRenderer` file texture; `CTextureId`
-    cannot hold it).
-  - World→view mapping: north-up linear map (x → right, y → up), player at
-    center; entity dots drawn on top reusing the `CViewRadar`
-    entity-iteration/spot pattern (entities map through the same transform,
-    clamped to the view edge when outside).
+- **D1 — Capture = ortho top-down pass over resident meshes, per world tile.**
+  A dedicated dynworld-owned class (`CDynMinimapCapture` in
+  `ryzom/client/src/dynworld/minimap*.cpp/h`) owns the tile textures, the
+  request state and the dump/debug surface. The pass itself renders an exact
+  world square (one tile, D3) into a tile texture:
+  - save driver state → `setRenderTarget` → clear → ortho frustum + top-down
+    camera (looking down −Z, world +X right, +Y up = north up) → iterate
+    `m_regionsList` → restore render target and state;
+  - the region meshes use the production landscape VP/PP + UBO (the builtin
+    path renders them black), fog is pushed out of range and the sun is
+    replaced by a fixed hillshade (D1 as built);
+  - depth testing ON; lods drawn coarse → fine with a Z clear between lods, so
+    the finest resident mesh wins where lods overlap.
+- **D2 — Exploration-driven, per-tile dirty, debounced, main-thread.**
+  "Asynchronous" means *scheduled*, not off-thread (the driver render pass must
+  run on the render thread, like water env map updates).
+  - **Reveal:** the tiles covering the area around the player (player tile +
+    a reveal radius, default 1 → 3×3 tiles) are captured when the player
+    enters a tile that is not yet in the store. Exploration is monotonic: a
+    captured tile stays on the map, and moving away/paging out never erases it.
+  - **Terrain edits:** region mesh insert/replace marks only the tiles
+    overlapping the sector's world AABB dirty (`dyn_landscape_user.cpp` commit
+    points — dynworld-owned), and a completed lod transition marks its next
+    mesh dirty again (mid-transition the new mesh has `displayFactor < 1` and
+    the capture skips it). The player is necessarily nearby, so the meshes are
+    resident and the tile can be re-rendered.
+  - **Explicit command:** `dyn_minimap capture` / `png` / `tga`.
+  - A per-frame pump processes at most N dirty tiles per debounce window
+    (start: ≥ 1 s and ≤ 2 tiles; one tile is ~0.25 MP, measured in P0),
+    prioritizing the tile under the player. No re-centering is involved: tile
+    identity makes the image world-anchored by construction.
+- **D3 — World tile grid (fixed, integer).** Tile world size `T = 256 m` and
+  density `d = 2 px/m` → `512×512` px per tile, both definitive for the
+  store/resampling (a config change requires a store version bump). Tile index
+  `(tx, ty) = (floor(x / T), floor(y / T))` over the whole world (negative
+  indices valid), tile center `((tx + 0.5)·T, (ty + 0.5)·T)`. Every capture
+  uses the same texel density and orientation, so tiles abut without
+  resampling. Lods: the pass renders all resident meshes overlapping the tile,
+  coarse → fine (P0 validated this ordering).
+- **D4 — UI: dynworld-owned view class over the tile store.** New
+  `CViewDynMinimap` (dynworld client file) derives from `CViewBase`:
+  - `draw()`: draws the visible explored tiles as quads in world space with
+    `CViewRenderer::getDriver()` (dynamic textures are not `CTextureId`s), UI
+    render states re-established afterwards.
+  - The view is a **world-space viewport**, not a captured snapshot: it follows
+    the player by default (small HUD minimap), but the same class supports
+    panning and zooming out to browse all explored tiles (full-screen map).
+    Unexplored tiles stay blank/neutral; the player marker and entity dots are
+    drawn on top with the same world transform (reuse the `CViewRadar`
+    spot-draw pattern, clamped to the view edge).
   - Registration in `register_interface_elements.cpp` — **shared-file change
     #1** (one `registerInterfaceElement`-style line; permanent, justified
     here, not strippable but minimal).
@@ -97,8 +124,25 @@ Decisions confirmed with the product owner:
     `IsInDynWorldSession` via the standard UI conditional/link mechanism.
 - **D5 — Renderer/driver support.** Target the GL3 driver's FBO path
   (already proven by bloom/water env map). No fallback CPU-rasterizer path in
-  scope; if a driver lacks RT support the minimap simply stays empty (log
-  once).
+  scope; if a driver lacks RT support the map simply stays empty (log once).
+- **D6 — Tile store & persistence.** The tile store is the map:
+  - **Memory:** one `CTextureOffscreen` per resident tile (color + depth/stencil),
+    held in an LRU budget (start: 16 tiles ≈ 32 MB; measure in P2). Evicted tiles
+    stay on disk; re-entry reloads them.
+  - **Disk:** `<client dir>/save/minimap/<world-id>/<character>/<tx>_<ty>.png`,
+    one PNG per tile (the capture read-back already writes PNG), plus a small
+    manifest (store version, `T`, `d`, world-id, tile list). `<world-id>` is
+    the dyn session identity (continent/shard + world seed if available);
+    `<character>` follows the `PlayerSelectedFileName` convention. Files are
+    written when a tile is (re)captured, not on exit (crash/alt-F4 safe).
+  - **Loading:** lazy, on demand (browsing the map or entering a tile), off the
+    render thread for the PNG decode with the upload on the main thread; while
+    a tile is loading the UI shows the unexplored background.
+  - **Invalidation:** a manifest/store-version mismatch, a different world-id,
+    or a world reset deletes/ignores the store so no previous terrain imagery
+    leaks into a new world.
+  - **Steady state:** no capture, no read-back, no allocation, no disk I/O
+    while the player stands still on already-explored tiles.
 
 ### D1 as built (P0)
 
@@ -109,8 +153,8 @@ differently, for reasons found in the code:
   (`dynworld/dyn_landscape.{h,cpp}`), not in the capture class: only the
   landscape owns the material, the user UBO and the region rendering plumbing,
   so the pass reuses `renderRegion()` instead of duplicating it. The capture
-  class (`dynworld/minimap_capture.{h,cpp}`) keeps the render target, the
-  request/debounce state, the driver save/restore, timing and the TGA dump.
+  class (`dynworld/minimap_capture.{h,cpp}`) keeps the tile store/textures, the
+  request/debounce state, the driver save/restore, timing and the dump.
 - **The real landscape VP/PP + UBO path is used, NOT a simplified material.**
   The builtin texgen path renders these meshes black (the region mesh
   attributes and triplanar coordinate contract are shader-side, see the
@@ -119,6 +163,19 @@ differently, for reasons found in the code:
   production shader and neutralizes fog by pushing the fog planes out of the
   terrain height range (the scene fragment stage applies linear fog from
   `fogParams` without consulting the fog enable flag).
+- **Fixed map lighting: the image must not depend on the time of day, but must
+  keep the relief readable.** The production fragment stage multiplies the
+  triplanar textures by the sun (`nlLights[0]` ambient/diffuse) plus the
+  frame's handed-off point lights, so a plain capture darkens at night and
+  follows the player's lamp. The shared landscape UBO gained a dedicated flag
+  (`landscapeLightingParams.y`, push in `dyn_landscape.cpp` + branch in
+  `dyn_landscape_fp.glsl`): `renderTopDown()` sets it for the pass and clears
+  it afterwards, and the stage then replaces the real lights with a constant
+  north-west hillshade (`dynLandscapeMapLighting()`: ambient 0.55 + diffuse
+  0.45 from `normalize(-0.55, 0.55, 0.63)`; flat ground ≈ 0.83). Pure albedo
+  was tried first and made the terrain look flat — the hillshade keeps the
+  topology visible while staying identical at noon and midnight. The flag is
+  off in the normal frame path, so production shading is unchanged.
 - **Camera:** the NeL 2D view basis (columns +X, +Z, −Y, i.e. the same rotation
   `CDriverUser::setMatrixMode2D()` uses — world +X → image right, +Y → image
   top = north up, view looking down −Z), translated above the tallest captured
@@ -133,10 +190,19 @@ differently, for reasons found in the code:
   lods so the finest resident mesh always wins.
 - **Read-back:** `IDriver::getBufferPart()` while the capture FBO is still
   bound, then `CBitmap::flipV()` (getBufferPart keeps the GL bottom-up order),
-  written as a 32-bit TGA into the client's current directory.
+  written as a 32-bit PNG or TGA — the writer follows the file extension, so
+  `dyn_minimap png` writes `minimap_capture.png` (smaller, directly viewable)
+  and `dyn_minimap tga` keeps the raw 32-bit TGA.
 - **Command registration:** `dyn_minimap` is registered from
   `dynworld/minimap_capture.cpp` like the other `dyn_*` probe commands, so P0
   needs **no shared-file change at all**.
+- **P0 intermediate state (superseded):** P0 captured a single square centered
+  on the player (512 m / 1024 px, clamped to the window) because it only had to
+  prove the imagery. P1 retargets the same pass to the fixed tile grid: the
+  pass receives the tile center and `TileMeters` (256 m) and the capture class
+  owns one 512² texture per tile. The P0 `size`/`extent`/`capture [<extent>]`
+  command surface is replaced by the tile commands (`png`, `tile <tx> <ty>`,
+  `reveal`, `clear`).
 
 ## 5. Footprint discipline (dynworld rules)
 
@@ -144,10 +210,11 @@ differently, for reasons found in the code:
 |---|---|
 | `ryzom/client/src/dynworld/minimap*.h/.cpp` (capture + view class) | dynworld-owned, no gate |
 | `dyn_landscape.{h,cpp}` — top-down pass (`renderTopDown`) + pump call | dynworld-owned, no gate |
-| `dyn_landscape_user.cpp` commit points → mark dirty | dynworld-owned, no gate |
+| `dyn_landscape_user.cpp` commit points → mark dirty (per tile) | dynworld-owned, no gate |
 | `interface_v3/register_interface_elements.cpp` (register view) | shared **minimal residual** — one registration line, justified here |
 | `interface_v3/commands.cpp` `dyn_minimap*` commands | shared file, follows the existing `#if !FINAL_VERSION` `dyn_*` convention — **not used in P0**, the command is registered in `dynworld/minimap_capture.cpp` instead |
 | `data/gamedev/interfaces_v3/*.xml` | client data, fine |
+| `save/minimap/<world-id>/<character>/*.png` | runtime data produced by the client, not source; safe to delete (rebuilds by exploring) |
 
 ## 6. Phases & acceptance criteria
 
@@ -162,51 +229,89 @@ a TGA for offline inspection). No UI yet.
 - **AC0.3** Capture cost measured (CPU/GPU timing in the log or a profiler
   note in `docs/DynMinimap.md`), informing the D2 debounce/split choices.
 
-### P1 — Dirty tracking & capture lifecycle
-- **AC1.1** A voxel edit near the player (fill/carve via contextual cursor)
-  produces a refreshed minimap image within the debounce window, without any
-  command.
-- **AC1.2** Walking beyond `extent/4` recenters the image; paging in new
-  regions at the extent border marks dirty too.
+### P1 — World tiles & exploration lifecycle
+Retarget the P0 pass to the fixed world grid and make exploration accumulate.
+- **AC1.1** Captures are tile-anchored: walk away from a captured tile and the
+  image on that tile does not change; entering an unexplored tile captures it
+  (reveal radius 3×3 by default) into the store.
+- **AC1.2** A voxel edit refreshes only the tile(s) overlapping the edited
+  sector, within the debounce window, without any command.
 - **AC1.3** Steady-state cost is zero when nothing changes (no captures, no
-  per-frame work beyond a dirty-flag check).
+  read-back, no per-frame work beyond the pending-tile check), and capture
+  spikes stay bounded (≤ 2 tiles per window).
 
-### P2 — UI integration
-- **AC2.1** North-up rectangular minimap visible in dyn sessions (hidden in
-  legacy sessions), showing the RT imagery + player marker + entity dots
-  (reuse of radar spot textures acceptable).
-- **AC2.2** The view renders correctly under UI scaling and window resize,
-  and does not disturb stock UI drawing (flush order / state restore).
-- **AC2.3** Full-screen map toggle or zoom control exists only if trivial;
-  otherwise recorded as future work.
+### P2 — Tile store: memory budget & persistence
+- **AC2.1** Resident tiles are LRU-bounded (target 16), and evicted tiles
+  reload from disk on demand without visible corruption.
+- **AC2.2** Tile PNGs are written per capture (crash-safe), the manifest
+  records store version + tile size/density + world-id, and loading decodes off
+  the render thread. A store-version or world-id mismatch cannot reuse stale
+  imagery.
+- **AC2.3** Steady state does no disk I/O; browsing a large explored area
+  loads only the tiles in view.
 
-### P3 — Validation & consolidation
-- **AC3.1** Live smoke in the client sandbox: enter dyn session, edit voxels,
-  walk across region borders, verify imagery freshness and zero steady-state
-  cost; record results in `docs/DynMinimap.md`.
-- **AC3.2** System doc `docs/DynMinimap.md` exists (capture pipeline, dirty
-  triggers, tuning knobs, debug commands, pitfalls); this plan carries no
-  inbound references afterwards and its knowledge is consolidated.
+### P3 — UI integration (world-space viewport)
+- **AC3.1** A north-up rectangular view shows the explored tiles at their world
+  position with the player marker and entity dots; unexplored tiles are blank
+  (not a recentered snapshot).
+- **AC3.2** The view follows the player by default (HUD minimap) and can be
+  panned/zoomed to browse all explored areas; the marker stays correct at
+  every zoom/pan.
+- **AC3.3** The view renders correctly under UI scaling and window resize, does
+  not disturb stock UI drawing (flush order / state restore), and is hidden in
+  legacy sessions.
+
+### P4 — Validation & consolidation
+- **AC4.1** Live smoke in the client sandbox: enter dyn session, explore a
+  large area across region borders, edit voxels, restart the client, verify the
+  explored map is back, tiles refresh after edits, and steady-state cost is
+  zero; record results in `docs/DynMinimap.md`.
+- **AC4.2** System doc `docs/DynMinimap.md` exists (capture pipeline, tile
+  store/persistence, dirty triggers, tuning knobs, debug commands, pitfalls);
+  this plan carries no inbound references afterwards and its knowledge is
+  consolidated.
 
 ## 7. Risks / open points
 
 - **Driver state around RTT:** the landscape pass uses custom VP/PP + UBOs;
   the capture pass must neutralize them (`g_useVP/g_usePP` locals or program
   unbind) and restore. P0 AC0.2 exists for exactly this.
-- **Fog & lighting baked into tiles:** unlit diffuse tiles may look flat;
-  acceptable for a minimap v1 (shading-by-height is future work).
+- **Fog & lighting baked into tiles:** unlit diffuse tiles look flat, and the
+  real sun would make the map time-of-day dependent. Resolved in P0 with a
+  fixed north-west hillshade in the landscape fragment stage (flag in the
+  landscape UBO, see §4 D1 as built); shading-by-height is still future work.
 - **Lod overlap / skirts:** transition meshes (`CSkirtRegionMesh`,
   `m_transitionsList`) may or may not be desirable in the capture; decide
-  from P0 imagery.
-- **Texture aspect:** RT resolution vs extent ratio fixed at 2 px/m
-  (1024/512); tunable via config.
-- **UI quad + custom texture:** drawing a non-`CViewRenderer` texture inside
-  `draw()` requires care with the UI quad cache flush; the water-env-map and
-  radar draw code are the two references.
+  from P0 imagery (current P0 pass skips them).
+- **Tile seams:** tiles are rendered independently. Risk of a 1-px seam or a
+  missing sliver at tile borders (mesh culling AABB, edge sampling). Same
+  density/orientation makes the geometry line up; if a seam shows, render a
+  small apron or sample with clamp/bleed. Verify with a multi-tile montage.
+- **Tile edge truncation:** a mesh straddling a tile border is rendered in
+  both tiles with the same world transform, so shapes must continue; the
+  AABB-overlap filter must be inclusive (>=/<), not exclusive.
+- **World coordinate precision:** dyn positions are large (−34 km). Tile
+  math (index, center, world→texel) uses `double`; only the pass receives
+  `float` centers. Verify at large |x|,|y| that neighbouring tiles still align.
+- **Disk growth:** one PNG per tile. A 512×512 PNG is ~200–800 KB; a large
+  explored world can reach thousands of files. Budget/limit is a P2 decision
+  (tile count cap, lower-density downsampling of old tiles, or a packed
+  container). Removal must be explicit (never silently drop explored areas).
+- **Store identity:** a dyn world reset (new seed, wiped shard) must not show
+  old imagery. The manifest carries world-id + store version; a mismatch
+  ignores the store. Determine the exact world-id source from the dyn session
+  state in P1.
+- **PNG decode on load:** decoding is CPU-heavy (measured ~0.6 s per image at
+  987²). Loads must be off the render thread and limited to visible tiles;
+  otherwise browsing a large map hitches.
+- **UI quad + custom texture:** drawing non-`CViewRenderer` textures inside
+  `draw()` requires care with the UI quad cache flush; the water-env-map draw
+  code and `CGroupMap::draw()` (world→screen scale, `drawCustom`) are the
+  references.
 
 ## 8. Progress
 
-- [ ] P0 capture prototype — **implemented 2026-12-02, build/validation pending**
+- [ ] P0 capture prototype — **implemented 2026-12-02, live captures validated (AC0.2 visual check pending)**
   - `dynworld/minimap_capture.{h,cpp}`: render target (`CTextureOffscreen`,
     depth+stencil, no mipmaps, clamp), request state, driver save/restore,
     read-back, TGA dump, timing/counters, `dyn_minimap` command.
@@ -215,18 +320,82 @@ a TGA for offline inspection). No UI yet.
     and the pump call at the end of `render()` (skipped while a water
     reflection pass is rendering).
   - Command surface: `dyn_minimap` (state), `dyn_minimap capture [<extent>]`,
-    `dyn_minimap tga [<extent>]` (writes `minimap_capture.tga` in the client
-    working directory), `dyn_minimap size <px>`, `dyn_minimap extent <m>`.
+    `dyn_minimap png [<extent>]` / `dyn_minimap tga [<extent>]` (render + dump
+    `minimap_capture.png` / `minimap_capture.tga` in the client working
+    directory; the writer follows the extension), `dyn_minimap size <px>`,
+    `dyn_minimap extent <m>` (P0 surface; replaced by the tile commands in P1).
   - Capture center: the landscape refine center (player position), so the
     captured square follows the camera; texture = 1024 px by default, 512 m.
   - Compiled and linked clean (Release client, 2026-12-02); the worktree client
     build recipe (external package roots, the `LIBXML_STATIC` link trap,
     `FINAL_VERSION=OFF` for the sandbox client name) is in
     `docs/TestEnvironmentNotes.md` §4.1.
-  - Still to do for P0 sign-off: run in the sandbox, check AC0.1 (textured
-    terrain, edits visible), AC0.2 (`dyn_shaderdebug` + visual comparison of the
-    frame after a capture), AC0.3 (record the `DYNMINI: capture #n ... ms` line
-    here and in the eventual system doc).
-- [ ] P1 dirty tracking & lifecycle
-- [ ] P2 UI integration
-- [ ] P3 validation & doc consolidation
+  - **First in-game capture (2026-12-02, sandbox client):** `dyn_minimap tga`
+    rendered the 512 m square around the player into `minimap_capture.tga`
+    (987×987 = the window height cap, 1432 meshes, **510 ms** for capture +
+    read-back + TGA write — measured by AC0.3's log line). The image shows the
+    textured terrain with its grass/sand regions and terrain relief: AC0.1's
+    "textured terrain matching the world" holds. Dark rectangles at the image
+    border are the capture background where no region mesh is resident (the
+    captured square is larger than the loaded/rendered neighbourhood) — the
+    background fill covers them; a wider capture extent is not useful until
+    paging guarantees coverage.
+  - **Time-of-day dependency found and fixed (2026-12-03):** the first capture
+    followed the sun (dim green at night), because the production fragment
+    stage multiplies the albedo by `nlLights[0]` + point lights. The pass now
+    sets `landscapeLightingParams.y` and the stage uses a fixed north-west
+    hillshade, so the image is identical at noon and midnight while the relief
+    stays readable. Raw albedo (flag as a pure unlit switch) was tried in a
+    second capture and flattened the image — terrain shapes were suddenly hard
+    to read — which is why the flag selects the hillshade rather than "no
+    light". The clamp also means the effective texture is
+    `min(size, window height)`.
+  - **Warm timing (2026-12-03 21:16-21:17):** capture #2 rendered + read back
+    in **34 ms** but could not write its PNG (the file was open) — that isolates
+    the capture pass itself; capture #3 with the PNG written took **670 ms**, so
+    the PNG encode/write costs ≈ 0.6 s (libpng filtering, not the render pass).
+    PNG size 1.2 MB vs 3.9 MB TGA. The capture frame shows up as a
+    `DYNHITCH: main loop gap` of the same order — it is synchronous on the main
+    loop, which is what the P1 lifecycle has to budget. For the UI path the dump
+    is irrelevant (no read-back at all): D2 only has to budget the ~30 ms render
+    pass, and P2 keeps the dump strictly a debug action. No GL/FBO errors after
+    any capture.
+  - Still to do for P0 sign-off: AC0.1 "edits included" (voxel edit then
+    re-capture), AC0.2 (`dyn_shaderdebug` + visual comparison of the frame after
+    a capture; the P1 auto-capture exercises this every second, so a broken
+    restore would be immediately visible), and the P1 ACs below.
+- [ ] P1 world tiles & exploration lifecycle — **implemented 2026-12-03 (compile clean; link/runtime pending)**
+  - `CDynMinimapCapture` is now a tile store: `std::map<(tx,ty), STile>` with
+    one 512² `CTextureOffscreen` per tile (256 m → 2 px/m, D3), an LRU trim at
+    16 resident tiles (≈32 MB with depth/stencil), and a pending queue with a
+    per-tile reason.
+  - **Reveal:** `pump()` calls `revealAround(refineCenter)`; when the player
+    enters a new tile, the player tile + reveal radius (default 1 → 3×3) are
+    queued if missing or blank. Walking never recenters — a captured tile stays
+    where it is.
+  - **Dirty:** `CDynLandscape::markMinimapDirtyForSector(lod, sectorId)`
+    converts the resident mesh's world AABB with the same math as
+    `renderTopDown()` and queues the overlapping tiles. `generateMeshes()` calls
+    it for every generated/regenerated mesh, so paging in a sector fills its
+    tile and a voxel edit refreshes exactly the edited area. A completed lod
+    transition (`extractCompletedTransition`) marks its next mesh dirty too,
+    because mid-transition the new mesh has `displayFactor < 1` and the pass
+    skips it. Paging out no longer touches the map; `clearGeneratedMeshes()`
+    wipes the store.
+  - **Budget:** up to two tiles per debounce window (default 1000 ms); forced
+    captures (`capture`, `png`, `tga`, `tile`) bypass it. One tile is 0.26 MP
+    versus 0.97 MP for the P0 square, so a batch of two should cost about half
+    the measured 34 ms pass (to confirm at runtime).
+  - **Commands:** `state`, `capture`, `png [<file>]`, `tga [<file>]`,
+    `tile <tx> <ty> [<file>]`, `montage [<file>]` (all stored tiles as one
+    north-up image, at most 6×6), `reveal <radius>`, `auto [on|off]`,
+    `debounce <ms>`, `clear`.
+  - **Not yet:** on-disk persistence (P2) and the UI (P3). Tiles evicted by the
+    LRU go blank until re-captured; P2 reloads them from disk instead.
+  - Compiled and linked clean (Release client, 2026-12-04); runtime validation
+    pending (the sandbox client was closed for the link).
+  - Open for validation: AC1.1 (accumulation, no recentering), AC1.2 (edit
+    refreshes only the edited tile), AC1.3 (steady-state zero, bounded spikes).
+- [ ] P2 tile store: LRU memory budget + on-disk persistence
+- [ ] P3 UI integration (world-space viewport: HUD minimap + pannable/zoomable map)
+- [ ] P4 validation & doc consolidation

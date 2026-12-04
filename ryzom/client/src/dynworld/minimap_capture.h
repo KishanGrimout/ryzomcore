@@ -1,4 +1,4 @@
-// DynWorld - in-game minimap, capture side
+// DynWorld - in-game map, capture side
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as
@@ -20,6 +20,10 @@
 #include "nel/misc/types_nl.h"
 #include "nel/misc/vector.h"
 
+#include <algorithm>
+#include <deque>
+#include <map>
+#include <set>
 #include <string>
 
 namespace NL3D
@@ -32,63 +36,96 @@ class CDynLandscape;
 
 // ***************************************************************************
 /**
- * Orthographic top-down capture of the dyn terrain meshes into an offscreen
- * render-target texture.
+ * Orthographic top-down capture of the dyn terrain meshes into a store of
+ * world-anchored tiles.
  *
- * The imagery is produced by rendering the very meshes the world renders
- * (docs/DYNWORLD_MINIMAP_PLAN.md): CDynLandscape::renderTopDown() reuses the
- * landscape's material, textures and shader path, so tiles, relief and
- * player-made voxel edits show up without any extra data pipeline.
+ * The map is built by exploration: each tile the player visits (or whose
+ * terrain meshes are (re)generated) is rendered once into its own texture,
+ * keyed by its integer position in a fixed world grid (256 m, 512 px = 2
+ * px/m, see docs/DYNWORLD_MINIMAP_PLAN.md D3/D6). Tiles never move and are
+ * never re-centered, so the store accumulates into a persistent map of the
+ * explored world instead of a snapshot of the surroundings.
  *
- * This class owns the render target, the request state, the timing readouts
- * and the TGA dump; CDynLandscape owns the pass itself because it owns the
- * shader/UBO/material plumbing the pass must reuse.
+ * The imagery is produced by rendering the very meshes the world renders:
+ * CDynLandscape::renderTopDown() reuses the landscape's material, textures and
+ * shader path, so tiles, relief and player-made voxel edits show up without
+ * any extra data pipeline.
+ *
+ * This class owns the tile textures, the queue/dirty state, the timing
+ * readouts and the image dump (PNG or TGA, chosen by the file extension);
+ * CDynLandscape owns the pass itself because it owns the shader/UBO/material
+ * plumbing the pass must reuse.
  *
  * The capture runs on the render thread with a driver and a landscape at
- * hand, so it is pumped from the end of CDynLandscape::render(). Nothing
- * happens while no capture is pending: there is no per-frame cost otherwise.
+ * hand, so it is pumped from the end of CDynLandscape::render().
  */
 class CDynMinimapCapture
 {
 public:
+	/// World grid: tile side in meters and in pixels (fixed; the texel density
+	/// is TilePixels / TileMeters = 2 px/m). Changing either invalidates every
+	/// stored tile and any future on-disk store.
+	static const float TileMeters;
+	static const uint TilePixels;
+
 	CDynMinimapCapture();
 
-	/// Ask for a capture on the next landscape render. Requests coalesce:
-	/// several calls before the pass produce a single capture.
+	/// Capture the tile under the player on the next landscape render, bypassing
+	/// the debounce. Optional file to dump after the pass (empty = no dump).
 	void requestCapture();
-	/// requestCapture(), plus a read-back of the image to \a fileName
-	/// (relative to the client's current directory, overwritten).
 	void requestCaptureToFile(const std::string& fileName);
+	/// Capture a specific tile (debug), optionally dumping it.
+	void requestTileCapture(sint32 tx, sint32 ty, const std::string& fileName);
+	/// Write every stored tile as one image (debug: see the accumulated map
+	/// without the UI). Processed on the next landscape render.
+	void requestMontage(const std::string& fileName);
 
-	/// True while a capture is waiting for the render pass.
-	bool isCapturePending() const { return _Pending; }
+	/// Reveal the tiles around \a playerPos (player tile + reveal radius) that
+	/// are not stored yet. Cheap while the player stays in the same tile.
+	void revealAround(const NLMISC::CVector& playerPos);
 
-	/// Side of the captured image, in pixels (default: 1024). The effective
-	/// size is clamped to the window: the read-back goes through
-	/// IDriver::getBufferPart(), which clips to the window rectangle.
-	void setSize(uint size);
-	uint getSize() const { return _Size; }
+	/// Mark every tile overlapping the world-space bounds stale (voxel edit,
+	/// regenerated mesh, ...). \a worldMin/\a worldMax only need x/y to be
+	/// meaningful; z is ignored.
+	void markDirtyRect(const NLMISC::CVector& worldMin, const NLMISC::CVector& worldMax, const char* reason);
 
-	/// Side of the captured world square, in meters, centered on the
-	/// landscape refine center (default: 512 m, i.e. 2 px/m at 1024 px).
-	void setExtent(float extent);
-	float getExtent() const { return _Extent; }
+	/// Drop every stored tile (new world/session, debug). Tiles are rebuilt
+	/// as the player explores.
+	void invalidateAll();
 
-	/// Render target holding the last capture (null until the first capture).
-	/// It is a driver render target, not a CViewRenderer file texture: only a
-	/// view that draws it through the driver may sample it.
-	NL3D::ITexture* getTexture() const { return _Texture; }
+	/// Exploration-driven auto capture: on by default. The debug command can
+	/// turn it off to isolate explicit captures.
+	void setAuto(bool enable) { _Auto = enable; }
+	bool isAuto() const { return _Auto; }
+	/// True while tiles are queued or a forced capture is waiting.
+	bool isDirty() const { return !_Queue.empty() || _ForceCapture; }
+
+	/// Reveal radius in tiles around the player tile (default 1 -> 3x3).
+	void setRevealRadius(uint radius) { _RevealRadius = std::min(radius, 8u); }
+	uint getRevealRadius() const { return _RevealRadius; }
+
+	/// Minimum delay between two auto captures, in milliseconds.
+	void setDebounceMs(uint ms) { _DebounceMs = ms; }
+	uint getDebounceMs() const { return _DebounceMs; }
+
+	/// Why the last capture ran (reveal/edit/edit-regen/command/...).
+	const std::string& getLastCaptureReason() const { return _LastCaptureReason; }
+
+	/// Number of tiles held in memory and number still queued.
+	uint getStoredTileCount() const { return (uint)_Tiles.size(); }
+	uint getQueuedTileCount() const { return (uint)_Queue.size(); }
+	/// Texture of a stored tile, or null (used by the map view; the texture is
+	/// a driver render target, not a CViewRenderer file texture).
+	NL3D::ITexture* getTileTexture(sint32 tx, sint32 ty) const;
+	/// Texture of the last captured tile (null until the first capture).
+	NL3D::ITexture* getTexture() const { return _LastTexture; }
 
 	/// Debug readouts.
 	uint getCaptureCount() const { return _CaptureCount; }
-	/// CPU time (milliseconds) spent in the last capture pass, read-back
-	/// included. GPU time is not measured (no GPU timer in P0).
 	double getLastCaptureMs() const { return _LastCaptureMs; }
-	/// Region meshes drawn by the last capture.
 	uint getLastMeshCount() const { return _LastMeshCount; }
-	/// Effective image size of the last capture (after the window clamp).
-	uint getLastImageSize() const { return _LastImageSize; }
-	/// World center of the last capture.
+	sint32 getLastTileX() const { return _LastTileX; }
+	sint32 getLastTileY() const { return _LastTileY; }
 	const NLMISC::CVector& getLastCenter() const { return _LastCenter; }
 
 	/// Run the pending capture, if any. Must be called on the render thread,
@@ -97,29 +134,87 @@ public:
 	void pump(NL3D::IDriver& driver, CDynLandscape& landscape, const NLMISC::CVector& center);
 
 private:
-	/// (Re)allocate the render target when \a size changed.
-	void ensureRenderTarget(NL3D::IDriver& driver, uint size);
-	/// Read the bound render target back into \a fileName (TGA, upright).
-	void dumpToFile(NL3D::IDriver& driver, uint size, const std::string& fileName);
+	typedef std::pair<sint32, sint32> TTileKey;
 
-	NLMISC::CSmartPtr<NL3D::ITexture> _Texture;
-	uint _Size;
-	float _Extent;
-	bool _Pending;
-	/// File to dump after the pending capture; empty = no dump.
+	struct STile
+	{
+		STile() : LastUse(0), Captured(false), Blank(true) {}
+		NLMISC::CSmartPtr<NL3D::ITexture> Texture;
+		sint64 LastUse;
+		bool Captured;	// a pass ran for this tile
+		bool Blank;		// no resident mesh was found (retry when meshes arrive)
+	};
+
+	/// Player position -> integer tile index (floor division).
+	static TTileKey playerTile(const NLMISC::CVector& pos);
+	/// Tile index -> world center of the tile.
+	static NLMISC::CVector tileCenter(TTileKey key);
+
+	/// Queue a tile unless it is already queued.
+	void enqueue(TTileKey key, const char* reason);
+	void dequeue(TTileKey key);
+
+	/// (Re)allocate the tile texture on first use.
+	void ensureTileTexture(NL3D::IDriver& driver, TTileKey key, STile& tile);
+	/// Render one tile into its texture; handles driver save/restore, stats and
+	/// the optional dump. Returns false when the pass could not run (the tile
+	/// stays queued for a retry).
+	bool captureTile(NL3D::IDriver& driver, CDynLandscape& landscape, TTileKey key,
+		const std::string& reason, const std::string& dumpFileName);
+
+	/// Read the bound render target back into \a fileName (upright; the writer
+	/// follows the extension: `.png` or `.tga`).
+	void dumpToFile(NL3D::IDriver& driver, const std::string& fileName);
+
+	/// Compose the stored tiles into one image (grid at most 6x6, centered on
+	/// the last captured tile) and write it to \a fileName.
+	void dumpMontage(NL3D::IDriver& driver, const std::string& fileName);
+
+	/// Discard the least-recently-used texture when the resident budget is
+	/// exceeded (the tile stays known but blank; it is re-captured on demand).
+	void trimResidentTiles();
+
+	std::map<TTileKey, STile> _Tiles;
+	std::deque<TTileKey> _Queue;
+	/// Queued keys (prevents duplicates) and why each was queued.
+	std::set<TTileKey> _Queued;
+	std::map<TTileKey, std::string> _QueueReasons;
+
+	/// Forced capture (debug/command): the next pass captures \a _ForcedTile
+	/// (or the player tile when _HaveForcedTile is false) immediately.
+	bool _ForceCapture;
+	bool _HaveForcedTile;
+	TTileKey _ForcedTile;
+	/// File to dump after the forced capture; empty = no dump.
 	std::string _DumpFileName;
+	/// Pending montage dump (empty = none), processed by pump().
+	std::string _MontageFileName;
 
-	uint _AllocatedSize;
+	/// Exploration lifecycle.
+	bool _Auto;
+	bool _HaveReveal;
+	sint32 _LastRevealX;
+	sint32 _LastRevealY;
+	uint _RevealRadius;
+	uint _ResidentBudget;
+
+	std::string _LastCaptureReason;
+	uint _DebounceMs;
+	sint64 _LastCaptureTime;
+
+	/// Last capture readouts.
+	NL3D::ITexture* _LastTexture;
 	uint _CaptureCount;
 	double _LastCaptureMs;
 	uint _LastMeshCount;
-	uint _LastImageSize;
+	sint32 _LastTileX;
+	sint32 _LastTileY;
 	NLMISC::CVector _LastCenter;
 };
 
 // ***************************************************************************
-/// The client's single minimap capture state. Deliberately never destroyed:
-/// it holds a driver-owned texture and would otherwise have to outlive the
+/// The client's single map capture state. Deliberately never destroyed:
+/// it holds driver-owned textures and would otherwise have to outlive the
 /// driver's own static teardown ordering.
 CDynMinimapCapture& dynMinimapCapture();
 

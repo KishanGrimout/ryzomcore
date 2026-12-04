@@ -146,6 +146,12 @@ public:
 	/// as it found it.
 	uint renderTopDown(const NLMISC::CVector &center, float extent);
 
+	/// Mark the minimap tiles covered by the world-space bounds of the resident
+	/// mesh (lod, sectorId) stale. Called from the mesh lifecycle when a sector
+	/// is generated or replaced (paging, voxel edit). No-op when the mesh is
+	/// not resident.
+	void markMinimapDirtyForSector(uint lod, TGenericSectorId sectorId);
+
 	virtual float getCameraCollision(const NLMISC::CVector &start, const NLMISC::CVector &end, float radius, bool cone) override;
 	virtual float getRayCollision(const NLMISC::CVector &start, const NLMISC::CVector &end) override;
 

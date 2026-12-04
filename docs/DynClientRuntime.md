@@ -88,15 +88,31 @@ listed below.
   (ground truth behind the mode-9 colors). System reference for the whole
   variation mechanism: `docs/DynLandscapeTextureVariations.md`.
 - Position/camera: `dyn_refreshpos`, `dyn_igdist`, `dyn_prefetchextents`.
-- Minimap capture (`dynworld/minimap_capture.cpp`): `dyn_minimap` — top-down
-  ortho capture of the resident dyn terrain meshes into an offscreen render
-  target. `state` (default) dumps the capture state, `capture [<extent>]`
-  re-renders on the next frame, `tga [<extent>]` does the same plus writes
-  `minimap_capture.tga` (32-bit, upright) into the client working directory,
-  `size <px>` / `extent <m>` set the image side and the captured square (default
-  1024 px / 512 m, clamped to the window at capture time). The image uses the
-  production landscape shader (real tiles + voxel edits), so fog is the only
-  pass-level effect neutralized.
+- Map capture (`dynworld/minimap_capture.cpp`): `dyn_minimap` — top-down
+  ortho capture of the resident dyn terrain meshes into **world-anchored
+  tiles** (256 m, 512 px = 2 px/m). `state` (default) dumps the store state;
+  `capture` captures the tile under the player on the next frame; `png [<file>]`
+  / `tga [<file>]` do the same plus write `minimap_capture.png` /
+  `minimap_capture.tga` (32-bit, upright; the writer follows the extension) into
+  the client working directory; `tile <tx> <ty> [<file>]` captures and dumps a
+  specific tile; `montage [<file>]` writes every stored tile as one image
+  (`minimap_montage.png`, at most 6×6 tiles, north up) so the accumulated
+  explored map can be inspected without the UI; `reveal <radius>` sets the
+  reveal radius in tiles (default 1 → 3×3 around the player); `auto [on|off]`
+  toggles the exploration-driven auto capture (on by default); `debounce <ms>`
+  sets the minimum delay between auto captures (default 1000 ms); `clear` drops
+  the store.
+  Auto captures are triggered by generated/regenerated region meshes (paging,
+  voxel edits) and by entering an unexplored tile; each
+  `DYNMINI: capture #n (<reason>): tile (tx, ty) …` log line names the trigger
+  and the tile. The image uses the production landscape shader (real tiles +
+  voxel edits) with a dedicated map pass: fog is neutralized by pushing the fog
+  planes out, and the sun/point lights are replaced by a fixed north-west
+  hillshade (map flag in the landscape UBO), so the map is independent of the
+  time of day and of the player's lamp while the relief stays readable. The
+  tiles accumulate into a growing in-memory map of the explored world; on-disk
+  persistence and the UI are still to come (see
+  `docs/DYNWORLD_MINIMAP_PLAN.md`, P2/P3).
 - Lod/render switches: `dyn_baselod`, `dyn_maxlod`, `dyn_fardist`, `dyn_useVP`,
   `dyn_usePP`, `dyn_reloadenvconfig`, `dyn_renderoldlandscape`.
 - Movement: `dyn_snap` — toggles `g_noSnap` (`entity_cl.cpp`: client PACS ground-snap is

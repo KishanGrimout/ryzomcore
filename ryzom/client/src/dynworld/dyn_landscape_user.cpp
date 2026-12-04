@@ -436,7 +436,11 @@ uint CDynLandscapeUser::generateMeshes(const TSectorsList& sectorsToGenerate, ui
 		
 		m_generatedRegions[lod].insert(sectorId);
 		landscape.m_regionsList[lod][sectorId] = regMesh;
-		
+
+		// Mesh content changed (voxel edit or freshly paged sector): the map
+		// tiles it covers are stale. Coalesced by the capture debounce.
+		landscape.markMinimapDirtyForSector(lod, sectorId);
+
 		++sectorsGenerated;
 		if (sectorsGenerated == maxExtract)
 			break;
@@ -878,6 +882,8 @@ void CDynLandscapeUser::removeMesh(TGenericSectorId sectorId, uint lod)
 	if (itMesh != landscape.m_regionsList[lod].end())
 	{
 		landscape.m_regionsList[lod].erase(itMesh);
+		// Paging out does NOT invalidate the map: the store is a record of
+		// what was explored, not a live view of the resident neighbourhood.
 	}
 }
 
@@ -1423,6 +1429,11 @@ void CDynLandscapeUser::extractCompletedTransition(CSectorTransition* transition
 			nlassert(meshIt != landscape.m_regionsList[transition->m_nextLod].end());
 			nlassert(meshIt->second == transition->m_nextMeshes[i]);
 		}
+
+		// The next mesh is fully displayed now: a capture made while the
+		// transition was running could have skipped it (displayFactor < 1), so
+		// refresh the tiles it covers.
+		landscape.markMinimapDirtyForSector(transition->m_nextLod, transition->m_nextSectorIds[i]);
 	}
 }
 

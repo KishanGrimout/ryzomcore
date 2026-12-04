@@ -22,7 +22,10 @@
 //                     here], z = displayFactor, w = DEBUG MODE — see below).
 //                     landscapeLightingParams.x is the explicit count of
 //                     landscapePointLights entries, not the render traversal's
-//                     per-object light table.
+//                     per-object light table; .y = 1 swaps the sun and point
+//                     lights for a fixed north-west hillshade in the production
+//                     path (minimap capture: time-of-day independent, relief
+//                     still readable).
 //
 // Semantics ported from the assembly:
 //   triplanar fetch: texture 1 on the X plane (coord zy, weight TEX1.x),
@@ -100,6 +103,18 @@ vec3 dynLandscapeLighting(vec3 normal, vec3 worldPos)
 vec3 dynLandscapeWorldPosition()
 {
 	return pzbCameraPos + (specularTexMtx * vec4(ecPos.xyz, 0.0)).xyz;
+}
+
+// Fixed map lighting: the minimap capture must not follow the time of day, but
+// pure albedo flattens the image (relief disappears). This constant "sun" from
+// the north-west (NeL is Z-up; world +X is east, +Y is north) gives a stable
+// hillshade: flat ground lands around 0.83, slopes toward the light reach 1.0
+// and slopes away drop to 0.55, which reads as terrain without clipping.
+vec3 dynLandscapeMapLighting(vec3 normal)
+{
+	const vec3 toLight = normalize(vec3(-0.55, 0.55, 0.63));
+	float ndl = clamp(dot(normal, toLight), 0.0, 1.0);
+	return vec3(0.55) + vec3(0.45) * ndl;
 }
 
 void main()
@@ -203,8 +218,15 @@ void main()
 	lit += zTex * texCoord1.z;
 
 	// Keep the original sun-only contribution, then add only the current point
-	// lights explicitly handed off for this terrain frame.
-	vec3 color = lit.rgb * dynLandscapeLighting(n, dynLandscapeWorldPosition());
+	// lights explicitly handed off for this terrain frame. The map flag
+	// (landscapeLightingParams.y) swaps in the fixed north-west hillshade
+	// instead: the minimap capture must not change with the time of day or the
+	// player's lamp, but the relief must stay legible.
+	vec3 color;
+	if (landscapeLightingParams.y > 0.5)
+		color = lit.rgb * dynLandscapeMapLighting(n);
+	else
+		color = lit.rgb * dynLandscapeLighting(n, dynLandscapeWorldPosition());
 
 	// Fog, linear branch — identical to the GL3 builtin applyFog and to the
 	// assembly's MAD_SAT/LRP pair: (fogParams.t - z) / (fogParams.t - fogParams.s)

@@ -66,9 +66,13 @@ namespace
 	// Shared per-draw params block, declared in BOTH GLSL stages
 	// (landscapeParams: x = tighten, y = scale, z = displayFactor, w = debug;
 	// landscapeLightingParams.x = explicit count of the packed dynamic point
-	// lights). The VP source registers it at UBBindingVertexProgram and the PP
-	// source at UBBindingPixelProgram; the same CUniformBuffer is bound to both
-	// binding points around the landscape draws.
+	// lights, .y = fixed map-lighting flag for the minimap capture (the
+	// production stage then ignores the real sun and the point lights and uses
+	// a constant hillshade instead, so the image is time-of-day independent but
+	// the relief stays readable). The
+	// VP source registers it at UBBindingVertexProgram and the PP source at
+	// UBBindingPixelProgram; the same CUniformBuffer is bound to both binding
+	// points around the landscape draws.
 	static const sint DynLandscapeMaxPointLights = 16;
 	static const sint DynLandscapePointLightStride = 3 * 16; // three std140 vec4 fields
 	struct CDynLandscapeUBOOffsets
@@ -344,6 +348,9 @@ void CDynLandscape::clearGeneratedMeshes()
 	{
 		m_regionsList[i].clear();
 	}
+	// The map store shows the previous session's terrain: drop it. Tiles are
+	// rebuilt as the new session's meshes are generated/explored.
+	dynMinimapCapture().invalidateAll();
 }
 
 // ****************************************************************************
@@ -1892,6 +1899,16 @@ uint CDynLandscape::renderTopDown(const CVector &center, float extent)
 	proj.ortho(-halfExtent, halfExtent, -halfExtent, halfExtent, znear, zfar);
 	_Driver->setFrustumMatrix(proj);
 
+	// Fixed map lighting: the minimap image must be the same at noon and at
+	// midnight, but raw albedo flattens the relief, so swap the sun (time of
+	// day) and the handed-off point lights (the player's lamp) for the shader's
+	// constant north-west hillshade. The flag lives in the shared landscape UBO;
+	// the per-frame point-light handoff rewrites the whole vec4 next frame, but
+	// clear it here anyway so nothing after the capture inherits it.
+	s_LandscapeUB->lock();
+	s_LandscapeUB->set(s_LandscapeUBOOffsets.LightingParams, 0.f, 1.f, 0.f, 0.f);
+	s_LandscapeUB->unlock();
+
 	beginRegionDraw();
 
 	uint meshCount = 0;
@@ -1912,7 +1929,43 @@ uint CDynLandscape::renderTopDown(const CVector &center, float extent)
 	}
 
 	endRegionDraw();
+
+	s_LandscapeUB->lock();
+	s_LandscapeUB->set(s_LandscapeUBOOffsets.LightingParams, 0.f, 0.f, 0.f, 0.f);
+	s_LandscapeUB->unlock();
+
 	return meshCount;
+}
+
+void CDynLandscape::markMinimapDirtyForSector(uint lod, TGenericSectorId sectorId)
+{
+	if (lod >= LOD_COUNT)
+		return;
+
+	TRegionModelContainer::const_iterator it = m_regionsList[lod].find(sectorId);
+	if (it == m_regionsList[lod].end())
+		return;
+	const CRegionMesh *mesh = static_cast<const CRegionMesh*>(it->second.getPtr());
+	if (mesh == nullptr)
+		return;
+
+	// Same sector placement math as renderTopDown(): the map is world-anchored,
+	// so the dirty tiles are the ones the mesh's world AABB overlaps.
+	const float lodFactor = pow(2.f, float(lod));
+	const float scale = CSectorLod::getVoxelSize(lod) * lodFactor;
+	const float sideSize = CSectorLod::getSideSize(lod);
+
+	NLMISC::CVectorI posI;
+	CSectorLod::idToPos(lod, sectorId, posI);
+	const NLMISC::CVector posF(posI.x * sideSize, posI.y * sideSize, posI.z * sideSize);
+
+	CMatrix mtx;
+	mtx.identity();
+	mtx.translate(posF);
+	mtx.setScale(scale);
+
+	const CAABBox worldBv = CAABBox::transformAABBox(mtx, mesh->m_bv);
+	dynMinimapCapture().markDirtyRect(worldBv.getMin(), worldBv.getMax(), "edit");
 }
 
 void CDynLandscape::renderTransitions(const CPlane* pyramid, sint nbPlanes)
