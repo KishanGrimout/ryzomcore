@@ -348,8 +348,10 @@ void CDynLandscape::clearGeneratedMeshes()
 	{
 		m_regionsList[i].clear();
 	}
-	// The map store shows the previous session's terrain: drop it. Tiles are
-	// rebuilt as the new session's meshes are generated/explored.
+	// The map store is tied to these meshes: drop the in-memory tiles (their
+	// textures reference the old meshes) and let the next pump re-adopt the
+	// images kept on disk. Tiles covered by the new meshes are marked dirty as
+	// they are generated, so the map follows the new terrain.
 	dynMinimapCapture().invalidateAll();
 }
 
@@ -1965,7 +1967,7 @@ void CDynLandscape::markMinimapDirtyForSector(uint lod, TGenericSectorId sectorI
 	mtx.setScale(scale);
 
 	const CAABBox worldBv = CAABBox::transformAABBox(mtx, mesh->m_bv);
-	dynMinimapCapture().markDirtyRect(worldBv.getMin(), worldBv.getMax(), "edit");
+	dynMinimapCapture().markDirtyRect(worldBv.getMin(), worldBv.getMax(), "regen");
 }
 
 void CDynLandscape::renderTransitions(const CPlane* pyramid, sint nbPlanes)

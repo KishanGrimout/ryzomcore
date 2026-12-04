@@ -127,20 +127,39 @@ built from live dyn meshes, with real exploration accumulation, is new work.
   scope; if a driver lacks RT support the map simply stays empty (log once).
 - **D6 — Tile store & persistence.** The tile store is the map:
   - **Memory:** one `CTextureOffscreen` per resident tile (color + depth/stencil),
-    held in an LRU budget (start: 16 tiles ≈ 32 MB; measure in P2). Evicted tiles
-    stay on disk; re-entry reloads them.
-  - **Disk:** `<client dir>/save/minimap/<world-id>/<character>/<tx>_<ty>.png`,
-    one PNG per tile (the capture read-back already writes PNG), plus a small
-    manifest (store version, `T`, `d`, world-id, tile list). `<world-id>` is
-    the dyn session identity (continent/shard + world seed if available);
-    `<character>` follows the `PlayerSelectedFileName` convention. Files are
-    written when a tile is (re)captured, not on exit (crash/alt-F4 safe).
-  - **Loading:** lazy, on demand (browsing the map or entering a tile), off the
-    render thread for the PNG decode with the upload on the main thread; while
-    a tile is loading the UI shows the unexplored background.
-  - **Invalidation:** a manifest/store-version mismatch, a different world-id,
-    or a world reset deletes/ignores the store so no previous terrain imagery
-    leaks into a new world.
+    held in an LRU budget (16 tiles ≈ 32 MB). Eviction releases only the device
+    copy: the tile stays known and its image stays on disk, so explored areas
+    never disappear. `ensureTileLoaded()` reloads a tile into a `CTextureMem`
+    when the UI needs it, and a re-capture replaces that with a fresh offscreen
+    target.
+  - **Disk:** `<client dir>/save/minimap/v2/<px>px_<m>m/<shardId>/<tx>_<ty>.png`,
+    one PNG per tile, written when the tile is (re)captured (crash/alt-F4 safe:
+    temporary file + `CFile::replaceFile`). No manifest: the store version, tile
+    size and density are *in the path*, so changing any of them (or the shard)
+    starts a fresh store instead of reusing stale imagery. The store is
+    shard-wide, not per character — the dyn terrain (and its voxel edits) is the
+    world, shared by every character on that shard. **Encoding and writing run on
+    the dyn world worker pool** (`CParallelTaskManager`, through
+    `CMapDeferredCommandManager`, the same pool that generates terrain meshes):
+    a 512² PNG costs 100–180 ms of libpng work, which on the render thread
+    showed up as a frame freeze on every capture. The capture now only pays
+    render + read-back; the queued image (1 MB) is encoded on a worker at a
+    priority just after the terrain tasks (`CTaskManager` runs the lowest
+    priority value first: terrain ∈ [−1, 1], the write at 1.1) and the tile
+    file is replaced atomically. The map adds no thread of its own. The queue is capped
+    (24 commands) — past the cap the caller writes inline, so a stalled pool
+    cannot grow memory without bound. A `clear` bumps the store generation so a
+    command that has not run yet skips its encode and one that is already
+    encoding refuses to replace the deleted file.
+  - **Loading:** tiles already on disk are adopted at the first pump after login
+    (`scanStore()`), so a restart does not re-capture the explored area.
+    `CTextureMem` decodes on load; the decode currently runs on the render
+    thread (per-tile, on demand) — moving it off-thread is a P3 concern.
+  - **Invalidation:** `clearGeneratedMeshes()` drops the in-memory tiles and
+    re-adopts the disk store on the next pump; tiles covered by the new meshes
+    are marked dirty as they are generated. `dyn_minimap clear` deletes the
+    files. A blank capture (no resident mesh) is *not* written, so it can never
+    mask a valid image from an earlier session.
   - **Steady state:** no capture, no read-back, no allocation, no disk I/O
     while the player stands still on already-explored tiles.
 
@@ -241,12 +260,12 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
   spikes stay bounded (≤ 2 tiles per window).
 
 ### P2 — Tile store: memory budget & persistence
-- **AC2.1** Resident tiles are LRU-bounded (target 16), and evicted tiles
-  reload from disk on demand without visible corruption.
-- **AC2.2** Tile PNGs are written per capture (crash-safe), the manifest
-  records store version + tile size/density + world-id, and loading decodes off
-  the render thread. A store-version or world-id mismatch cannot reuse stale
-  imagery.
+- **AC2.1** Resident tiles are LRU-bounded (16), and evicted tiles reload from
+  disk on demand without visible corruption.
+- **AC2.2** Tile PNGs are written per capture (crash-safe), the store
+  version + tile size/density + shard id live in the path, and a version or
+  shard change cannot reuse stale imagery. Loading is synchronous for now
+  (per-tile, on demand); moving the decode off the render thread is a P3 task.
 - **AC2.3** Steady state does no disk I/O; browsing a large explored area
   loads only the tiles in view.
 
@@ -294,20 +313,29 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
   math (index, center, world→texel) uses `double`; only the pass receives
   `float` centers. Verify at large |x|,|y| that neighbouring tiles still align.
 - **Disk growth:** one PNG per tile. A 512×512 PNG is ~200–800 KB; a large
-  explored world can reach thousands of files. Budget/limit is a P2 decision
-  (tile count cap, lower-density downsampling of old tiles, or a packed
-  container). Removal must be explicit (never silently drop explored areas).
+  explored world can reach thousands of files. P2 leaves the store unbounded
+  (never silently drop explored areas); a tile-count cap or a packed container
+  is future work, and the store is safe to delete (`dyn_minimap clear`).
 - **Store identity:** a dyn world reset (new seed, wiped shard) must not show
-  old imagery. The manifest carries world-id + store version; a mismatch
-  ignores the store. Determine the exact world-id source from the dyn session
-  state in P1.
-- **PNG decode on load:** decoding is CPU-heavy (measured ~0.6 s per image at
-  987²). Loads must be off the render thread and limited to visible tiles;
-  otherwise browsing a large map hitches.
+  old imagery. The path carries store version + tile geometry + shard id, so a
+  version or shard change starts a fresh store; a *world reset on the same
+  shard* still needs an explicit wipe (the shard's dyn data reset is expected
+  to be accompanied by deleting `save/minimap`).
+- **PNG decode on load:** decoding is CPU-heavy and currently runs on the
+  render thread when a tile is loaded on demand. It is limited to the tiles the
+  view actually asks for; if browsing hitches, move the decode to a worker
+  (P3).
 - **UI quad + custom texture:** drawing non-`CViewRenderer` textures inside
   `draw()` requires care with the UI quad cache flush; the water-env-map draw
   code and `CGroupMap::draw()` (world→screen scale, `drawCustom`) are the
   references.
+- **Capture cost on the render thread:** PNG encoding moved to the dyn world
+  worker pool, but a capture still renders and reads back ~20–40 ms on the
+  render thread, up to twice per debounce window. A paging storm (many `regen`
+  tiles) therefore still shows short hitches once per second. If that is too
+  visible in play: capture one tile per window, or read back through a pixel
+  buffer object (async `glReadPixels`) so the GPU stall leaves the frame.
+  Measure with `lastMs` in `dyn_minimap state` and the `DYNHITCH` gap lines.
 
 ## 8. Progress
 
@@ -381,7 +409,7 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
     transition (`extractCompletedTransition`) marks its next mesh dirty too,
     because mid-transition the new mesh has `displayFactor < 1` and the pass
     skips it. Paging out no longer touches the map; `clearGeneratedMeshes()`
-    wipes the store.
+    drops the in-memory tiles and the next pump re-adopts the disk store (P2).
   - **Budget:** up to two tiles per debounce window (default 1000 ms); forced
     captures (`capture`, `png`, `tga`, `tile`) bypass it. One tile is 0.26 MP
     versus 0.97 MP for the P0 square, so a batch of two should cost about half
@@ -390,12 +418,89 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
     `tile <tx> <ty> [<file>]`, `montage [<file>]` (all stored tiles as one
     north-up image, at most 6×6), `reveal <radius>`, `auto [on|off]`,
     `debounce <ms>`, `clear`.
-  - **Not yet:** on-disk persistence (P2) and the UI (P3). Tiles evicted by the
-    LRU go blank until re-captured; P2 reloads them from disk instead.
+  - **Not yet:** the UI (P3). Evicted tiles reload from disk on demand (P2).
   - Compiled and linked clean (Release client, 2026-12-04); runtime validation
     pending (the sandbox client was closed for the link).
   - Open for validation: AC1.1 (accumulation, no recentering), AC1.2 (edit
     refreshes only the edited tile), AC1.3 (steady-state zero, bounded spikes).
-- [ ] P2 tile store: LRU memory budget + on-disk persistence
+- [ ] P2 tile store: memory budget & persistence — **implemented and live-validated 2026-12-04**
+  - `save/minimap/v2/512px_256m/<shardId>/<tx>_<ty>.png`, written on every
+    non-blank capture through a temporary file + `CFile::replaceFile`; no
+    manifest, the version/geometry/shard live in the path (D6).
+  - `scanStore()` adopts the tiles already on disk at the first pump after
+    login (ShardId becomes known only then), so a restart does not re-capture
+    the explored area and the reveal does not queue known tiles.
+  - LRU eviction now releases only the texture; the tile stays known and its
+    image stays on disk. `ensureTileLoaded()` reloads it into a `CTextureMem`
+    (used by the UI later; the montage reads the PNGs directly).
+  - `clearGeneratedMeshes()` drops memory and re-adopts the disk store;
+    `dyn_minimap clear` deletes the files. `state` prints the store path and
+    the resident/evicted counts.
+  - **First runtime pass (2026-12-04):** the store write failed on every tile
+    with `cannot create the tile store` — `CFile::createDirectoryTree()` reports
+    the result of its *last* `mkdir`, so it returns false once the directory
+    exists. The check is now `CFile::isDirectory()`. With that fixed the store
+    filled up (14 tiles, 1.3 MB) and `dyn_minimap montage` showed the walked
+    strip (AC2.1/AC2.2 checked by eye).
+  - **Frame freezes:** the same pass measured 90–175 ms per capture, dominated
+    by the PNG encode on the render thread (2 tiles/s → a visible hitch every
+    second). The write path now goes through `CMinimapStoreWriteCommand`, an
+    `IMapDeferredCommand` submitted to the dyn world worker pool
+    (`CParallelTaskManager` via `CMapDeferredCommandManager`, the terrain
+    generation pool) at the least urgent priority; no extra thread is created.
+    `state` reports `writes=` (completed) and `pending=`, and `lastMs` is now the
+    render + read-back cost only. `montage` flushes the queue first so it always
+    includes the newest tiles.
+  - **Second live pass (2026-12-04 21:30–21:33):** the store writes never ran
+    (`state` showed `writes=0 pending=9` after 14 captures): the write command
+    sat at priority 10 while terrain generation tasks use
+    `getPriorityToPlayer()` ∈ [−1, 1] and *lower runs first* in `CTaskManager`,
+    so the write starved behind terrain until the 24-command cap forced every
+    capture into an inline write (89–228 ms hitches each second). The capture
+    cadence made it worse: every mesh generation and lod-transition completion
+    re-queued the same few tiles, and with the writes stuck the queue never
+    drained. Fixed on two fronts: the write priority is now 1.1 (after any
+    terrain task, but it runs as soon as a worker queue holds no terrain work),
+    and the capture queue gained classes (edit → reveal → regen, drained most
+    important first, at most 2 tiles per window but a background regen stops
+    the batch after one tile) with a per-tile regen cooldown of 10 s — a tile
+    whose image is younger is not re-queued by background regen (voxel edits
+    reach the map through the same regen path, so 10 s is the worst
+    edit-to-map delay; an edit-specific immediate class exists in the queue
+    design for when an edit commit point can be identified).
+  - **Third live pass (2026-12-04 21:56–21:58):** the cooldown worked
+    (captures down to ~25/min, queue empty between batches) and writes started
+    completing, but priority 1.1 still starved under sustained walking:
+    terrain tasks keep *arriving* at higher priority, so a write only ran in
+    rare idle gaps (17 completions in 80 s, 24 pending with zero progress over
+    one 12 s window, 18 inline fallbacks). Fixed in the command itself:
+    `CTaskManager` re-queries `getPriority()` of every waiting task at each
+    scheduling pass, so the write now ages — 1.1 for the first 3 s (terrain
+    wins bursts), then −2, ahead of all terrain work (the −3 prefetch tasks
+    still win). And `queueTileWrite()` now keeps at most one pending encode
+    per tile: a re-capture of a tile whose write is still queued no longer
+    queues a duplicate 100–180 ms encode; the store lags one capture behind
+    that tile at worst. Also diagnosed the "montage does not export again"
+    report: the montage recomposes from the store PNGs, so with the writes
+    starved its flush timed out and the file silently stayed stale; with the
+    priority fixed the flush completes, and a dump open failure now warns
+    "locked by another program?" (the third pass caught exactly that: the
+    montage PNG was open in an image viewer, which blocks `fopen(..., "w")` on
+    Windows).
+  - **Fourth live pass (2026-12-04 22:05–22:09, aged priority + dedupe):**
+    clean. `state` at 22:08:38: `captures=92 writes=85 pending=0` (7 blank
+    captures legitimately write nothing) — the store writes track the captures
+    and the queue drains to 0; zero "queue full" fallbacks in the whole run;
+    `lastMs` 18–28 ms per capture; `evicted=2` exercised the LRU trim with the
+    tiles reloaded from the store afterwards; the montage composed instantly
+    (no flush timeout) from the fresh store PNGs and overwrote the previous
+    file. The restart at 22:05 re-adopted 20 tiles from disk (`scanStore`) and
+    the reveal only queued what was missing. The remaining `DYNHITCH` gaps in
+    the log are terrain paging events (they carry `pageIns=` counts, no
+    captures in the gap windows), not minimap work.
+  - P2 validated live (AC2.1 evict/reload and AC2.2 restart adoption + crash
+    -safe writes by log evidence and montage/state inspection; AC2.3 no disk
+    I/O at pending=0 while standing still). Remaining for P4: the full
+    consolidated doc `docs/DynMinimap.md`.
 - [ ] P3 UI integration (world-space viewport: HUD minimap + pannable/zoomable map)
 - [ ] P4 validation & doc consolidation

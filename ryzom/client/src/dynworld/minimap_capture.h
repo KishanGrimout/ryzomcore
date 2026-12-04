@@ -16,15 +16,20 @@
 #ifndef DYN_MINIMAP_CAPTURE_H
 #define DYN_MINIMAP_CAPTURE_H
 
+#include "nel/misc/bitmap.h"
+#include "nel/misc/mutex.h"
 #include "nel/misc/smart_ptr.h"
 #include "nel/misc/types_nl.h"
 #include "nel/misc/vector.h"
+
+#include "game_share/dynworld/map_deferred_command_manager.h"
 
 #include <algorithm>
 #include <deque>
 #include <map>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace NL3D
 {
@@ -33,6 +38,7 @@ namespace NL3D
 }
 
 class CDynLandscape;
+class CMinimapStoreWriteCommand;
 
 // ***************************************************************************
 /**
@@ -90,15 +96,19 @@ public:
 	void markDirtyRect(const NLMISC::CVector& worldMin, const NLMISC::CVector& worldMax, const char* reason);
 
 	/// Drop every stored tile (new world/session, debug). Tiles are rebuilt
-	/// as the player explores.
+	/// as the player explores. The on-disk store is kept and rescanned, unless
+	/// clearStore() is used.
 	void invalidateAll();
+
+	/// Delete the on-disk store, then drop the tiles. `dyn_minimap clear`.
+	void clearStore();
 
 	/// Exploration-driven auto capture: on by default. The debug command can
 	/// turn it off to isolate explicit captures.
 	void setAuto(bool enable) { _Auto = enable; }
 	bool isAuto() const { return _Auto; }
 	/// True while tiles are queued or a forced capture is waiting.
-	bool isDirty() const { return !_Queue.empty() || _ForceCapture; }
+	bool isDirty() const { return getQueuedTileCount() != 0 || _ForceCapture; }
 
 	/// Reveal radius in tiles around the player tile (default 1 -> 3x3).
 	void setRevealRadius(uint radius) { _RevealRadius = std::min(radius, 8u); }
@@ -111,17 +121,30 @@ public:
 	/// Why the last capture ran (reveal/edit/edit-regen/command/...).
 	const std::string& getLastCaptureReason() const { return _LastCaptureReason; }
 
-	/// Number of tiles held in memory and number still queued.
+	/// Number of known tiles (on disk or resident) and number still queued.
 	uint getStoredTileCount() const { return (uint)_Tiles.size(); }
-	uint getQueuedTileCount() const { return (uint)_Queue.size(); }
-	/// Texture of a stored tile, or null (used by the map view; the texture is
+	uint getQueuedTileCount() const;
+	/// Number of tiles currently holding a GPU texture.
+	uint getResidentTileCount() const;
+	/// Texture of a resident tile, or null (used by the map view; the texture is
 	/// a driver render target, not a CViewRenderer file texture).
 	NL3D::ITexture* getTileTexture(sint32 tx, sint32 ty) const;
+	/// Texture of a stored tile, loading it from the on-disk store when it was
+	/// evicted. Null when the tile was never captured.
+	NL3D::ITexture* ensureTileLoaded(NL3D::IDriver& driver, sint32 tx, sint32 ty);
+	/// Directory of the on-disk tile store (created on first use; empty until
+	/// the shard is known). One PNG per tile, named `<tx>_<ty>.png`.
+	const std::string& getStoreDir() const;
 	/// Texture of the last captured tile (null until the first capture).
 	NL3D::ITexture* getTexture() const { return _LastTexture; }
 
 	/// Debug readouts.
 	uint getCaptureCount() const { return _CaptureCount; }
+	uint getEvictedTileCount() const { return _EvictedCount; }
+	/// Store writes still queued for the writer thread, and how many it has
+	/// completed since startup.
+	uint getPendingStoreWrites() const;
+	uint getStoreWriteCount() const;
 	double getLastCaptureMs() const { return _LastCaptureMs; }
 	uint getLastMeshCount() const { return _LastMeshCount; }
 	sint32 getLastTileX() const { return _LastTileX; }
@@ -134,15 +157,32 @@ public:
 	void pump(NL3D::IDriver& driver, CDynLandscape& landscape, const NLMISC::CVector& center);
 
 private:
+	/// The store write command (runs on the dyn world worker pool) needs the
+	/// tile key and the write entry point.
+	friend class CMinimapStoreWriteCommand;
+
 	typedef std::pair<sint32, sint32> TTileKey;
+
+	/// Capture queue classes, most important first in `pump()`: a player edit
+	/// must show up immediately, a reveal fills the map as the player moves,
+	/// and a terrain regen is only a background refresh (throttled per tile).
+	enum EQueueClass
+	{
+		QueueRegen = 0,
+		QueueReveal,
+		QueueEdit,
+		QueueClassCount
+	};
 
 	struct STile
 	{
-		STile() : LastUse(0), Captured(false), Blank(true) {}
+		STile() : LastUse(0), LastCapture(0), Captured(false), Blank(true), RenderTarget(false) {}
 		NLMISC::CSmartPtr<NL3D::ITexture> Texture;
 		sint64 LastUse;
-		bool Captured;	// a pass ran for this tile
+		sint64 LastCapture;	// when the image was last rendered (regen cooldown)
+		bool Captured;	// a pass ran for this tile (its image is in the store)
 		bool Blank;		// no resident mesh was found (retry when meshes arrive)
+		bool RenderTarget;	// Texture is an offscreen target, not a loaded image
 	};
 
 	/// Player position -> integer tile index (floor division).
@@ -150,35 +190,82 @@ private:
 	/// Tile index -> world center of the tile.
 	static NLMISC::CVector tileCenter(TTileKey key);
 
-	/// Queue a tile unless it is already queued.
-	void enqueue(TTileKey key, const char* reason);
+	/// Queue class of a dirty-mark reason string ("edit" → immediate, "reveal"
+	/// → exploration fill, anything else → throttled background regen).
+	static EQueueClass classOfReason(const std::string& reason);
+	/// Queue a tile in \a cls unless it is already queued (or, for a background
+	/// regen, unless its image is fresh enough).
+	void enqueue(TTileKey key, const char* reason, EQueueClass cls);
 	void dequeue(TTileKey key);
 
-	/// (Re)allocate the tile texture on first use.
+	/// (Re)allocate the tile texture on first use, or when the tile was
+	/// evicted to a loaded image and must be rendered again.
 	void ensureTileTexture(NL3D::IDriver& driver, TTileKey key, STile& tile);
-	/// Render one tile into its texture; handles driver save/restore, stats and
-	/// the optional dump. Returns false when the pass could not run (the tile
-	/// stays queued for a retry).
+	/// Render one tile into its texture; handles driver save/restore, stats,
+	/// the store write and the optional dump. Returns false when the pass could
+	/// not run (the tile stays queued for a retry).
 	bool captureTile(NL3D::IDriver& driver, CDynLandscape& landscape, TTileKey key,
 		const std::string& reason, const std::string& dumpFileName);
 
-	/// Read the bound render target back into \a fileName (upright; the writer
-	/// follows the extension: `.png` or `.tga`).
-	void dumpToFile(NL3D::IDriver& driver, const std::string& fileName);
+	/// Store file name of a tile (`<tx>_<ty>.png`).
+	std::string tileFileName(TTileKey key) const;
+	/// Read a tile image from the store into \a bitmap (upright). False when
+	/// the tile has no file or the file cannot be decoded.
+	bool loadTileBitmap(TTileKey key, NLMISC::CBitmap& bitmap) const;
+
+	/// Hand one tile image to the dyn world worker pool. The capture only pays
+	/// the read-back: PNG encoding is ~100 ms and must not block the frame.
+	void queueTileWrite(TTileKey key, const NLMISC::CBitmap& bitmap);
+	/// Write one upright tile image into the store (temporary file + replace,
+	/// so a crash never leaves a half-written tile behind). Runs on a worker
+	/// thread, or on the caller when the queue is saturated.
+	void writeTileToStore(TTileKey key, NLMISC::CBitmap& bitmap, uint generation) const;
+	/// Worker entry point: write the image unless its store generation is gone.
+	void executeTileWrite(TTileKey key, NLMISC::CBitmap& bitmap, uint generation);
+	/// True while \a generation is still the current store generation.
+	bool isStoreGeneration(uint generation) const;
+	/// Discover the tiles already on disk. Runs once, when the shard is known.
+	void scanStore();
+
+	/// Reap the finished writes (main thread, every pump). `flushStoreWrites()`
+	/// additionally waits for the pending ones (montage, clear).
+	void pollStoreWrites();
+	void flushStoreWrites();
 
 	/// Compose the stored tiles into one image (grid at most 6x6, centered on
 	/// the last captured tile) and write it to \a fileName.
-	void dumpMontage(NL3D::IDriver& driver, const std::string& fileName);
+	void dumpMontage(const std::string& fileName);
 
-	/// Discard the least-recently-used texture when the resident budget is
-	/// exceeded (the tile stays known but blank; it is re-captured on demand).
+	/// Release the least-recently-used textures when the resident budget is
+	/// exceeded. The tiles stay known (their image is on disk) and reload on
+	/// demand.
 	void trimResidentTiles();
 
 	std::map<TTileKey, STile> _Tiles;
-	std::deque<TTileKey> _Queue;
+	/// Pending captures, one queue per class (see EQueueClass); `pump()` drains
+	/// the most important class first.
+	std::deque<TTileKey> _Queues[QueueClassCount];
 	/// Queued keys (prevents duplicates) and why each was queued.
 	std::set<TTileKey> _Queued;
 	std::map<TTileKey, std::string> _QueueReasons;
+
+	/// On-disk store location (lazy: depends on the shard id) and whether the
+	/// files already there have been listed.
+	mutable std::string _StoreDir;
+	bool _StoreScanned;
+	/// Tiles evicted from the resident set since startup (debug counter).
+	uint _EvictedCount;
+
+	/// Store writes handed to the dyn world worker pool and not reaped yet,
+	/// one at most per tile (a re-capture of a tile whose write is still
+	/// queued does not queue another encode; its image will be written by a
+	/// later capture). `_StoreGeneration` is bumped by clearStore() so writes
+	/// queued before the clear are dropped instead of resurrecting a deleted
+	/// tile.
+	mutable NLMISC::CUnfairMutex _StoreMutex;
+	uint _StoreGeneration;
+	uint _StoreWritesDone;
+	std::map<TTileKey, TMapDeferredCommandHandle> _PendingStoreWrites;
 
 	/// Forced capture (debug/command): the next pass captures \a _ForcedTile
 	/// (or the player tile when _HaveForcedTile is false) immediately.

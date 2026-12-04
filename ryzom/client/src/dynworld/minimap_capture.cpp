@@ -21,6 +21,7 @@
 
 #include "nel/3d/driver.h"
 #include "nel/3d/texture.h"
+#include "nel/3d/texture_mem.h"
 #include "nel/3d/texture_offscreen.h"
 #include "nel/3d/viewport.h"
 
@@ -29,14 +30,22 @@
 #include "nel/misc/common.h"
 #include "nel/misc/file.h"
 #include "nel/misc/matrix.h"
+#include "nel/misc/mutex.h"
 #include "nel/misc/path.h"
 #include "nel/misc/rect.h"
 #include "nel/misc/rgba.h"
 #include "nel/misc/string_common.h"
 #include "nel/misc/time_nl.h"
 
+// ShardId identifies the world the dyn terrain belongs to: the tile store is
+// kept per shard so two worlds never share imagery.
+#include "net_manager.h"
+
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <deque>
+#include <vector>
 
 using namespace NLMISC;
 using namespace NL3D;
@@ -59,6 +68,82 @@ static const float MinimapFogEnd = 10000000.f;
 // of ground; a corrupt AABB must not queue the whole world).
 static const sint32 MinimapMaxDirtyTilesPerAxis = 16;
 
+// A background regen (mesh generation, lod transition) may not re-capture a
+// tile whose image is younger than this: nearby transitions regenerate meshes
+// several times a second, and without the cooldown the same few tiles were
+// captured over and over until the store-write queue saturated and every
+// capture fell back to an inline write. Voxel edits reach the map through the
+// same path (an edit regenerates the sector mesh), so this is also the worst
+// edit-to-map delay - the map is explicitly allowed to lag (§1 D-freshness).
+static const uint RegenCooldownMs = 10000;
+
+// Store layout version. Bumping it (or changing the tile size/density) points
+// the client at a fresh directory, so imagery produced by an older pass can
+// never be mixed in.
+static const char *MinimapStoreVersion = "v2";
+
+// CFile::createDirectoryTree() reports the result of the last mkdir it ran, so
+// it returns false when the tree already exists - the normal case from the
+// second capture on. Check the directory instead of the return value.
+static bool ensureStoreDirectory(const std::string& dir)
+{
+	CFile::createDirectoryTree(dir);
+	return CFile::isDirectory(dir);
+}
+
+// ***************************************************************************
+/**
+ * One tile image on its way to the store. PNG encoding and the file replace run
+ * on the dyn world's worker pool (CParallelTaskManager, through
+ * CMapDeferredCommandManager), which already runs the terrain generation: the
+ * map never adds a thread of its own and never blocks the render thread.
+ */
+class CMinimapStoreWriteCommand : public IMapDeferredCommand
+{
+public:
+	CMinimapStoreWriteCommand(CDynMinimapCapture *owner, CDynMinimapCapture::TTileKey key,
+		const NLMISC::CBitmap &image, uint generation)
+		: _Owner(owner), _Key(key), _Generation(generation)
+		, _SubmitTime(CTime::getLocalTime())
+	{
+		_Image = image;
+	}
+
+	void getName(std::string &result) const NL_OVERRIDE { result = "MinimapStoreWrite"; }
+
+	/// Start after every terrain task (mesh generation uses
+	/// getPriorityToPlayer() in [-1, 1], prefetch/cache tasks use -3; in
+	/// CTaskManager the LOWEST value runs first): a map write must never delay
+	/// terrain work. But a strict 1.1 starved while the player walked - terrain
+	/// tasks keep arriving at higher priority, so the second live pass showed
+	/// 24 pending writes with zero completions over 12 s, until the command cap
+	/// forced inline writes back onto the render thread. CTaskManager re-queries
+	/// getPriority() for every waiting task at each scheduling pass, so after
+	/// WriteBoostDelayMs of waiting the priority drops ahead of all terrain
+	/// work (-2, still behind the -3 prefetch tasks): terrain wins bursts, the
+	/// write always drains within a few seconds.
+	float getPriority() const NL_OVERRIDE
+	{
+		static const sint64 WriteBoostDelayMs = 3000;
+		if (CTime::getLocalTime() - _SubmitTime < WriteBoostDelayMs)
+			return 1.1f;
+		return -2.f;
+	}
+
+	bool execute() NL_OVERRIDE
+	{
+		_Owner->executeTileWrite(_Key, _Image, _Generation);
+		return true;
+	}
+
+private:
+	CDynMinimapCapture *_Owner;
+	CDynMinimapCapture::TTileKey _Key;
+	NLMISC::CBitmap _Image;
+	uint _Generation;
+	sint64 _SubmitTime;
+};
+
 CDynMinimapCapture::CDynMinimapCapture()
 	: _ForceCapture(false)
 	, _HaveForcedTile(false)
@@ -69,6 +154,10 @@ CDynMinimapCapture::CDynMinimapCapture()
 	, _LastRevealY(0)
 	, _RevealRadius(1)
 	, _ResidentBudget(16)
+	, _StoreScanned(false)
+	, _EvictedCount(0)
+	, _StoreGeneration(0)
+	, _StoreWritesDone(0)
 	, _DebounceMs(1000)
 	, _LastCaptureTime(0)
 	, _LastTexture(nullptr)
@@ -96,11 +185,36 @@ CVector CDynMinimapCapture::tileCenter(TTileKey key)
 	return CVector((float)x, (float)y, 0.f);
 }
 
-void CDynMinimapCapture::enqueue(TTileKey key, const char* reason)
+CDynMinimapCapture::EQueueClass CDynMinimapCapture::classOfReason(const std::string& reason)
+{
+	if (reason == "edit")
+		return QueueEdit;
+	if (reason == "reveal")
+		return QueueReveal;
+	return QueueRegen;
+}
+
+void CDynMinimapCapture::enqueue(TTileKey key, const char* reason, EQueueClass cls)
 {
 	if (!_Queued.insert(key).second)
 		return;
-	_Queue.push_back(key);
+
+	// Background regen only: a tile whose image is young enough is not
+	// refreshed again yet (see RegenCooldownMs). Edits and reveals always
+	// queue: an edit must reach the map, and a reveal of a missing/blank tile
+	// is by definition not a fresh image.
+	if (cls == QueueRegen)
+	{
+		std::map<TTileKey, STile>::const_iterator it = _Tiles.find(key);
+		if (it != _Tiles.end() && it->second.Captured && !it->second.Blank
+			&& CTime::getLocalTime() - it->second.LastCapture < (sint64)RegenCooldownMs)
+		{
+			_Queued.erase(key);
+			return;
+		}
+	}
+
+	_Queues[cls].push_back(key);
 	_QueueReasons[key] = reason != nullptr ? reason : "auto";
 }
 
@@ -108,12 +222,16 @@ void CDynMinimapCapture::dequeue(TTileKey key)
 {
 	if (_Queued.erase(key) == 0)
 		return;
-	for (std::deque<TTileKey>::iterator it = _Queue.begin(); it != _Queue.end(); ++it)
+	for (uint cls = 0; cls < QueueClassCount; ++cls)
 	{
-		if (*it == key)
+		std::deque<TTileKey>& queue = _Queues[cls];
+		for (std::deque<TTileKey>::iterator it = queue.begin(); it != queue.end(); ++it)
 		{
-			_Queue.erase(it);
-			break;
+			if (*it == key)
+			{
+				queue.erase(it);
+				break;
+			}
 		}
 	}
 	_QueueReasons.erase(key);
@@ -138,7 +256,7 @@ void CDynMinimapCapture::revealAround(const CVector& playerPos)
 			// Missing tiles are revealed; blank tiles are retried when the
 			// player comes back (meshes may have been paged in since).
 			if (it == _Tiles.end() || !it->second.Captured || it->second.Blank)
-				enqueue(key, "reveal");
+				enqueue(key, "reveal", QueueReveal);
 		}
 	}
 }
@@ -172,19 +290,303 @@ void CDynMinimapCapture::markDirtyRect(const CVector& worldMin, const CVector& w
 
 	for (sint32 ty = ty0; ty <= ty1; ++ty)
 		for (sint32 tx = tx0; tx <= tx1; ++tx)
-			enqueue(TTileKey(tx, ty), reason);
+			enqueue(TTileKey(tx, ty), reason, classOfReason(reason));
 }
 
 void CDynMinimapCapture::invalidateAll()
 {
 	_Tiles.clear();
-	_Queue.clear();
+	for (uint cls = 0; cls < QueueClassCount; ++cls)
+		_Queues[cls].clear();
 	_Queued.clear();
 	_QueueReasons.clear();
 	_HaveReveal = false;
 	_LastTexture = nullptr;
 	_LastCaptureTime = 0;
-	nlinfo("DYNMINI: tile store cleared");
+	// The tiles on disk are kept: the next pump lists them again, so the map
+	// survives a landscape reload (and a client restart).
+	_StoreScanned = false;
+	nlinfo("DYNMINI: tile store cleared (in memory), disk store kept");
+}
+
+const std::string& CDynMinimapCapture::getStoreDir() const
+{
+	if (_StoreDir.empty())
+	{
+		// The shard id is part of the path and is only known after login: leave
+		// the path unresolved until then instead of caching ".../0/".
+		if (ShardId == 0)
+			return _StoreDir;
+		// Store version, tile size and density are part of the path: changing
+		// any of them starts a new store instead of reusing stale imagery.
+		_StoreDir = CPath::standardizePath(CPath::getCurrentPath())
+			+ "save/minimap/" + MinimapStoreVersion + "/"
+			+ toString(TilePixels) + "px_" + toString((uint)TileMeters) + "m/"
+			+ toString(ShardId) + "/";
+	}
+	return _StoreDir;
+}
+
+std::string CDynMinimapCapture::tileFileName(TTileKey key) const
+{
+	return toString(key.first) + "_" + toString(key.second) + ".png";
+}
+
+void CDynMinimapCapture::scanStore()
+{
+	// ShardId is only known after login: wait for it instead of listing the
+	// wrong directory once and never retrying.
+	if (ShardId == 0)
+		return;
+	_StoreScanned = true;
+
+	const std::string dir = getStoreDir();
+	if (!ensureStoreDirectory(dir))
+	{
+		nlwarning("DYNMINI: cannot create the tile store '%s'", dir.c_str());
+		return;
+	}
+
+	std::vector<std::string> files;
+	CPath::getPathContent(dir, false, false, true, files);
+	uint found = 0;
+	for (uint i = 0; i < files.size(); ++i)
+	{
+		std::string name = CFile::getFilename(files[i]);
+		if (name.size() < 5 || NLMISC::toLower(name.substr(name.size() - 4)) != ".png")
+			continue;
+		name.resize(name.size() - 4);
+		const std::string::size_type sep = name.find('_');
+		if (sep == std::string::npos)
+			continue;
+		sint32 tx = 0, ty = 0;
+		if (!fromString(name.substr(0, sep), tx) || !fromString(name.substr(sep + 1), ty))
+			continue;
+
+		STile& tile = _Tiles[TTileKey(tx, ty)];
+		tile.Captured = true;
+		tile.Blank = false;
+		++found;
+	}
+	if (found > 0)
+		nlinfo("DYNMINI: store '%s': %u tiles from a previous session", dir.c_str(), found);
+}
+
+bool CDynMinimapCapture::loadTileBitmap(TTileKey key, CBitmap& bitmap) const
+{
+	const std::string path = getStoreDir() + tileFileName(key);
+	CIFile file;
+	if (!file.open(path))
+		return false;
+	try
+	{
+		bitmap.load(file);
+	}
+	catch (const NLMISC::Exception& e)
+	{
+		nlwarning("DYNMINI: cannot decode '%s': %s", path.c_str(), e.what());
+		bitmap.reset();
+		return false;
+	}
+	file.close();
+	if (bitmap.getWidth() != TilePixels || bitmap.getHeight() != TilePixels)
+	{
+		nlwarning("DYNMINI: '%s' is not a %u px tile", path.c_str(), TilePixels);
+		bitmap.reset();
+		return false;
+	}
+	if (bitmap.getPixelFormat() != CBitmap::RGBA)
+		bitmap.convertToType(CBitmap::RGBA);
+	return true;
+}
+
+void CDynMinimapCapture::writeTileToStore(TTileKey key, CBitmap& bitmap, uint generation) const
+{
+	if (bitmap.getWidth() != TilePixels || bitmap.getHeight() != TilePixels)
+		return;
+
+	const std::string dir = getStoreDir();
+	if (dir.empty())
+	{
+		// Shard not known yet (pre-login): keep the image in memory only.
+		return;
+	}
+	if (!ensureStoreDirectory(dir))
+	{
+		nlwarning("DYNMINI: cannot create the tile store '%s'", dir.c_str());
+		return;
+	}
+
+	// Write to a temporary name and replace: a crash mid-write leaves the
+	// previous tile in place rather than a truncated PNG.
+	const std::string path = dir + tileFileName(key);
+	std::string tempName;
+	CFile::getTemporaryOutputFilename(path, tempName);
+	COFile file;
+	if (!file.open(tempName))
+	{
+		nlwarning("DYNMINI: cannot open '%s' for writing", tempName.c_str());
+		return;
+	}
+	const bool ok = bitmap.writePNG(file, 32);
+	file.close();
+	if (!ok)
+	{
+		nlwarning("DYNMINI: cannot encode tile '%s'", tempName.c_str());
+		CFile::deleteFile(tempName);
+		return;
+	}
+
+	// A clear may have deleted the store while this image was being encoded:
+	// do not bring the tile back.
+	_StoreMutex.enter();
+	const bool current = (generation == _StoreGeneration);
+	_StoreMutex.leave();
+	if (!current)
+	{
+		CFile::deleteFile(tempName);
+		return;
+	}
+
+	if (!CFile::replaceFile(path, tempName))
+	{
+		nlwarning("DYNMINI: cannot replace tile '%s'", path.c_str());
+		CFile::deleteFile(tempName);
+	}
+}
+
+uint CDynMinimapCapture::getPendingStoreWrites() const
+{
+	return (uint)_PendingStoreWrites.size();
+}
+
+uint CDynMinimapCapture::getStoreWriteCount() const
+{
+	return _StoreWritesDone;
+}
+
+bool CDynMinimapCapture::isStoreGeneration(uint generation) const
+{
+	CAutoMutex<CUnfairMutex> lock(_StoreMutex);
+	return generation == _StoreGeneration;
+}
+
+void CDynMinimapCapture::executeTileWrite(TTileKey key, CBitmap& bitmap, uint generation)
+{
+	// A clear may have deleted the store before this command ran: nothing to do.
+	if (!isStoreGeneration(generation))
+		return;
+	writeTileToStore(key, bitmap, generation);
+}
+
+void CDynMinimapCapture::queueTileWrite(TTileKey key, const CBitmap& bitmap)
+{
+	if (bitmap.getWidth() != TilePixels || bitmap.getHeight() != TilePixels)
+		return;
+
+	// Resolve the store path here, on the render thread: a worker must never be
+	// the first to build it (it is a lazily filled string member).
+	(void)getStoreDir();
+
+	// Reap the writes that finished since the last frame before queueing again.
+	pollStoreWrites();
+
+	uint generation = 0;
+	{
+		CAutoMutex<CUnfairMutex> lock(_StoreMutex);
+		generation = _StoreGeneration;
+	}
+
+	// PNG encoding is ~100 ms per tile: hand the image to the dyn world worker
+	// pool and keep the frame. At most one write per tile may be pending (a
+	// re-capture of a tile whose write is still queued does not queue another
+	// encode - the store then lags one capture behind for that tile at worst,
+	// and the cap still bounds a stalled pool; past it the caller pays the
+	// write, correctness first).
+	static const uint MaxPendingWrites = 24;
+	if (_PendingStoreWrites.size() >= MaxPendingWrites)
+	{
+		nlwarning("DYNMINI: store write queue full, writing tile (%d, %d) inline",
+			key.first, key.second);
+		CBitmap copy = bitmap;
+		writeTileToStore(key, copy, generation);
+		++_StoreWritesDone;
+		return;
+	}
+	if (_PendingStoreWrites.find(key) != _PendingStoreWrites.end())
+		return;
+
+	CMinimapStoreWriteCommand *command = new CMinimapStoreWriteCommand(this, key, bitmap, generation);
+	const TMapDeferredCommandHandle handle = CMapDeferredCommandManager::instance().addCommand(command);
+	_PendingStoreWrites[key] = handle;
+}
+
+void CDynMinimapCapture::pollStoreWrites()
+{
+	if (_PendingStoreWrites.empty())
+		return;
+
+	std::vector<TTileKey> done;
+	done.reserve(_PendingStoreWrites.size());
+	for (std::map<TTileKey, TMapDeferredCommandHandle>::iterator it = _PendingStoreWrites.begin();
+		it != _PendingStoreWrites.end(); ++it)
+	{
+		if (CMapDeferredCommandManager::instance().getCommand(it->second).isReady())
+		{
+			// The manager owns the command object: this deletes it.
+			CMapDeferredCommandManager::instance().removeCommand(it->second);
+			++_StoreWritesDone;
+			done.push_back(it->first);
+		}
+	}
+	for (uint i = 0; i < done.size(); ++i)
+		_PendingStoreWrites.erase(done[i]);
+}
+
+void CDynMinimapCapture::flushStoreWrites()
+{
+	// Used before the store is deleted or composed (debug commands only): wait
+	// for the worker pool instead of dropping the images.
+	const sint64 start = CTime::getLocalTime();
+	for (;;)
+	{
+		pollStoreWrites();
+		if (_PendingStoreWrites.empty())
+			return;
+		if (CTime::getLocalTime() - start > 5000)
+		{
+			nlwarning("DYNMINI: %u store writes still pending after 5 s, not waiting",
+				(uint)_PendingStoreWrites.size());
+			return;
+		}
+		nlSleep(2);
+	}
+}
+
+void CDynMinimapCapture::clearStore()
+{
+	// Finish (or drop) the writes in flight before deleting the files: bump the
+	// generation first so a command that has not run yet skips its encode and
+	// one that is already encoding refuses to replace the deleted file.
+	{
+		CAutoMutex<CUnfairMutex> lock(_StoreMutex);
+		++_StoreGeneration;
+	}
+	flushStoreWrites();
+
+	if (!_StoreDir.empty())
+	{
+		std::vector<std::string> files;
+		CPath::getPathContent(_StoreDir, false, false, true, files);
+		uint removed = 0;
+		for (uint i = 0; i < files.size(); ++i)
+		{
+			if (CFile::deleteFile(files[i]))
+				++removed;
+		}
+		nlinfo("DYNMINI: deleted %u tiles from '%s'", removed, _StoreDir.c_str());
+	}
+	invalidateAll();
 }
 
 NL3D::ITexture* CDynMinimapCapture::getTileTexture(sint32 tx, sint32 ty) const
@@ -195,11 +597,66 @@ NL3D::ITexture* CDynMinimapCapture::getTileTexture(sint32 tx, sint32 ty) const
 	return it->second.Texture;
 }
 
+uint CDynMinimapCapture::getResidentTileCount() const
+{
+	uint count = 0;
+	for (std::map<TTileKey, STile>::const_iterator it = _Tiles.begin(); it != _Tiles.end(); ++it)
+	{
+		if (it->second.Texture.getPtr() != nullptr)
+			++count;
+	}
+	return count;
+}
+
+uint CDynMinimapCapture::getQueuedTileCount() const
+{
+	uint count = 0;
+	for (uint cls = 0; cls < QueueClassCount; ++cls)
+		count += (uint)_Queues[cls].size();
+	return count;
+}
+
+NL3D::ITexture* CDynMinimapCapture::ensureTileLoaded(IDriver& driver, sint32 tx, sint32 ty)
+{
+	std::map<TTileKey, STile>::iterator it = _Tiles.find(TTileKey(tx, ty));
+	if (it == _Tiles.end())
+		return nullptr;
+	if (it->second.Texture.getPtr() != nullptr)
+		return it->second.Texture;
+
+	CBitmap bitmap;
+	if (!loadTileBitmap(it->first, bitmap))
+		return nullptr;
+
+	// CTextureMem takes ownership of the pixel buffer (isFile = false).
+	const uint32 byteCount = (uint32)bitmap.getWidth() * bitmap.getHeight() * 4;
+	uint8 *pixels = new uint8[byteCount];
+	memcpy(pixels, bitmap.getPixels().getPtr(), byteCount);
+	CTextureMem *tex = new CTextureMem(pixels, byteCount, true, false,
+		(uint)bitmap.getWidth(), (uint)bitmap.getHeight(), CBitmap::RGBA);
+	tex->setFilterMode(ITexture::Linear, ITexture::LinearMipMapOff);
+	tex->setWrapS(ITexture::Clamp);
+	tex->setWrapT(ITexture::Clamp);
+	driver.setupTexture(*tex);
+
+	it->second.Texture = tex;
+	it->second.RenderTarget = false;
+	it->second.LastUse = CTime::getLocalTime();
+	trimResidentTiles();
+	return it->second.Texture;
+}
+
 void CDynMinimapCapture::ensureTileTexture(IDriver& driver, TTileKey key, STile& tile)
 {
 	(void)key;
 	if (tile.Texture.getPtr() != nullptr)
-		return;
+	{
+		// A tile loaded from the store is a plain image: replace it with a
+		// render target before drawing into it again.
+		if (tile.RenderTarget)
+			return;
+		tile.Texture = nullptr;
+	}
 
 	CTextureOffscreen *tex = new CTextureOffscreen();
 	tex->setNeedsDepthStencil(true);
@@ -212,15 +669,18 @@ void CDynMinimapCapture::ensureTileTexture(IDriver& driver, TTileKey key, STile&
 	// Allocate the device texture up front so the first pass does not have to.
 	driver.setupTexture(*tex);
 	tile.Texture = tex;
+	tile.RenderTarget = true;
 }
 
 void CDynMinimapCapture::trimResidentTiles()
 {
-	while (_Tiles.size() > _ResidentBudget)
+	while (getResidentTileCount() > _ResidentBudget)
 	{
 		std::map<TTileKey, STile>::iterator lru = _Tiles.end();
 		for (std::map<TTileKey, STile>::iterator it = _Tiles.begin(); it != _Tiles.end(); ++it)
 		{
+			if (it->second.Texture.getPtr() == nullptr)
+				continue;
 			// Never drop a tile that is still pending a capture.
 			if (_Queued.find(it->first) != _Queued.end())
 				continue;
@@ -230,9 +690,13 @@ void CDynMinimapCapture::trimResidentTiles()
 		if (lru == _Tiles.end())
 			break;
 
+		// Only the device copy goes away: the image stays in the store and is
+		// reloaded on demand, so explored areas never disappear.
 		if (lru->first.first == _LastTileX && lru->first.second == _LastTileY)
 			_LastTexture = nullptr;
-		_Tiles.erase(lru);
+		lru->second.Texture = nullptr;
+		lru->second.RenderTarget = false;
+		++_EvictedCount;
 	}
 }
 
@@ -242,7 +706,9 @@ static void writeBitmapToFile(CBitmap& bitmap, const std::string& fileName)
 	COFile file;
 	if (!file.open(path))
 	{
-		nlwarning("DYNMINI: cannot open '%s' for writing", path.c_str());
+		// 'w' truncates an existing file, so a failure here means the path
+		// could not be created or is locked (e.g. open in an image viewer).
+		nlwarning("DYNMINI: cannot open '%s' for writing (locked by another program?)", path.c_str());
 		return;
 	}
 
@@ -260,40 +726,41 @@ static void writeBitmapToFile(CBitmap& bitmap, const std::string& fileName)
 	nlinfo("DYNMINI: wrote %s (%ux%u)", path.c_str(), bitmap.getWidth(), bitmap.getHeight());
 }
 
-void CDynMinimapCapture::dumpToFile(IDriver& driver, const std::string& fileName)
+/// Read the bound tile render target back into \a bitmap, upright. The read is
+/// clipped to the window by the driver, so a window smaller than the tile
+/// would silently crop it: warn when that happens.
+static bool readBackTile(IDriver& driver, CBitmap& bitmap)
 {
-	// getBufferPart() clips to the window even though the pixels come from the
-	// bound tile FBO: a window smaller than the tile would silently crop the
-	// dump. Keep the read inside both and warn when that happens.
 	uint32 windowWidth = 0, windowHeight = 0;
 	driver.getWindowSize(windowWidth, windowHeight);
-	const uint size = std::min(TilePixels, (uint)std::min(windowWidth, windowHeight));
-	if (size < TilePixels)
-		nlwarning("DYNMINI: window %ux%u is smaller than the %u px tile, dump is cropped",
-			(uint)windowWidth, (uint)windowHeight, TilePixels);
+	const uint size = std::min(CDynMinimapCapture::TilePixels,
+		(uint)std::min(windowWidth, windowHeight));
+	if (size < CDynMinimapCapture::TilePixels)
+		nlwarning("DYNMINI: window %ux%u is smaller than the %u px tile, image is cropped",
+			(uint)windowWidth, (uint)windowHeight, CDynMinimapCapture::TilePixels);
 
-	CBitmap bitmap;
 	CRect rect(0, 0, (sint32)size, (sint32)size);
 	driver.getBufferPart(bitmap, rect);
 	if (bitmap.getWidth() == 0 || bitmap.getHeight() == 0)
-	{
-		nlwarning("DYNMINI: read-back failed for a %u px tile", TilePixels);
-		return;
-	}
+		return false;
 
 	// getBufferPart() keeps the OpenGL bottom-up row order (getBuffer()
-	// flips it), so flip before writing an upright image.
+	// flips it), so flip before storing an upright image.
 	bitmap.flipV();
-	writeBitmapToFile(bitmap, fileName);
+	return true;
 }
 
-void CDynMinimapCapture::dumpMontage(IDriver& driver, const std::string& fileName)
+void CDynMinimapCapture::dumpMontage(const std::string& fileName)
 {
-	// Bounding box of the tiles that actually hold an image.
+	// The montage is composed from the PNGs on disk: finish the pending writes
+	// first so the newest tiles are in it.
+	flushStoreWrites();
+
+	// Bounding box of the tiles that hold an image (resident or on disk).
 	sint32 minX = 0, maxX = -1, minY = 0, maxY = -1;
 	for (std::map<TTileKey, STile>::const_iterator it = _Tiles.begin(); it != _Tiles.end(); ++it)
 	{
-		if (!it->second.Captured || it->second.Texture.getPtr() == nullptr)
+		if (!it->second.Captured)
 			continue;
 		if (maxX < minX)
 		{
@@ -346,26 +813,16 @@ void CDynMinimapCapture::dumpMontage(IDriver& driver, const std::string& fileNam
 		pixels[i * 4 + 3] = 255;
 	}
 
-	ITexture *saveTarget = driver.getRenderTarget();
-	CViewport saveViewport;
-	driver.getViewport(saveViewport);
 	uint32 composed = 0;
 	for (sint32 ty = minY; ty <= maxY; ++ty)
 	{
 		for (sint32 tx = minX; tx <= maxX; ++tx)
 		{
-			std::map<TTileKey, STile>::const_iterator it = _Tiles.find(TTileKey(tx, ty));
-			if (it == _Tiles.end() || !it->second.Captured || it->second.Texture.getPtr() == nullptr)
-				continue;
-			if (!driver.setRenderTarget(it->second.Texture, 0, 0, TilePixels, TilePixels))
-				continue;
-
 			CBitmap tileBitmap;
-			CRect rect(0, 0, (sint32)TilePixels, (sint32)TilePixels);
-			driver.getBufferPart(tileBitmap, rect);
-			if (tileBitmap.getWidth() == 0 || tileBitmap.getHeight() == 0)
+			// Read from the store, not from the device: evicted tiles must
+			// still show up in the montage.
+			if (!loadTileBitmap(TTileKey(tx, ty), tileBitmap))
 				continue;
-			tileBitmap.flipV();
 
 			// North up: the highest tile row goes to the top of the image.
 			const sint32 dx = (tx - minX) * (sint32)TilePixels;
@@ -374,8 +831,6 @@ void CDynMinimapCapture::dumpMontage(IDriver& driver, const std::string& fileNam
 			++composed;
 		}
 	}
-	driver.setRenderTarget(saveTarget);
-	driver.setupViewport(saveViewport);
 
 	nlinfo("DYNMINI: montage %dx%d tiles (%u composed), %ux%u px",
 		tilesX, tilesY, composed, width, height);
@@ -410,6 +865,7 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 
 	const sint64 startMs = CTime::getLocalTime();
 	bool rendered = false;
+	bool haveImage = false;
 	if (driver.setRenderTarget(tile.Texture, 0, 0, TilePixels, TilePixels))
 	{
 		CViewport fullViewport;
@@ -432,8 +888,22 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 		_LastMeshCount = landscape.renderTopDown(center, TileMeters);
 		rendered = true;
 
-		if (!dumpFileName.empty())
-			dumpToFile(driver, dumpFileName);
+		// Read the tile back once: it is both the persistent image and the
+		// optional debug dump.
+		CBitmap image;
+		haveImage = readBackTile(driver, image);
+		if (!haveImage)
+			nlwarning("DYNMINI: read-back failed for tile (%d, %d)", key.first, key.second);
+		else if (_LastMeshCount > 0)
+		{
+			// Blank passes are not stored: they carry no terrain and would
+			// hide a valid image from a previous session. The tile stays
+			// queued for a retry when its meshes arrive. The encode/write runs
+			// on the store writer thread.
+			queueTileWrite(key, image);
+		}
+		if (haveImage && !dumpFileName.empty())
+			writeBitmapToFile(image, dumpFileName);
 	}
 	else
 	{
@@ -450,17 +920,18 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 	driver.setupViewMatrixEx(saveView, saveCamera.getPos());
 	driver.setupFog(saveFogStart, saveFogEnd, saveFogColor);
 
-	if (!rendered)
+	if (!rendered || (!haveImage && _LastMeshCount > 0))
 	{
 		// Keep the tile queued so the next frame retries instead of leaving a
 		// permanently empty map.
-		enqueue(key, reason.c_str());
+		enqueue(key, reason.c_str(), classOfReason(reason));
 		return false;
 	}
 
 	tile.Captured = true;
 	tile.Blank = (_LastMeshCount == 0);
 	tile.LastUse = CTime::getLocalTime();
+	tile.LastCapture = CTime::getLocalTime();
 
 	_LastCaptureMs = double(CTime::getLocalTime() - startMs);
 	_LastTileX = key.first;
@@ -481,6 +952,15 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 
 void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const CVector& center)
 {
+	// Reap the tile writes the dyn world worker pool finished since last frame.
+	pollStoreWrites();
+
+	// First pump after login/landscape load: adopt the tiles already on disk
+	// before reveal decides what is missing (otherwise every startup would
+	// re-capture the whole explored area).
+	if (!_StoreScanned)
+		scanStore();
+
 	if (_Auto)
 		revealAround(center);
 
@@ -490,7 +970,7 @@ void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const C
 	{
 		const std::string file = _MontageFileName;
 		_MontageFileName.clear();
-		dumpMontage(driver, file);
+		dumpMontage(file);
 	}
 
 	// Forced capture (debug command): bypass the debounce and capture a
@@ -508,7 +988,7 @@ void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const C
 		return;
 	}
 
-	if (_Queue.empty())
+	if (getQueuedTileCount() == 0)
 		return;
 
 	// Debounce: keep the queue intact and retry next frame, so paging storms
@@ -516,12 +996,31 @@ void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const C
 	if (CTime::getLocalTime() - _LastCaptureTime < (sint64)_DebounceMs)
 		return;
 
-	// Up to two tiles per window: a freshly paged-in neighbourhood appears
-	// without one second per tile, while a batch stays ~20 ms once per second.
-	for (uint i = 0; i < 2 && !_Queue.empty(); ++i)
+	// Up to two tiles per window, most important class first (edit, reveal,
+	// regen): a freshly paged-in neighbourhood appears without one second per
+	// tile. A background regen stops the batch after one tile: its pass is
+	// still a short hitch on the render thread, and the throttle below keeps
+	// the regen rate down without starving edit/reveal responsiveness.
+	// Regen tiles are also throttled per tile at enqueue time
+	// (RegenCooldownMs), so a transition storm cannot fill the queue with the
+	// same tiles.
+	for (uint i = 0; i < 2 && getQueuedTileCount() > 0; ++i)
 	{
-		const TTileKey key = _Queue.front();
-		_Queue.pop_front();
+		// First non-empty class, most important first.
+		uint cls = QueueClassCount;
+		for (uint c = 0; c < QueueClassCount; ++c)
+		{
+			if (!_Queues[c].empty())
+			{
+				cls = c;
+				break;
+			}
+		}
+		if (cls == QueueClassCount)
+			break;
+
+		const TTileKey key = _Queues[cls].front();
+		_Queues[cls].pop_front();
 		_Queued.erase(key);
 
 		std::string reason = "auto";
@@ -533,6 +1032,8 @@ void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const C
 		}
 
 		if (!captureTile(driver, landscape, key, reason, std::string()))
+			break;
+		if (cls == QueueRegen)
 			break;
 	}
 }
@@ -633,7 +1134,7 @@ NLMISC_COMMAND(dyn_minimap, "Capture/query the dyn terrain map tile store",
 
 	if (sub == "clear")
 	{
-		capture.invalidateAll();
+		capture.clearStore();
 		return true;
 	}
 
@@ -691,14 +1192,18 @@ NLMISC_COMMAND(dyn_minimap, "Capture/query the dyn terrain map tile store",
 	if (sub == "state")
 	{
 		const CVector &center = capture.getLastCenter();
-		nlinfo("DYNMINI: state: tiles=%u queued=%u reveal=%u auto=%d debounce=%u ms forced=%d captures=%u lastReason=%s "
-			"lastTile=(%d, %d) lastImage=%u px lastMeshes=%u lastMs=%.2f lastCenter=(%.1f, %.1f, %.1f) texture=%p",
-			capture.getStoredTileCount(), capture.getQueuedTileCount(), capture.getRevealRadius(),
+		nlinfo("DYNMINI: state: tiles=%u resident=%u queued=%u evicted=%u reveal=%u auto=%d debounce=%u ms forced=%d captures=%u "
+			"writes=%u pending=%u "
+			"lastReason=%s lastTile=(%d, %d) lastImage=%u px lastMeshes=%u lastMs=%.2f lastCenter=(%.1f, %.1f, %.1f) texture=%p",
+			capture.getStoredTileCount(), capture.getResidentTileCount(), capture.getQueuedTileCount(),
+			capture.getEvictedTileCount(), capture.getRevealRadius(),
 			(int)capture.isAuto(), capture.getDebounceMs(), (int)capture.isDirty(),
-			capture.getCaptureCount(), capture.getLastCaptureReason().c_str(),
+			capture.getCaptureCount(), capture.getStoreWriteCount(), capture.getPendingStoreWrites(),
+			capture.getLastCaptureReason().c_str(),
 			capture.getLastTileX(), capture.getLastTileY(), CDynMinimapCapture::TilePixels,
 			capture.getLastMeshCount(), capture.getLastCaptureMs(),
 			center.x, center.y, center.z, capture.getTexture());
+		nlinfo("DYNMINI: store: %s", capture.getStoreDir().empty() ? "(not resolved yet)" : capture.getStoreDir().c_str());
 		return true;
 	}
 

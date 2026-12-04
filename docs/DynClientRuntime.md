@@ -100,8 +100,8 @@ listed below.
   explored map can be inspected without the UI; `reveal <radius>` sets the
   reveal radius in tiles (default 1 → 3×3 around the player); `auto [on|off]`
   toggles the exploration-driven auto capture (on by default); `debounce <ms>`
-  sets the minimum delay between auto captures (default 1000 ms); `clear` drops
-  the store.
+  sets the minimum delay between auto captures (default 1000 ms); `clear`
+  deletes the on-disk store as well.
   Auto captures are triggered by generated/regenerated region meshes (paging,
   voxel edits) and by entering an unexplored tile; each
   `DYNMINI: capture #n (<reason>): tile (tx, ty) …` log line names the trigger
@@ -109,10 +109,15 @@ listed below.
   voxel edits) with a dedicated map pass: fog is neutralized by pushing the fog
   planes out, and the sun/point lights are replaced by a fixed north-west
   hillshade (map flag in the landscape UBO), so the map is independent of the
-  time of day and of the player's lamp while the relief stays readable. The
-  tiles accumulate into a growing in-memory map of the explored world; on-disk
-  persistence and the UI are still to come (see
-  `docs/DYNWORLD_MINIMAP_PLAN.md`, P2/P3).
+  time of day and of the player's lamp while the relief stays readable. Each
+  captured tile is written to
+  `save/minimap/v2/512px_256m/<shardId>/<tx>_<ty>.png` (temporary file +
+  replace, encoded on the dyn world worker pool — `CMapDeferredCommandManager`,
+  the terrain generation workers — so the frame never waits for libpng) and
+  reloaded from there after a restart or an LRU eviction, so the explored map
+  persists; the resident budget is 16 textures. `state` also reports
+  `writes=`/`pending=` for the pending store writes. The UI is still to
+  come (see `docs/DYNWORLD_MINIMAP_PLAN.md`, P3).
 - Lod/render switches: `dyn_baselod`, `dyn_maxlod`, `dyn_fardist`, `dyn_useVP`,
   `dyn_usePP`, `dyn_reloadenvconfig`, `dyn_renderoldlandscape`.
 - Movement: `dyn_snap` — toggles `g_noSnap` (`entity_cl.cpp`: client PACS ground-snap is
