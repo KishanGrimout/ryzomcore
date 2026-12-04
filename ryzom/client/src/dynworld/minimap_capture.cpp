@@ -545,14 +545,21 @@ void CDynMinimapCapture::pollStoreWrites()
 
 void CDynMinimapCapture::flushStoreWrites()
 {
-	// Used before the store is deleted or composed (debug commands only): wait
-	// for the worker pool instead of dropping the images.
+	// Used before the store is deleted or composed, and at landscape shutdown:
+	// wait for the worker pool instead of dropping the images (a queued image
+	// only exists in memory until its write completes).
 	const sint64 start = CTime::getLocalTime();
+	const uint initial = getPendingStoreWrites();
 	for (;;)
 	{
 		pollStoreWrites();
 		if (_PendingStoreWrites.empty())
+		{
+			if (initial != 0)
+				nlinfo("DYNMINI: flushed %u pending store writes in %u ms",
+					initial, (uint)(CTime::getLocalTime() - start));
 			return;
+		}
 		if (CTime::getLocalTime() - start > 5000)
 		{
 			nlwarning("DYNMINI: %u store writes still pending after 5 s, not waiting",

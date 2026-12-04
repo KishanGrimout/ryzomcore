@@ -133,8 +133,12 @@ built from live dyn meshes, with real exploration accumulation, is new work.
     when the UI needs it, and a re-capture replaces that with a fresh offscreen
     target.
   - **Disk:** `<client dir>/save/minimap/v2/<px>px_<m>m/<shardId>/<tx>_<ty>.png`,
-    one PNG per tile, written when the tile is (re)captured (crash/alt-F4 safe:
-    temporary file + `CFile::replaceFile`). No manifest: the store version, tile
+    one PNG per tile, written when the tile is (re)captured. A half-written
+    file is impossible (temporary file + `CFile::replaceFile`); a lost tile is
+    bounded by the write-queue drain: a normal quit flushes the queued writes
+    in `~CDynLandscape`, a hard kill/crash loses only the images queued in the
+    last ~3–4 s, and those tiles self-heal (missing → the reveal re-captures
+    them on the next visit). No manifest: the store version, tile
     size and density are *in the path*, so changing any of them (or the shard)
     starts a fresh store instead of reusing stale imagery. The store is
     shard-wide, not per character — the dyn terrain (and its voxel edits) is the
@@ -498,6 +502,18 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
     the reveal only queued what was missing. The remaining `DYNHITCH` gaps in
     the log are terrain paging events (they carry `pageIns=` counts, no
     captures in the gap windows), not minimap work.
+  - **Tile store at shutdown (2026-12-04, after a montage report):** tiles
+    "disappearing" between montages were the queued store writes lost at
+    client exit in the starved sessions: a queued image exists only in memory
+    until its worker-pool write completes, nothing flushed at shutdown, and a
+    restart forgets tiles whose PNG never landed (only re-captured when the
+    player walks over them again). Now `~CDynLandscape` flushes the pending
+    writes while the worker pool is still alive (normal quit and handled fatal
+    errors log `flushed N pending store writes`), so a hard kill or crash loses
+    only the captures queued in the last ~3–4 s (the drain is continuous, one
+    pending encode per tile at most) — and such a tile self-heals: it is
+    missing from the store after the crash, so the reveal re-captures it the
+    next time the player's reveal square covers it.
   - P2 validated live (AC2.1 evict/reload and AC2.2 restart adoption + crash
     -safe writes by log evidence and montage/state inspection; AC2.3 no disk
     I/O at pending=0 while standing still). Remaining for P4: the full

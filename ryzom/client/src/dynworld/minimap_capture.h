@@ -126,6 +126,10 @@ public:
 	uint getQueuedTileCount() const;
 	/// Number of tiles currently holding a GPU texture.
 	uint getResidentTileCount() const;
+	/// Wait (main thread) for the queued tile writes to reach the disk, so a
+	/// normal quit never loses the images still in memory. No-op when nothing
+	/// is pending. Used at landscape shutdown and by the debug commands.
+	void flushStoreWrites();
 	/// Texture of a resident tile, or null (used by the map view; the texture is
 	/// a driver render target, not a CViewRenderer file texture).
 	NL3D::ITexture* getTileTexture(sint32 tx, sint32 ty) const;
@@ -227,10 +231,8 @@ private:
 	/// Discover the tiles already on disk. Runs once, when the shard is known.
 	void scanStore();
 
-	/// Reap the finished writes (main thread, every pump). `flushStoreWrites()`
-	/// additionally waits for the pending ones (montage, clear).
+	/// Reap the finished writes (main thread, every pump).
 	void pollStoreWrites();
-	void flushStoreWrites();
 
 	/// Compose the stored tiles into one image (grid at most 6x6, centered on
 	/// the last captured tile) and write it to \a fileName.

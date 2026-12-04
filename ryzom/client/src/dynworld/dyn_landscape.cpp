@@ -295,6 +295,15 @@ CDynLandscape::CDynLandscape()
 
 CDynLandscape::~CDynLandscape()
 {
+	// Last chance for the minimap tile store: the queued tile images are only
+	// in memory until their worker-pool write completes, so a normal quit (or a
+	// handled fatal error) must wait for them here, while the worker pool is
+	// still alive. A hard kill or crash cannot be caught; it loses only the
+	// captures still queued (a few seconds at most since the write queue
+	// drains), and those tiles re-capture from the reveal when the player
+	// comes back.
+	dynMinimapCapture().flushStoreWrites();
+
 	// Must run before the base destructor destroys _VegetableManager.
 	clearVegetableBlocks();
 	clearVegetSideBanks();
