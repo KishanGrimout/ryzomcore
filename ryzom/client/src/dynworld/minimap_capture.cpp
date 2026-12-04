@@ -707,6 +707,32 @@ void CDynMinimapCapture::trimResidentTiles()
 	}
 }
 
+/// Montage dumps keep every version: when \a fileName already exists (a
+/// previous montage, or a viewer holding it open), pick the first free
+/// `<base>_<n><ext>` next to it instead of overwriting. Explicit tile dumps
+/// are not versioned: they are deliberate single captures of a known tile.
+static std::string uniqueDumpFileName(const std::string& fileName)
+{
+	const std::string dir = CPath::standardizePath(CPath::getCurrentPath());
+	if (!CFile::fileExists(dir + fileName))
+		return fileName;
+
+	const std::string::size_type dot = fileName.find_last_of('.');
+	const std::string base = dot != std::string::npos ? fileName.substr(0, dot) : fileName;
+	const std::string ext = dot != std::string::npos ? fileName.substr(dot) : std::string();
+	for (uint n = 1; n < 1000; ++n)
+	{
+		const std::string candidate = base + "_" + toString(n) + ext;
+		if (!CFile::fileExists(dir + candidate))
+		{
+			nlinfo("DYNMINI: '%s' exists, montage kept as '%s'", fileName.c_str(), candidate.c_str());
+			return candidate;
+		}
+	}
+	// 999 versions and still no free name: fall back to the requested name.
+	return fileName;
+}
+
 static void writeBitmapToFile(CBitmap& bitmap, const std::string& fileName)
 {
 	const std::string path = CPath::standardizePath(CPath::getCurrentPath()) + fileName;
@@ -841,7 +867,7 @@ void CDynMinimapCapture::dumpMontage(const std::string& fileName)
 
 	nlinfo("DYNMINI: montage %dx%d tiles (%u composed), %ux%u px",
 		tilesX, tilesY, composed, width, height);
-	writeBitmapToFile(montage, fileName);
+	writeBitmapToFile(montage, uniqueDumpFileName(fileName));
 }
 
 bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, TTileKey key,

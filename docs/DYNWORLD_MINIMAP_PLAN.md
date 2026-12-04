@@ -420,8 +420,9 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
     the measured 34 ms pass (to confirm at runtime).
   - **Commands:** `state`, `capture`, `png [<file>]`, `tga [<file>]`,
     `tile <tx> <ty> [<file>]`, `montage [<file>]` (all stored tiles as one
-    north-up image, at most 6×6), `reveal <radius>`, `auto [on|off]`,
-    `debounce <ms>`, `clear`.
+    north-up image, at most 6×6; every montage is kept — when the name exists
+    the dump goes to the first free `<base>_<n>` name instead of overwriting),
+    `reveal <radius>`, `auto [on|off]`, `debounce <ms>`, `clear`.
   - **Not yet:** the UI (P3). Evicted tiles reload from disk on demand (P2).
   - Compiled and linked clean (Release client, 2026-12-04); runtime validation
     pending (the sandbox client was closed for the link).
