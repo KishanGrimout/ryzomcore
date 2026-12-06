@@ -1979,6 +1979,48 @@ void CDynLandscape::markMinimapDirtyForSector(uint lod, TGenericSectorId sectorI
 	dynMinimapCapture().markDirtyRect(worldBv.getMin(), worldBv.getMax(), "regen");
 }
 
+bool CDynLandscape::hasTransitioningMesh(const NLMISC::CVector &center, float extent) const
+{
+	const float halfExtent = extent * 0.5f;
+
+	// Same mesh gather as renderTopDown(), but looking for the meshes that
+	// pass must NOT draw (a sector transition in flight).
+	for (uint lod = 0; lod < LOD_COUNT; ++lod)
+	{
+		const float lodFactor = pow(2.f, float(lod));
+		const float scale = CSectorLod::getVoxelSize(lod) * lodFactor;
+		const float sideSize = CSectorLod::getSideSize(lod);
+
+		TRegionModelContainer::const_iterator it = m_regionsList[lod].begin();
+		TRegionModelContainer::const_iterator end = m_regionsList[lod].end();
+		for (; it != end; ++it)
+		{
+			const CRegionMesh *mesh = static_cast<const CRegionMesh*>(it->second.getPtr());
+			if (mesh == nullptr || mesh->m_displayFactor >= 1.f)
+				continue;
+
+			NLMISC::CVectorI posI;
+			CSectorLod::idToPos(lod, it->first, posI);
+			const NLMISC::CVector posF(posI.x * sideSize, posI.y * sideSize, posI.z * sideSize);
+
+			CMatrix mtx;
+			mtx.identity();
+			mtx.translate(posF);
+			mtx.setScale(scale);
+
+			const CAABBox worldBv = CAABBox::transformAABBox(mtx, mesh->m_bv);
+			const CVector bvMin = worldBv.getMin();
+			const CVector bvMax = worldBv.getMax();
+			if (bvMax.x < center.x - halfExtent || bvMin.x > center.x + halfExtent)
+				continue;
+			if (bvMax.y < center.y - halfExtent || bvMin.y > center.y + halfExtent)
+				continue;
+			return true;
+		}
+	}
+	return false;
+}
+
 void CDynLandscape::renderTransitions(const CPlane* pyramid, sint nbPlanes)
 {
 	for (auto& transition : m_transitionsList)

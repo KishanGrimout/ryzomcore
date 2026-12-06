@@ -62,6 +62,7 @@ System/reference docs (CamelCase):
 | `docs/DynMicroVegetation.md` | client-side microvegetation on soft soil (stock NeL vegetable system reuse, placement engine, block/band lifecycle, commit budgets, debug command catalog) |
 | `docs/DynLandscapeTextureVariations.md` | dyn landscape texture variations (full-pool binding + 256 preference, 1 m variation cells, steepness-gated 2D/3D torus slot tables with hash floor, guarantees & limits, artifact gallery, debug commands) |
 | `docs/VoxelVolumePaging.md` | voxel volume & chunk paging (PolyVox PagedVolume integration, lock inventory on read/write/pageIn paths, paging pipeline, contention chains) |
+| `docs/DynMinimap.md` | in-game minimap (ortho top-down tile capture pipeline, world-anchored persistent tile store, freshness/composite rules, map view, `dyn_minimap` debug commands) |
 
 Plan/handoff docs:
 

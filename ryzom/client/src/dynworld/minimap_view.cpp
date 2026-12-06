@@ -1,0 +1,510 @@
+// DynWorld - in-game map, view side
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+#include "stdpch.h"
+
+#include "dynworld/minimap_view.h"
+
+#include "dynworld/minimap_capture.h"
+
+#include "nel/3d/material.h"
+
+#include "../interface_v3/interface_manager.h"
+#include "nel/gui/view_renderer.h"
+#include "nel/gui/widget_manager.h"
+#include "nel/misc/factory.h"
+#include "nel/misc/xml_auto_ptr.h"
+
+#include "../entities.h"
+#include "../global.h"
+
+#include <algorithm>
+#include <cfloat>
+#include <cstring>
+
+using namespace NLMISC;
+using namespace NL3D;
+using namespace std;
+
+// Resident budget while a map view is displayed, and the capture default it
+// falls back to when the view hides or dies (see CDynMinimapCapture::setResidentBudget).
+static const uint ActiveResidentBudget = 64;
+static const uint DefaultResidentBudget = 16;
+
+// Synchronous PNG decodes the view may pay per frame when it browses past the
+// resident budget; the remaining visible tiles draw once they are loaded.
+static const uint MaxTileLoadsPerFrame = 2;
+
+// Marker/dot sizes, in screen pixels.
+static const float PlayerMarkerOuter = 5.f;
+static const float PlayerMarkerInner = 3.f;
+static const float EntityDotSize = 3.f;
+
+NLMISC_REGISTER_OBJECT(CViewBase, CGroupDynMinimap, std::string, "dynminimap");
+
+// ***************************************************************************
+
+CGroupDynMinimap::CGroupDynMinimap(const TCtorParam &param)
+: CInterfaceGroup(param)
+, _ViewMeters(768.f)
+, _MinViewMeters(256.f)
+, _MaxViewMeters(4096.f)
+, _FollowByDefault(true)
+, _Browsable(true)
+, _BgColor(CRGBA(20, 24, 28, 200))
+, _PlayerColor(CRGBA(255, 255, 255, 255))
+, _ClampMarginMeters(0.f)
+, _FollowPlayer(true)
+, _Panning(false)
+, _StartXForPanning(0)
+, _StartYForPanning(0)
+, _StartCenterX(0.0)
+, _StartCenterY(0.0)
+, _PanCenterX(0.0)
+, _PanCenterY(0.0)
+, _LoadsThisFrame(0)
+{
+}
+
+// ***************************************************************************
+
+CGroupDynMinimap::~CGroupDynMinimap()
+{
+	// Give the raised resident budget back; a still-visible sibling view
+	// raises it again on its next draw.
+	dynMinimapCapture().setResidentBudget(DefaultResidentBudget);
+}
+
+// ***************************************************************************
+
+bool CGroupDynMinimap::parse(xmlNodePtr cur, CInterfaceGroup *parentGroup)
+{
+	if (!CInterfaceGroup::parse(cur, parentGroup))
+		return false;
+
+	CXMLAutoPtr prop((const char*) xmlGetProp(cur, (xmlChar*)"view_meters"));
+	if (prop) fromString((const char*)prop, _ViewMeters);
+	prop = (char*) xmlGetProp(cur, (xmlChar*)"min_view_meters");
+	if (prop) fromString((const char*)prop, _MinViewMeters);
+	prop = (char*) xmlGetProp(cur, (xmlChar*)"max_view_meters");
+	if (prop) fromString((const char*)prop, _MaxViewMeters);
+	prop = (char*) xmlGetProp(cur, (xmlChar*)"clamp_margin");
+	if (prop) fromString((const char*)prop, _ClampMarginMeters);
+	prop = (char*) xmlGetProp(cur, (xmlChar*)"follow");
+	if (prop) _FollowByDefault = strcmp((const char*)prop, "false") != 0 && strcmp((const char*)prop, "0") != 0;
+	prop = (char*) xmlGetProp(cur, (xmlChar*)"browsable");
+	if (prop) _Browsable = strcmp((const char*)prop, "false") != 0 && strcmp((const char*)prop, "0") != 0;
+	prop = (char*) xmlGetProp(cur, (xmlChar*)"bg_color");
+	if (prop) _BgColor = convertColor(prop);
+	prop = (char*) xmlGetProp(cur, (xmlChar*)"player_color");
+	if (prop) _PlayerColor = convertColor(prop);
+
+	_ViewMeters = std::min(std::max(_ViewMeters, _MinViewMeters), _MaxViewMeters);
+	_FollowPlayer = _FollowByDefault;
+	_PanCenterX = _PanCenterY = 0.0;
+
+	if (Driver != nullptr && _Material.empty())
+	{
+		_Material = Driver->createMaterial();
+		if (!_Material.empty())
+		{
+			_Material.initUnlit();
+			_Material.setSrcBlend(UMaterial::srcalpha);
+			_Material.setDstBlend(UMaterial::invsrcalpha);
+			_Material.setBlend(true);
+			_Material.setZFunc(UMaterial::always);
+			_Material.setZWrite(false);
+			// One modulate stage: tile color x diffuse (the draw color).
+			_Material.texEnvOpRGB(0, UMaterial::Modulate);
+			_Material.texEnvArg0RGB(0, UMaterial::Texture, UMaterial::SrcColor);
+			_Material.texEnvArg1RGB(0, UMaterial::Diffuse, UMaterial::SrcColor);
+			_Material.texEnvOpAlpha(0, UMaterial::Modulate);
+			_Material.texEnvArg0Alpha(0, UMaterial::Texture, UMaterial::SrcAlpha);
+			_Material.texEnvArg1Alpha(0, UMaterial::Diffuse, UMaterial::SrcAlpha);
+		}
+	}
+
+	return true;
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::setActive(bool state)
+{
+	CInterfaceGroup::setActive(state);
+	if (!state)
+		dynMinimapCapture().setResidentBudget(DefaultResidentBudget);
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::getCenter(double &centerX, double &centerY) const
+{
+	if (_FollowPlayer)
+	{
+		CEntityCL *user = EntitiesMngr.entity(0);
+		if (user != nullptr)
+		{
+			centerX = user->pos().x;
+			centerY = user->pos().y;
+			return;
+		}
+	}
+	centerX = _PanCenterX;
+	centerY = _PanCenterY;
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::clampPanCenter()
+{
+	if (_ClampMarginMeters <= 0.f || _StoredTiles.empty())
+		return;
+
+	const double tileMeters = CDynMinimapCapture::TileMeters;
+	double minX = DBL_MAX, minY = DBL_MAX, maxX = -DBL_MAX, maxY = -DBL_MAX;
+	for (uint i = 0; i < _StoredTiles.size(); ++i)
+	{
+		minX = std::min(minX, (double)_StoredTiles[i].first * tileMeters);
+		minY = std::min(minY, (double)_StoredTiles[i].second * tileMeters);
+		maxX = std::max(maxX, ((double)_StoredTiles[i].first + 1.0) * tileMeters);
+		maxY = std::max(maxY, ((double)_StoredTiles[i].second + 1.0) * tileMeters);
+	}
+	const double margin = _ClampMarginMeters;
+	_PanCenterX = std::min(std::max(_PanCenterX, minX - margin), maxX + margin);
+	_PanCenterY = std::min(std::max(_PanCenterY, minY - margin), maxY + margin);
+}
+
+// ***************************************************************************
+
+bool CGroupDynMinimap::clipQuadToGroup(const CGroupDynMinimap &group, float &x, float &y, float &w, float &h)
+{
+	const float gx1 = (float)group._XReal + group._WReal;
+	const float gy1 = (float)group._YReal + group._HReal;
+	float x1 = x + w;
+	float y1 = y + h;
+	x = std::max(x, (float)group._XReal);
+	y = std::max(y, (float)group._YReal);
+	x1 = std::min(x1, gx1);
+	y1 = std::min(y1, gy1);
+	if (x1 <= x || y1 <= y)
+		return false;
+	w = x1 - x;
+	h = y1 - y;
+	return true;
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::drawBackground(CViewRenderer &vr)
+{
+	// drawFilledQuad is not clipped by the driver: fill exactly the view rect.
+	CRGBA gcol = CWidgetManager::getInstance()->getGlobalColorForContent();
+	CRGBA col = _BgColor;
+	col.A = (uint8)(((sint32)col.A * ((sint32)gcol.A + 1)) >> 8);
+	vr.drawFilledQuad(_XReal, _YReal, _WReal, _HReal, col);
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::drawTiles(CViewRenderer &vr, double centerX, double centerY, float pxPerMeter)
+{
+	if (_Material.empty())
+		return;
+
+	CDynMinimapCapture &capture = dynMinimapCapture();
+	const double tileMeters = CDynMinimapCapture::TileMeters;
+	const double halfView = _ViewMeters * 0.5;
+	const sint32 txMin = (sint32)std::floor((centerX - halfView) / tileMeters);
+	const sint32 txMax = (sint32)std::floor((centerX + halfView) / tileMeters);
+	const sint32 tyMin = (sint32)std::floor((centerY - halfView) / tileMeters);
+	const sint32 tyMax = (sint32)std::floor((centerY + halfView) / tileMeters);
+
+	CRGBA gcol = CWidgetManager::getInstance()->getGlobalColorForContent();
+	CRGBA col(255, 255, 255, (uint8)(((sint32)255 * ((sint32)gcol.A + 1)) >> 8));
+
+	for (sint32 ty = tyMin; ty <= tyMax; ++ty)
+	{
+		for (sint32 tx = txMin; tx <= txMax; ++tx)
+		{
+			if (!capture.isTileStored(tx, ty))
+				continue;
+
+			ITexture *tex = capture.getTileTexture(tx, ty);
+			if (tex != nullptr)
+			{
+				// Touching every drawn tile keeps the LRU reaper (which runs
+				// after each capture) away from the tiles on screen.
+				capture.touchTile(tx, ty);
+			}
+			else
+			{
+				// Throttle the synchronous disk loads: with a visible range
+				// wider than the resident budget, loading every missing tile
+				// every frame would stall the frame and thrash the LRU.
+				if (_LoadsThisFrame >= MaxTileLoadsPerFrame)
+					continue;
+				++_LoadsThisFrame;
+				tex = capture.ensureTileLoaded(tx, ty);
+				if (tex == nullptr)
+					continue;
+			}
+
+			// Screen rect of the tile (world +Y is screen up; UI origin is
+			// bottom-left). Rounding keeps adjacent tiles seam-free.
+			const float sx0f = (float)(_XReal + ((double)tx * tileMeters - centerX) * pxPerMeter + _WReal * 0.5);
+			const float sy0f = (float)(_YReal + ((double)ty * tileMeters - centerY) * pxPerMeter + _HReal * 0.5);
+			const float sx1f = (float)(_XReal + ((double)(tx + 1) * tileMeters - centerX) * pxPerMeter + _WReal * 0.5);
+			const float sy1f = (float)(_YReal + ((double)(ty + 1) * tileMeters - centerY) * pxPerMeter + _HReal * 0.5);
+			const sint32 sx0 = (sint32)sx0f;
+			const sint32 sy0 = (sint32)sy0f;
+			const sint32 sw = (sint32)sx1f - sx0;
+			const sint32 sh = (sint32)sy1f - sy0;
+			if (sw <= 0 || sh <= 0)
+				continue;
+			// drawCustom clips the quad to the current clip window (the group
+			// rect set by makeNewClip), so only the fully-outside case is ours.
+			if (sx0 > _XReal + _WReal || sx0 + sw < _XReal || sy0 > _YReal + _HReal || sy0 + sh < _YReal)
+				continue;
+
+			// Orientation: render targets are GL bottom-up (south at V=0),
+			// store images are upright (north at V=0). drawCustom puts
+			// uv0Min.V at the top of the quad and uv0Max.V at the bottom.
+			CUV uvMin, uvMax;
+			if (capture.isTileRenderTarget(tx, ty))
+			{
+				uvMin = CUV(0.f, 1.f);
+				uvMax = CUV(1.f, 0.f);
+			}
+			else
+			{
+				uvMin = CUV(0.f, 0.f);
+				uvMax = CUV(1.f, 1.f);
+			}
+
+			_Material.getObjectPtr()->setTexture(0, tex);
+			vr.drawCustom(sx0, sy0, sw, sh, uvMin, uvMax, col, _Material);
+		}
+	}
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::drawPlayerMarker(CViewRenderer &vr, double centerX, double centerY, float pxPerMeter)
+{
+	CEntityCL *user = EntitiesMngr.entity(0);
+	if (user == nullptr)
+		return;
+
+	const CVectorD &pos = user->pos();
+	const float sx = (float)(_XReal + (pos.x - centerX) * pxPerMeter + _WReal * 0.5);
+	const float sy = (float)(_YReal + (pos.y - centerY) * pxPerMeter + _HReal * 0.5);
+
+	CRGBA gcol = CWidgetManager::getInstance()->getGlobalColorForContent();
+	CRGBA outer = _PlayerColor;
+	outer.A = (uint8)(((sint32)outer.A * ((sint32)gcol.A + 1)) >> 8);
+	CRGBA inner = CRGBA(0, 0, 0, outer.A);
+
+	// Dark core over the player color: visible on any terrain. Both quads are
+	// clamped to the group rect (drawFilledQuad does not clip).
+	float x = sx - PlayerMarkerOuter;
+	float y = sy - PlayerMarkerOuter;
+	float w = PlayerMarkerOuter * 2.f;
+	float h = PlayerMarkerOuter * 2.f;
+	if (clipQuadToGroup(*this, x, y, w, h))
+		vr.drawFilledQuad((sint32)x, (sint32)y, (sint32)w, (sint32)h, outer);
+	x = sx - PlayerMarkerInner;
+	y = sy - PlayerMarkerInner;
+	w = PlayerMarkerInner * 2.f;
+	h = PlayerMarkerInner * 2.f;
+	if (clipQuadToGroup(*this, x, y, w, h))
+		vr.drawFilledQuad((sint32)x, (sint32)y, (sint32)w, (sint32)h, inner);
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::drawEntityDots(CViewRenderer &vr, double centerX, double centerY, float pxPerMeter)
+{
+	CRGBA gcol = CWidgetManager::getInstance()->getGlobalColorForContent();
+
+	for (sint32 i = 1; i < 256; ++i)
+	{
+		CEntityCL *entity = EntitiesMngr.entity(i);
+		if (entity == nullptr || !entity->getDisplayInRadar())
+			continue;
+
+		const CVectorD &pos = entity->pos();
+		const float sx = (float)(_XReal + (pos.x - centerX) * pxPerMeter + _WReal * 0.5);
+		const float sy = (float)(_YReal + (pos.y - centerY) * pxPerMeter + _HReal * 0.5);
+
+		CRGBA col = entity->getColor();
+		col.A = (uint8)(((sint32)col.A * ((sint32)gcol.A + 1)) >> 8);
+
+		float x = sx - EntityDotSize * 0.5f;
+		float y = sy - EntityDotSize * 0.5f;
+		float w = EntityDotSize;
+		float h = EntityDotSize;
+		if (clipQuadToGroup(*this, x, y, w, h))
+			vr.drawFilledQuad((sint32)x, (sint32)y, (sint32)w, (sint32)h, col);
+	}
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::draw()
+{
+	// Hidden in legacy sessions: no dyn tile store exists there. Checked
+	// before anything else, including the clip setup.
+	extern bool IsInDynWorldSession;
+	if (!IsInDynWorldSession)
+		return;
+	if (!_Active)
+		return;
+
+	CViewRenderer &vr = *CViewRenderer::getInstance();
+	if (vr.isMinimized())
+		return;
+	if (_WReal <= 0 || _HReal <= 0 || _ViewMeters <= 0.f)
+		return;
+
+	// Browsing loads many tiles at once: raise the resident budget while the
+	// view is displayed (restored by setActive(false)/the destructor).
+	dynMinimapCapture().setResidentBudget(ActiveResidentBudget);
+
+	sint32 oldSciX, oldSciY, oldSciW, oldSciH;
+	makeNewClip(oldSciX, oldSciY, oldSciW, oldSciH);
+
+	_LoadsThisFrame = 0;
+	if (!_FollowPlayer)
+	{
+		dynMinimapCapture().getStoredTiles(_StoredTiles);
+		clampPanCenter();
+	}
+
+	double centerX, centerY;
+	getCenter(centerX, centerY);
+	const float pxPerMeter = (float)_WReal / _ViewMeters;
+
+	drawBackground(vr);
+	drawTiles(vr, centerX, centerY, pxPerMeter);
+	drawPlayerMarker(vr, centerX, centerY, pxPerMeter);
+	drawEntityDots(vr, centerX, centerY, pxPerMeter);
+
+	restoreClip(oldSciX, oldSciY, oldSciW, oldSciH);
+}
+
+// ***************************************************************************
+
+bool CGroupDynMinimap::handleEvent(const NLGUI::CEventDescriptor &event)
+{
+	// Inert in legacy sessions.
+	extern bool IsInDynWorldSession;
+	if (!IsInDynWorldSession)
+		return false;
+	if (!_Active)
+		return false;
+	if (!_Browsable || event.getType() != NLGUI::CEventDescriptor::mouse)
+		return CInterfaceGroup::handleEvent(event);
+
+	const NLGUI::CEventDescriptorMouse &eventDesc = (const NLGUI::CEventDescriptorMouse &)event;
+
+	if (eventDesc.getEventTypeExtended() == NLGUI::CEventDescriptorMouse::mouseleftdown)
+	{
+		if (!isIn(eventDesc.getX(), eventDesc.getY()))
+			return CInterfaceGroup::handleEvent(event);
+		CWidgetManager::getInstance()->setCapturePointerLeft(this);
+		_Panning = true;
+		_StartXForPanning = eventDesc.getX();
+		_StartYForPanning = eventDesc.getY();
+		getCenter(_StartCenterX, _StartCenterY);
+		return true;
+	}
+
+	if (eventDesc.getEventTypeExtended() == NLGUI::CEventDescriptorMouse::mouseleftup)
+	{
+		if (CWidgetManager::getInstance()->getCapturePointerLeft() != this)
+			return false;
+		_Panning = false;
+		return true;
+	}
+
+	if (eventDesc.getEventTypeExtended() == NLGUI::CEventDescriptorMouse::mousemove)
+	{
+		if (CWidgetManager::getInstance()->getCapturePointerLeft() != this || !_Panning)
+			return CInterfaceGroup::handleEvent(event);
+		if (_WReal <= 0 || _ViewMeters <= 0.f)
+			return true;
+		const float pxPerMeter = (float)_WReal / _ViewMeters;
+		// The world point grabbed at the pan start follows the cursor: with
+		// world +Y = screen up, a cursor step maps 1:1 to the opposite center
+		// step in meters.
+		_PanCenterX = _StartCenterX + (double)(_StartXForPanning - eventDesc.getX()) / pxPerMeter;
+		_PanCenterY = _StartCenterY + (double)(_StartYForPanning - eventDesc.getY()) / pxPerMeter;
+		_FollowPlayer = false;
+		return true;
+	}
+
+	if (eventDesc.getEventTypeExtended() == NLGUI::CEventDescriptorMouse::mousewheel && !_Panning)
+	{
+		if (!isIn(eventDesc.getX(), eventDesc.getY()))
+			return CInterfaceGroup::handleEvent(event);
+		sint32 wheel = eventDesc.getWheel();
+		float newViewMeters = _ViewMeters;
+		while (wheel != 0)
+		{
+			if (wheel < 0)
+			{
+				newViewMeters *= 1.3f;
+				if (newViewMeters > _MaxViewMeters)
+				{
+					newViewMeters = _MaxViewMeters;
+					break;
+				}
+				++wheel;
+			}
+			else
+			{
+				newViewMeters *= 0.7f;
+				if (newViewMeters < _MinViewMeters)
+				{
+					newViewMeters = _MinViewMeters;
+					break;
+				}
+				--wheel;
+			}
+		}
+		if (newViewMeters != _ViewMeters && newViewMeters > 0.f)
+		{
+			if (!_FollowPlayer)
+			{
+				// Keep the world point under the cursor fixed while zooming.
+				const float pxPerMeterOld = (float)_WReal / _ViewMeters;
+				const float pxPerMeterNew = (float)_WReal / newViewMeters;
+				const double anchorX = eventDesc.getX() - (_XReal + _WReal * 0.5);
+				const double anchorY = eventDesc.getY() - (_YReal + _HReal * 0.5);
+				const double worldX = _PanCenterX + anchorX / pxPerMeterOld;
+				const double worldY = _PanCenterY + anchorY / pxPerMeterOld;
+				_PanCenterX = worldX - anchorX / pxPerMeterNew;
+				_PanCenterY = worldY - anchorY / pxPerMeterNew;
+			}
+			_ViewMeters = newViewMeters;
+		}
+		return true;
+	}
+
+	return CInterfaceGroup::handleEvent(event);
+}
+
+// ***************************************************************************

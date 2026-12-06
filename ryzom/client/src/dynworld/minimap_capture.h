@@ -48,7 +48,7 @@ class CMinimapStoreWriteCommand;
  * The map is built by exploration: each tile the player visits (or whose
  * terrain meshes are (re)generated) is rendered once into its own texture,
  * keyed by its integer position in a fixed world grid (256 m, 512 px = 2
- * px/m, see docs/DYNWORLD_MINIMAP_PLAN.md D3/D6). Tiles never move and are
+ * px/m, see docs/DynMinimap.md). Tiles never move and are
  * never re-centered, so the store accumulates into a persistent map of the
  * explored world instead of a snapshot of the surroundings.
  *
@@ -124,6 +124,8 @@ public:
 	/// Number of known tiles (on disk or resident) and number still queued.
 	uint getStoredTileCount() const { return (uint)_Tiles.size(); }
 	uint getQueuedTileCount() const;
+	/// Tiles waiting for their regen cooldown to expire (trailing-edge marks).
+	uint getPendingRegenCount() const { return (uint)_PendingRegen.size(); }
 	/// Number of tiles currently holding a GPU texture.
 	uint getResidentTileCount() const;
 	/// Wait (main thread) for the queued tile writes to reach the disk, so a
@@ -133,9 +135,31 @@ public:
 	/// Texture of a resident tile, or null (used by the map view; the texture is
 	/// a driver render target, not a CViewRenderer file texture).
 	NL3D::ITexture* getTileTexture(sint32 tx, sint32 ty) const;
+	/// Refresh a resident tile's last-use stamp (the map view calls it for the
+	/// tiles it draws, so the LRU reaper evicts others first). No-op when the
+	/// tile is not resident.
+	void touchTile(sint32 tx, sint32 ty);
 	/// Texture of a stored tile, loading it from the on-disk store when it was
-	/// evicted. Null when the tile was never captured.
+	/// evicted. Null when the tile was never captured. Touches the tile's
+	/// last-use stamp, so calling it every frame for the visible tiles keeps
+	/// them resident.
 	NL3D::ITexture* ensureTileLoaded(NL3D::IDriver& driver, sint32 tx, sint32 ty);
+	/// Same, using the driver remembered by the last pump() (null before the
+	/// first capture). Lets the map view load tiles without driver plumbing.
+	NL3D::ITexture* ensureTileLoaded(sint32 tx, sint32 ty);
+	/// Keys of every stored tile whose image is usable by a map view (captured
+	/// and not blank; a blank tile has no image on disk yet).
+	void getStoredTiles(std::vector<std::pair<sint32, sint32> >& dest) const;
+	/// True when \a tx/\a ty is stored with a usable image (see getStoredTiles).
+	bool isTileStored(sint32 tx, sint32 ty) const;
+	/// True when the resident texture of \a tx/\a ty is a render target (GL
+	/// bottom-up, south at V=0: the map view must flip V). False for a tile
+	/// loaded from the store (upright image, north at V=0).
+	bool isTileRenderTarget(sint32 tx, sint32 ty) const;
+	/// Resident texture budget (see trimResidentTiles). The map view raises it
+	/// while it is displayed; hard-capped so a stuck UI cannot exhaust memory.
+	void setResidentBudget(uint budget);
+	uint getResidentBudget() const { return _ResidentBudget; }
 	/// Directory of the on-disk tile store (created on first use; empty until
 	/// the shard is known). One PNG per tile, named `<tx>_<ty>.png`.
 	const std::string& getStoreDir() const;
@@ -198,8 +222,10 @@ private:
 	/// → exploration fill, anything else → throttled background regen).
 	static EQueueClass classOfReason(const std::string& reason);
 	/// Queue a tile in \a cls unless it is already queued (or, for a background
-	/// regen, unless its image is fresh enough).
-	void enqueue(TTileKey key, const char* reason, EQueueClass cls);
+	/// regen, unless its image is fresh enough). \a ignoreCooldown bypasses
+	/// that freshness check (used when a capture was deferred, so the retry
+	/// is not dropped while its image is young).
+	void enqueue(TTileKey key, const char* reason, EQueueClass cls, bool ignoreCooldown = false);
 	void dequeue(TTileKey key);
 
 	/// (Re)allocate the tile texture on first use, or when the tile was
@@ -216,6 +242,13 @@ private:
 	/// Read a tile image from the store into \a bitmap (upright). False when
 	/// the tile has no file or the file cannot be decoded.
 	bool loadTileBitmap(TTileKey key, NLMISC::CBitmap& bitmap) const;
+	/// Composite \a image over the stored image of \a key: a pixel the new
+	/// pass left as neutral background keeps the stored pixel, so a capture
+	/// that lost mesh coverage (the player moved away, a lod transition is
+	/// still generating) can never punch a hole into an existing map. New
+	/// content always wins. Returns true when at least one stored pixel was
+	/// kept (the caller must refresh the resident texture from the composite).
+	bool compositeOverStored(TTileKey key, NLMISC::CBitmap& image) const;
 
 	/// Hand one tile image to the dyn world worker pool. The capture only pays
 	/// the read-back: PNG encoding is ~100 ms and must not block the frame.
@@ -243,6 +276,10 @@ private:
 	/// demand.
 	void trimResidentTiles();
 
+	/// Driver of the last pump() (the render thread's driver); used by the
+	/// driverless ensureTileLoaded() overload.
+	NL3D::IDriver *_RenderDriver;
+
 	std::map<TTileKey, STile> _Tiles;
 	/// Pending captures, one queue per class (see EQueueClass); `pump()` drains
 	/// the most important class first.
@@ -250,6 +287,16 @@ private:
 	/// Queued keys (prevents duplicates) and why each was queued.
 	std::set<TTileKey> _Queued;
 	std::map<TTileKey, std::string> _QueueReasons;
+	/// When a capture was first deferred by the transition gate (see
+	/// captureTile). A transition that never completes must not block a tile
+	/// forever: past MaxCaptureDeferMs the capture runs anyway.
+	std::map<TTileKey, sint64> _DeferStartTimes;
+	/// Trailing-edge regen: regen marks dropped by the enqueue cooldown are
+	/// re-armed here (key -> earliest eligible time) instead of being lost, so
+	/// meshes generated shortly after a tile's capture still refresh it (a
+	/// spawn in an ungenerated area otherwise freezes the tile at its first,
+	/// partial image until something else re-marks it).
+	std::map<TTileKey, sint64> _PendingRegen;
 
 	/// On-disk store location (lazy: depends on the shard id) and whether the
 	/// files already there have been listed.
@@ -285,6 +332,11 @@ private:
 	sint32 _LastRevealX;
 	sint32 _LastRevealY;
 	uint _RevealRadius;
+	/// Player tile as of the last pump(): regen marks on it bypass the regen
+	/// cooldown (the terrain under the player must not wait 10 s behind the
+	/// trailing regen while travelling).
+	TTileKey _PlayerTile;
+	bool _HavePlayerTile;
 	uint _ResidentBudget;
 
 	std::string _LastCaptureReason;

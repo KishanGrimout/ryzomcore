@@ -74,7 +74,8 @@ static const sint32 MinimapMaxDirtyTilesPerAxis = 16;
 // captured over and over until the store-write queue saturated and every
 // capture fell back to an inline write. Voxel edits reach the map through the
 // same path (an edit regenerates the sector mesh), so this is also the worst
-// edit-to-map delay - the map is explicitly allowed to lag (§1 D-freshness).
+// edit-to-map delay - the map is explicitly allowed to lag (freshness rule
+// in docs/DynMinimap.md).
 static const uint RegenCooldownMs = 10000;
 
 // Store layout version. Bumping it (or changing the tile size/density) points
@@ -153,7 +154,10 @@ CDynMinimapCapture::CDynMinimapCapture()
 	, _LastRevealX(0)
 	, _LastRevealY(0)
 	, _RevealRadius(1)
+	, _PlayerTile(0, 0)
+	, _HavePlayerTile(false)
 	, _ResidentBudget(16)
+	, _RenderDriver(nullptr)
 	, _StoreScanned(false)
 	, _EvictedCount(0)
 	, _StoreGeneration(0)
@@ -194,7 +198,7 @@ CDynMinimapCapture::EQueueClass CDynMinimapCapture::classOfReason(const std::str
 	return QueueRegen;
 }
 
-void CDynMinimapCapture::enqueue(TTileKey key, const char* reason, EQueueClass cls)
+void CDynMinimapCapture::enqueue(TTileKey key, const char* reason, EQueueClass cls, bool ignoreCooldown)
 {
 	if (!_Queued.insert(key).second)
 		return;
@@ -202,13 +206,33 @@ void CDynMinimapCapture::enqueue(TTileKey key, const char* reason, EQueueClass c
 	// Background regen only: a tile whose image is young enough is not
 	// refreshed again yet (see RegenCooldownMs). Edits and reveals always
 	// queue: an edit must reach the map, and a reveal of a missing/blank tile
-	// is by definition not a fresh image.
-	if (cls == QueueRegen)
+	// is by definition not a fresh image. The mark is NOT lost: it is
+	// re-armed in _PendingRegen (trailing edge), so pump() re-enqueues the
+	// tile once its cooldown has expired. Dropping it instead would freeze a
+	// tile captured early in a generation burst (spawn in an ungenerated
+	// area) at its partial image: every later mesh marks it dirty within the
+	// cooldown window, and nothing re-marks it once generation settles.
+	// Exception: the tile under the player uses a much shorter refresh
+	// interval (PlayerTileRefreshMs) — a traveller must not stare at a
+	// blank/partial tile for the full cooldown while the terrain below them
+	// is already generated. The queue dedupe + debounce still cap the rate.
+	static const sint64 PlayerTileRefreshMs = 2000;
+	if (!ignoreCooldown && cls == QueueRegen)
 	{
+		const bool playerTileFastPath = _HavePlayerTile && key == _PlayerTile;
 		std::map<TTileKey, STile>::const_iterator it = _Tiles.find(key);
 		if (it != _Tiles.end() && it->second.Captured && !it->second.Blank
-			&& CTime::getLocalTime() - it->second.LastCapture < (sint64)RegenCooldownMs)
+			&& CTime::getLocalTime() - it->second.LastCapture
+				< (playerTileFastPath ? PlayerTileRefreshMs : (sint64)RegenCooldownMs))
 		{
+			const sint64 eligible = playerTileFastPath
+				? CTime::getLocalTime() + PlayerTileRefreshMs
+				: it->second.LastCapture + (sint64)RegenCooldownMs;
+			std::map<TTileKey, sint64>::iterator pendingIt = _PendingRegen.find(key);
+			if (pendingIt == _PendingRegen.end())
+				_PendingRegen.insert(std::make_pair(key, eligible));
+			else if (eligible < pendingIt->second)
+				pendingIt->second = eligible;
 			_Queued.erase(key);
 			return;
 		}
@@ -300,6 +324,8 @@ void CDynMinimapCapture::invalidateAll()
 		_Queues[cls].clear();
 	_Queued.clear();
 	_QueueReasons.clear();
+	_DeferStartTimes.clear();
+	_PendingRegen.clear();
 	_HaveReveal = false;
 	_LastTexture = nullptr;
 	_LastCaptureTime = 0;
@@ -398,6 +424,93 @@ bool CDynMinimapCapture::loadTileBitmap(TTileKey key, CBitmap& bitmap) const
 	if (bitmap.getPixelFormat() != CBitmap::RGBA)
 		bitmap.convertToType(CBitmap::RGBA);
 	return true;
+}
+
+/// The neutral background the capture pass clears with (opaque). Terrain
+/// pixels never match it in practice, so it marks "no mesh rendered here".
+static const uint8 MinimapBackgroundPixel[4] = { 26, 26, 30, 255 };
+
+static bool isMinimapBackgroundPixel(const uint8 *px)
+{
+	return px[0] == MinimapBackgroundPixel[0]
+		&& px[1] == MinimapBackgroundPixel[1]
+		&& px[2] == MinimapBackgroundPixel[2]
+		&& px[3] == MinimapBackgroundPixel[3];
+}
+
+/// Cheap scan that lets a full-coverage capture skip decoding the stored
+/// image (no background pixel: nothing to composite over).
+static bool hasMinimapBackgroundPixel(const CBitmap& bitmap)
+{
+	const uint8 *px = bitmap.getPixels().getPtr();
+	const uint count = bitmap.getWidth() * bitmap.getHeight();
+	for (uint i = 0; i < count; ++i, px += 4)
+	{
+		if (isMinimapBackgroundPixel(px))
+			return true;
+	}
+	return false;
+}
+
+/// A store-loaded image texture: plain RGBA CTextureMem, clamp/linear. Used
+/// both by ensureTileLoaded and by captures that must replace their render
+/// target with a composited image.
+static ITexture* makeStoreImageTexture(IDriver& driver, const CBitmap& bitmap)
+{
+	const uint32 byteCount = (uint32)bitmap.getWidth() * bitmap.getHeight() * 4;
+	uint8 *pixels = new uint8[byteCount];
+	memcpy(pixels, bitmap.getPixels().getPtr(), byteCount);
+	CTextureMem *tex = new CTextureMem(pixels, byteCount, true, false,
+		(uint)bitmap.getWidth(), (uint)bitmap.getHeight(), CBitmap::RGBA);
+	tex->setFilterMode(ITexture::Linear, ITexture::LinearMipMapOff);
+	tex->setWrapS(ITexture::Clamp);
+	tex->setWrapT(ITexture::Clamp);
+	driver.setupTexture(*tex);
+	return tex;
+}
+
+bool CDynMinimapCapture::compositeOverStored(TTileKey key, CBitmap& image) const
+{
+	CBitmap old;
+	if (!loadTileBitmap(key, old))
+	{
+		nlwarning("DYNMINI: composite tile (%d, %d): no stored image to fill from",
+			key.first, key.second);
+		return false;
+	}
+	if (old.getWidth() != image.getWidth() || old.getHeight() != image.getHeight())
+	{
+		nlwarning("DYNMINI: composite tile (%d, %d): stored image %ux%u != pass %ux%u",
+			key.first, key.second, old.getWidth(), old.getHeight(),
+			image.getWidth(), image.getHeight());
+		return false;
+	}
+
+	uint8 *dst = image.getPixels().getPtr();
+	const uint8 *src = old.getPixels().getPtr();
+	const uint count = image.getWidth() * image.getHeight();
+	bool keptStoredPixel = false;
+	uint passBackground = 0;
+	uint filled = 0;
+	for (uint i = 0; i < count; ++i, dst += 4, src += 4)
+	{
+		// New content wins; the stored pixel only survives where the new
+		// pass rendered the neutral background (no resident mesh there).
+		if (isMinimapBackgroundPixel(dst))
+		{
+			++passBackground;
+			if (!isMinimapBackgroundPixel(src))
+			{
+				memcpy(dst, src, 4);
+				keptStoredPixel = true;
+				++filled;
+			}
+		}
+	}
+	nlinfo("DYNMINI: composite tile (%d, %d): pass background %u px (%.1f%%), filled %u from store",
+		key.first, key.second, passBackground,
+		100.0 * passBackground / count, filled);
+	return keptStoredPixel;
 }
 
 void CDynMinimapCapture::writeTileToStore(TTileKey key, CBitmap& bitmap, uint generation) const
@@ -604,6 +717,13 @@ NL3D::ITexture* CDynMinimapCapture::getTileTexture(sint32 tx, sint32 ty) const
 	return it->second.Texture;
 }
 
+void CDynMinimapCapture::touchTile(sint32 tx, sint32 ty)
+{
+	std::map<TTileKey, STile>::iterator it = _Tiles.find(TTileKey(tx, ty));
+	if (it != _Tiles.end() && it->second.Texture.getPtr() != nullptr)
+		it->second.LastUse = CTime::getLocalTime();
+}
+
 uint CDynMinimapCapture::getResidentTileCount() const
 {
 	uint count = 0;
@@ -623,34 +743,68 @@ uint CDynMinimapCapture::getQueuedTileCount() const
 	return count;
 }
 
+void CDynMinimapCapture::getStoredTiles(std::vector<std::pair<sint32, sint32> >& dest) const
+{
+	dest.clear();
+	dest.reserve(_Tiles.size());
+	for (std::map<TTileKey, STile>::const_iterator it = _Tiles.begin(); it != _Tiles.end(); ++it)
+	{
+		if (it->second.Captured && !it->second.Blank)
+			dest.push_back(it->first);
+	}
+}
+
+bool CDynMinimapCapture::isTileStored(sint32 tx, sint32 ty) const
+{
+	std::map<TTileKey, STile>::const_iterator it = _Tiles.find(TTileKey(tx, ty));
+	return it != _Tiles.end() && it->second.Captured && !it->second.Blank;
+}
+
+bool CDynMinimapCapture::isTileRenderTarget(sint32 tx, sint32 ty) const
+{
+	std::map<TTileKey, STile>::const_iterator it = _Tiles.find(TTileKey(tx, ty));
+	return it != _Tiles.end() && it->second.RenderTarget;
+}
+
+void CDynMinimapCapture::setResidentBudget(uint budget)
+{
+	// Cap so a misbehaving UI cannot push the resident set past ~128 MiB
+	// (128 tiles x 512x512x4 bytes).
+	static const uint MaxResidentBudget = 128;
+	_ResidentBudget = std::max(1u, std::min(budget, MaxResidentBudget));
+	trimResidentTiles();
+}
+
 NL3D::ITexture* CDynMinimapCapture::ensureTileLoaded(IDriver& driver, sint32 tx, sint32 ty)
 {
 	std::map<TTileKey, STile>::iterator it = _Tiles.find(TTileKey(tx, ty));
 	if (it == _Tiles.end())
 		return nullptr;
 	if (it->second.Texture.getPtr() != nullptr)
+	{
+		// Touching the last-use stamp on every visit keeps the tiles the map
+		// view is drawing ahead of the LRU reaper.
+		it->second.LastUse = CTime::getLocalTime();
 		return it->second.Texture;
+	}
 
 	CBitmap bitmap;
 	if (!loadTileBitmap(it->first, bitmap))
 		return nullptr;
 
 	// CTextureMem takes ownership of the pixel buffer (isFile = false).
-	const uint32 byteCount = (uint32)bitmap.getWidth() * bitmap.getHeight() * 4;
-	uint8 *pixels = new uint8[byteCount];
-	memcpy(pixels, bitmap.getPixels().getPtr(), byteCount);
-	CTextureMem *tex = new CTextureMem(pixels, byteCount, true, false,
-		(uint)bitmap.getWidth(), (uint)bitmap.getHeight(), CBitmap::RGBA);
-	tex->setFilterMode(ITexture::Linear, ITexture::LinearMipMapOff);
-	tex->setWrapS(ITexture::Clamp);
-	tex->setWrapT(ITexture::Clamp);
-	driver.setupTexture(*tex);
-
-	it->second.Texture = tex;
+	it->second.Texture = makeStoreImageTexture(driver, bitmap);
 	it->second.RenderTarget = false;
 	it->second.LastUse = CTime::getLocalTime();
 	trimResidentTiles();
 	return it->second.Texture;
+}
+
+NL3D::ITexture* CDynMinimapCapture::ensureTileLoaded(sint32 tx, sint32 ty)
+{
+	if (_RenderDriver == nullptr)
+		return nullptr;
+	return ensureTileLoaded(*_RenderDriver, tx, ty);
 }
 
 void CDynMinimapCapture::ensureTileTexture(IDriver& driver, TTileKey key, STile& tile)
@@ -873,6 +1027,42 @@ void CDynMinimapCapture::dumpMontage(const std::string& fileName)
 bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, TTileKey key,
 	const std::string& reason, const std::string& dumpFileName)
 {
+	const CVector center = tileCenter(key);
+
+	// A capture must not run while a sector transition overlaps the tile: the
+	// next mesh is already in the region list (for a same-lod swap it replaced
+	// the previous entry) but its displayFactor is < 1, which renderTopDown
+	// skips, so the pass would bake a hole into the image and into the store.
+	// Stay queued instead (bypassing the regen cooldown, or the retry would be
+	// dropped while its image is fresh): the capture runs once every
+	// overlapping mesh is fully displayed, and the completed transition marks
+	// the tile dirty again anyway. Forced captures ("command") run regardless:
+	// the debug command asked for that tile explicitly.
+	// Fail-safe: a transition that never completes (its sectors left the
+	// generation radius before all their meshes were generated, so isReady()
+	// never becomes true) would block the tile forever. Past
+	// MaxCaptureDeferMs the capture runs anyway: the composite keeps the
+	// stored image of a tile that has one, and the completed transition (if
+	// it ever comes) marks the tile dirty for a clean refresh.
+	static const uint MaxCaptureDeferMs = 10000;
+	if (reason != "command")
+	{
+		std::map<TTileKey, sint64>::iterator deferIt = _DeferStartTimes.find(key);
+		const sint64 now = CTime::getLocalTime();
+		if (landscape.hasTransitioningMesh(center, TileMeters))
+		{
+			if (deferIt == _DeferStartTimes.end())
+				deferIt = _DeferStartTimes.insert(std::make_pair(key, now)).first;
+			if (now - deferIt->second < (sint64)MaxCaptureDeferMs)
+			{
+				enqueue(key, reason.c_str(), classOfReason(reason), true);
+				return false;
+			}
+		}
+		if (deferIt != _DeferStartTimes.end())
+			_DeferStartTimes.erase(deferIt);
+	}
+
 	STile& tile = _Tiles[key];
 	ensureTileTexture(driver, key, tile);
 	if (tile.Texture.getPtr() == nullptr)
@@ -881,7 +1071,9 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 		return false;
 	}
 
-	const CVector center = tileCenter(key);
+	// State before the pass: a blank result must not clobber an image the
+	// tile already has in the store.
+	const bool hadImage = tile.Captured && !tile.Blank;
 
 	// Save the driver state the pass is about to change. The view matrix is
 	// restored through setupViewMatrixEx() with the camera position carried by
@@ -899,6 +1091,11 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 	const sint64 startMs = CTime::getLocalTime();
 	bool rendered = false;
 	bool haveImage = false;
+	// True when the pass lost mesh coverage and the stored image filled the
+	// gaps: the render target then holds a degraded image and must be
+	// replaced by the composite (deferred to after the render-target restore).
+	CBitmap image;
+	bool lostCoverage = false;
 	if (driver.setRenderTarget(tile.Texture, 0, 0, TilePixels, TilePixels))
 	{
 		CViewport fullViewport;
@@ -923,12 +1120,32 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 
 		// Read the tile back once: it is both the persistent image and the
 		// optional debug dump.
-		CBitmap image;
 		haveImage = readBackTile(driver, image);
 		if (!haveImage)
 			nlwarning("DYNMINI: read-back failed for tile (%d, %d)", key.first, key.second);
 		else if (_LastMeshCount > 0)
 		{
+			// Never punch holes into an existing map: composite the pass over
+			// the stored image so a pixel with no resident mesh keeps the
+			// previously captured terrain (the player moved away and the far
+			// corner left every lod generation radius, a transition is still
+			// generating its coarser replacement, ...). New content always
+			// wins. Only a capture that actually lost coverage pays the store
+			// decode and the resident-texture replacement.
+			if (hadImage)
+			{
+				if (hasMinimapBackgroundPixel(image))
+					lostCoverage = compositeOverStored(key, image);
+			}
+			else if (hasMinimapBackgroundPixel(image))
+			{
+				// No stored image to fill from: the background pixels of
+				// this pass are baked as-is. Diagnostic for the "holes at
+				// the lod ring" reports: this is the only path that can
+				// bake a hole into a tile with content.
+				nlinfo("DYNMINI: pass lost coverage and tile (%d, %d) has no stored image: %u meshes only, holes kept",
+					key.first, key.second, _LastMeshCount);
+			}
 			// Blank passes are not stored: they carry no terrain and would
 			// hide a valid image from a previous session. The tile stays
 			// queued for a retry when its meshes arrive. The encode/write runs
@@ -961,10 +1178,40 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 		return false;
 	}
 
+	if (lostCoverage)
+	{
+		// The composite (stored pixels + this pass) already replaced the
+		// degraded render-target image in the store: swap the resident
+		// texture to the composite so the map view draws it immediately,
+		// without waiting for an eviction/reload cycle. Same texture kind as
+		// ensureTileLoaded, so the view's orientation handling is unchanged.
+		tile.Texture = makeStoreImageTexture(driver, image);
+		tile.RenderTarget = false;
+	}
+
 	tile.Captured = true;
-	tile.Blank = (_LastMeshCount == 0);
+	_DeferStartTimes.erase(key);
+	if (_LastMeshCount == 0 && hadImage)
+	{
+		// The tile's meshes are not resident right now (paging, lod
+		// transition timing), but it already has an image in the store: keep
+		// that image instead of blanking the tile out of the map view. The
+		// render target now holds the neutral background, so release it and
+		// let the view reload the store image; a later mesh generation marks
+		// the tile dirty again for a real refresh.
+		tile.Texture = nullptr;
+		tile.RenderTarget = false;
+		tile.Blank = false;
+	}
+	else
+	{
+		tile.Blank = (_LastMeshCount == 0);
+	}
 	tile.LastUse = CTime::getLocalTime();
 	tile.LastCapture = CTime::getLocalTime();
+	// The tile just got a fresh image covering every mesh resident at this
+	// moment: the trailing marks parked while its cooldown ran are satisfied.
+	_PendingRegen.erase(key);
 
 	_LastCaptureMs = double(CTime::getLocalTime() - startMs);
 	_LastTileX = key.first;
@@ -985,6 +1232,10 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 
 void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const CVector& center)
 {
+	// Remember the render driver for the driverless ensureTileLoaded() used by
+	// the map view.
+	_RenderDriver = &driver;
+
 	// Reap the tile writes the dyn world worker pool finished since last frame.
 	pollStoreWrites();
 
@@ -996,6 +1247,18 @@ void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const C
 
 	if (_Auto)
 		revealAround(center);
+
+	// Track the player tile for the enqueue fast path: regen marks on it
+	// skip the cooldown, so terrain generated under the traveller shows up
+	// within the debounce window instead of the full regen cooldown.
+	{
+		const TTileKey centerTile = playerTile(center);
+		if (!_HavePlayerTile || !(centerTile == _PlayerTile))
+		{
+			_PlayerTile = centerTile;
+			_HavePlayerTile = true;
+		}
+	}
 
 	// Debug montage of everything stored: run before the capture work so it
 	// reflects the current store even when no tile is queued.
@@ -1019,6 +1282,28 @@ void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const C
 		_DumpFileName.clear();
 		captureTile(driver, landscape, key, "command", dump);
 		return;
+	}
+
+	// Trailing-edge regen: re-enqueue the tiles whose cooldown expired while
+	// their late dirty marks were parked in _PendingRegen. enqueue() re-arms
+	// any mark that is still too fresh (a capture may have run in between).
+	if (!_PendingRegen.empty())
+	{
+		const sint64 now = CTime::getLocalTime();
+		std::map<TTileKey, sint64>::iterator it = _PendingRegen.begin();
+		while (it != _PendingRegen.end())
+		{
+			if (now >= it->second)
+			{
+				const TTileKey key = it->first;
+				it = _PendingRegen.erase(it);
+				enqueue(key, "regen", QueueRegen, false);
+			}
+			else
+			{
+				++it;
+			}
+		}
 	}
 
 	if (getQueuedTileCount() == 0)
@@ -1064,8 +1349,12 @@ void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const C
 			_QueueReasons.erase(reasonIt);
 		}
 
+		// A deferred capture (transition gate) must not consume the batch: it
+		// was re-queued at the back, so the next tile of this or a more
+		// important class still runs. A hard failure also just rotates the
+		// queue (both cases retry on a later window).
 		if (!captureTile(driver, landscape, key, reason, std::string()))
-			break;
+			continue;
 		if (cls == QueueRegen)
 			break;
 	}
@@ -1225,11 +1514,11 @@ NLMISC_COMMAND(dyn_minimap, "Capture/query the dyn terrain map tile store",
 	if (sub == "state")
 	{
 		const CVector &center = capture.getLastCenter();
-		nlinfo("DYNMINI: state: tiles=%u resident=%u queued=%u evicted=%u reveal=%u auto=%d debounce=%u ms forced=%d captures=%u "
+		nlinfo("DYNMINI: state: tiles=%u resident=%u queued=%u pendingRegen=%u evicted=%u reveal=%u auto=%d debounce=%u ms forced=%d captures=%u "
 			"writes=%u pending=%u "
 			"lastReason=%s lastTile=(%d, %d) lastImage=%u px lastMeshes=%u lastMs=%.2f lastCenter=(%.1f, %.1f, %.1f) texture=%p",
 			capture.getStoredTileCount(), capture.getResidentTileCount(), capture.getQueuedTileCount(),
-			capture.getEvictedTileCount(), capture.getRevealRadius(),
+			capture.getPendingRegenCount(), capture.getEvictedTileCount(), capture.getRevealRadius(),
 			(int)capture.isAuto(), capture.getDebounceMs(), (int)capture.isDirty(),
 			capture.getCaptureCount(), capture.getStoreWriteCount(), capture.getPendingStoreWrites(),
 			capture.getLastCaptureReason().c_str(),

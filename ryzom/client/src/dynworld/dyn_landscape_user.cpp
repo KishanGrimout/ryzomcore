@@ -1538,6 +1538,13 @@ void CDynLandscapeUser::updateGenerateMeshesCommands()
 			{
 				landscape.m_regionsList[command->m_lod][command->m_sectorId] = command->m_outMesh;
 				m_generatedRegions[command->m_lod].insert(command->m_sectorId);
+
+				// Freshly visible mesh outside any transition (e.g. spawn in
+				// an ungenerated area): refresh the map tiles it covers. The
+				// synchronous generateMeshes() path does the same; without
+				// this mark a spawn-captured tile keeps its first, partial
+				// image until an unrelated transition re-marks it.
+				landscape.markMinimapDirtyForSector(command->m_lod, command->m_sectorId);
 			}
 
 			// Delete and remove command

@@ -105,23 +105,55 @@ built from live dyn meshes, with real exploration accumulation, is new work.
   uses the same texel density and orientation, so tiles abut without
   resampling. Lods: the pass renders all resident meshes overlapping the tile,
   coarse → fine (P0 validated this ordering).
-- **D4 — UI: dynworld-owned view class over the tile store.** New
-  `CViewDynMinimap` (dynworld client file) derives from `CViewBase`:
-  - `draw()`: draws the visible explored tiles as quads in world space with
-    `CViewRenderer::getDriver()` (dynamic textures are not `CTextureId`s), UI
-    render states re-established afterwards.
+- **D4 — UI: dynworld-owned view class over the tile store.** *(As built:
+  `CGroupDynMinimap : CInterfaceGroup` in `dynworld/minimap_view.{h,cpp}`,
+  not a `CViewBase` view and not a `CGroupMap` child — see below.)*
+  - **Why a group, not a view:** plain `CViewBase` elements receive no
+    mouse/wheel events in normal play (CWidgetManager dispatches mouse events
+    to captures (`CCtrlBase`) and to the window under the pointer), so
+    panning/zooming (AC3.2) needs an interface group's `handleEvent`.
+  - **Why not reuse `CGroupMap`:** checked and rejected. Its map imagery path
+    is hardwired to one continent-sheet file texture (`setMap`/`computeUVRect`
+    sample a single `SMap` texture sized by continent bounds) with no hook for
+    per-tile raw `ITexture*`; the `IDeco` system can only add child views,
+    never replace the map imagery; and the pan/zoom state it would be reused
+    for (`_MapMinCorner`, `_Scale`, `_WorldOffset`, `computeOffsets`) is
+    private, so a dynworld child would have to override `draw()` and
+    `handleEvent()` entirely anyway — while inheriting continent-manager,
+    fog-of-war, mission-DB and R2 coupling (`checkCoords`, `setActive`,
+    `handleEvent`) that has no meaning in dyn sessions. A self-contained
+    group costs the same single shared-file registration line.
+  - `draw()`: `makeNewClip`/`restoreClip` around custom drawing; the visible
+    explored tiles are drawn with `CViewRenderer::drawCustom` (one modulate
+    `UMaterial`, raw `ITexture*` bound via `CMaterial::setTexture`), the
+    background with `drawFilledQuad` (not driver-clipped: filled exactly to
+    the group rect) and markers/dots clamped to the group rect manually.
+  - **Orientation:** render-target tiles (`CTextureOffscreen`) are GL
+    bottom-up (south at V=0); store images (`CTextureMem` from PNG, row 0 =
+    north) are upright. `drawCustom` puts `uv0Min.V` at the top of the quad,
+    so the view flips V for render-target tiles only
+    (`CDynMinimapCapture::isTileRenderTarget`).
+  - **Load throttling & budget:** the view never pumps the capture; it loads
+    evicted tiles through `ensureTileLoaded()` (at most 2 synchronous disk
+    loads per frame) and raises the capture's resident budget to 64 while
+    displayed (restored to the 16 default when the group hides or dies; hard
+    cap 128 ≈ 128 MiB in `setResidentBudget`).
   - The view is a **world-space viewport**, not a captured snapshot: it follows
-    the player by default (small HUD minimap), but the same class supports
-    panning and zooming out to browse all explored tiles (full-screen map).
-    Unexplored tiles stay blank/neutral; the player marker and entity dots are
-    drawn on top with the same world transform (reuse the `CViewRadar`
-    spot-draw pattern, clamped to the view edge).
+    the player by default, panning breaks follow, the wheel zooms (anchored on
+    the cursor when not following); unexplored tiles stay blank; the player
+    marker and entity dots (`getDisplayInRadar()`/`getColor()`, the `CViewRadar`
+    pattern) are drawn on top with the same world transform.
+  - Hidden in legacy sessions: `draw`/`handleEvent` early-return on
+    `!IsInDynWorldSession` (no UI variable exists for that flag).
   - Registration in `register_interface_elements.cpp` — **shared-file change
-    #1** (one `registerInterfaceElement`-style line; permanent, justified
-    here, not strippable but minimal).
-  - XML: a new group in `data/gamedev/interfaces_v3/compass.xml` (or a
-    dedicated `minimap.xml` included from the HUD), visibility gated on
-    `IsInDynWorldSession` via the standard UI conditional/link mechanism.
+    #1** (`REGISTER_REFLECTABLE_CLASS(CGroupDynMinimap, CInterfaceGroup)` +
+    `minimap_view.h` include; one line, permanent, justified here,
+    not strippable but minimal). The factory key ("dynminimap") is registered
+    by `NLMISC_REGISTER_OBJECT` in the dynworld TU, force-linked by that line.
+  - XML: a new top-level group `dyn_minimap` in
+    `data/gamedev/interfaces_v3/map.xml` (the map UI home; compass.xml hosts
+    the radar, not the map), self-registered with `<tree node="dyn_minimap">`
+    like the `map`/`respawn_map` windows there.
 - **D5 — Renderer/driver support.** Target the GL3 driver's FBO path
   (already proven by bloom/water env map). No fallback CPU-rasterizer path in
   scope; if a driver lacks RT support the map simply stays empty (log once).
@@ -340,6 +372,25 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
   visible in play: capture one tile per window, or read back through a pixel
   buffer object (async `glReadPixels`) so the GPU stall leaves the frame.
   Measure with `lastMs` in `dyn_minimap state` and the `DYNHITCH` gap lines.
+- **OPEN — detail resolution of stored tiles (2026-12-05):** as the player
+  moves away from an area, the map loses resolution there. Expected mechanism:
+  the tiles are re-captured while the fine LODs have paged out near the old
+  position, so the coarse-LOD pass *overwrites* the finer store content (the
+  composite only protects background pixels — new content always wins, and a
+  coarse mesh covering a previously fine-captured pixel is new content). To
+  look into: (a) confirm with the composite log lines that re-captures at
+  coarser coverage actually rewrite fine pixels; (b) then decide the fix —
+  candidates: never replace a stored pixel with a *coarser* capture (would
+  need a per-tile or per-pixel notion of the capture's finest LOD), keep the
+  best-LOD capture per tile, or re-capture at full detail when the fine LODs
+  page back in.
+- **OPEN — montage output truncation (2026-12-05):** `dyn_minimap montage`
+  output can be truncated. Suspected cause: the montage is composed at a fixed
+  span cap (`maxSpan` 6 tiles per axis in `dumpMontage`) into a single
+  CBitmap / PNG, and large explored areas exceed it (tiles outside the span
+  are dropped, and very large single images may also fail to encode). To look
+  into: make the montage either paginate (several PNGs) or render tiles
+  downsampled, and verify the dump size limits.
 
 ## 8. Progress
 
@@ -519,5 +570,157 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
     -safe writes by log evidence and montage/state inspection; AC2.3 no disk
     I/O at pending=0 while standing still). Remaining for P4: the full
     consolidated doc `docs/DynMinimap.md`.
-- [ ] P3 UI integration (world-space viewport: HUD minimap + pannable/zoomable map)
+- [x] P3 UI integration (world-space viewport: HUD minimap + pannable/zoomable map)
+  — **implemented and live-validated 2026-12-05**
+  - `dynworld/minimap_view.{h,cpp}`: `CGroupDynMinimap` (D4 as built, above).
+    Parses `view_meters`/`min_view_meters`/`max_view_meters`/`follow`/
+    `browsable`/`clamp_margin`/`bg_color`/`player_color`; draws background,
+    visible explored tiles (V-flip for render-target tiles only), player
+    marker (follow center) and entity dots; left-drag pans (breaks follow),
+    wheel zooms (cursor-anchored when not following); all colors modulated by
+    the global UI color like stock elements; clip set up via
+    `makeNewClip`/`restoreClip` and restored, quad cache flushed only through
+    `drawCustom`.
+  - Capture side additions: `getStoredTiles`/`isTileStored`/`isTileRenderTarget`,
+    `setResidentBudget`/`getResidentBudget` (active 64 while the view draws,
+    default 16 restored on hide/destruction, hard cap 128), a driverless
+    `ensureTileLoaded(tx, ty)` overload (uses the driver remembered by
+    `pump()`), and a last-use touch in `ensureTileLoaded` so drawn tiles stay
+    resident.
+  - XML: group `dyn_minimap` added to `map.xml` (not compass.xml — that file
+    hosts the radar) with its own `<tree node="dyn_minimap">`; no
+    hierarchy.xml change. Hidden in legacy sessions by the draw/event gate.
+  - **Live bugfix — tiles vanished at LOD transitions (2026-12-05):** a
+    capture ran while a sector transition overlapped the tile; the next mesh
+    is already in `m_regionsList` (a same-lod swap replaces the previous
+    entry) but `displayFactor < 1`, which `renderTopDown` skips — the pass
+    baked black holes into the tile image *and into the store PNG*
+    (confirmed on `83_-133.png`), and the completed-transition refresh was
+    cooldown-blocked. Also, the view never refreshed the drawn tiles'
+    last-use stamp, so the post-capture LRU trim could evict on-screen
+    tiles. Fixes: `CDynLandscape::hasTransitioningMesh()` + a capture gate
+    in `captureTile` (a transitioning overlap defers the capture, re-queued
+    with the regen cooldown bypassed; forced `command` captures still run),
+    a blank re-capture no longer clobbers a stored image (the render target
+    is released and the view reloads the store PNG), and the view touches
+    every drawn tile (`touchTile`) so the LRU evicts others first. A store
+    PNG already damaged by the old code heals on the next dirty mark over
+    that sector (or `dyn_minimap tile <tx> <ty>`).
+  - **Live bugfix — coverage loss composited (2026-12-05, second pass):**
+    moving away from a tile re-captures it once its far corner has left every
+    lod generation radius (the coarser replacements not generated yet), and
+    the pass rendered background over previously captured terrain — baked
+    into the store PNG as black chunks (seen on `84_-133.png`). The capture
+    math itself is lod-size aware (per-lod `sideSize`/`scale`, world-space
+    AABBs; coverage is equivalent across lods) — the loss is mesh residency,
+    not grid math. Fix: `compositeOverStored` — a capture over an existing
+    stored image keeps the stored pixel wherever the new pass rendered the
+    neutral background (new content always wins); a cheap scan skips the
+    store decode for full-coverage passes; when coverage actually shrank,
+    the resident render target is replaced by the composite (`CTextureMem`,
+    same kind the view loads from the store) so the map draws it at once.
+  - **Live bugfix — capture stall after walking far (2026-12-05, third
+    pass):** the transition gate could defer a tile forever. A sector
+    transition that never becomes `isReady()` (its sectors left the
+    generation radius before all their meshes were generated) stays in
+    `m_transitionsList` holding its next meshes at `displayFactor = 0`, and
+    `abortTransition` is never called — so every tile overlapping such a
+    zombie transition was deferred indefinitely and the map stopped
+    generating around the player. Fixes: the gate is time-capped
+    (`MaxCaptureDeferMs` 10 s per tile, `_DeferStartTimes`; past it the
+    capture runs anyway — the composite protects tiles that already have a
+    store image), deferred captures no longer consume the whole pump batch
+    (`continue` instead of `break`), and the defer stamps are cleared on
+    capture success and `invalidateAll`.
+  - **Live bugfix — spawn tiles frozen at a partial image (2026-12-05,
+    fourth pass):** spawning in an ungenerated location and standing still
+    left the player's tile at its first, tiny image ("dots" where terrain
+    reached the player's height); rotating the camera made the missing
+    chunks pop in at once, below-height terrain included. Root cause: the
+    regen cooldown DROPPED dirty marks instead of deferring them. At spawn
+    the first generated mesh captures the tile immediately (no transitions
+    exist yet, `CRegionMesh::m_displayFactor` defaults to 1), then every
+    later mesh of the generation burst (priority-sorted by distance to the
+    player, so near/fine meshes first, far/below terrain last) marks the
+    tile dirty within the 10 s `RegenCooldownMs` window and the mark was
+    discarded; once generation settles nothing re-marks the tile, so it
+    stays stale until camera rotation moves the `pos + 8 * cameraFront`
+    selection center (`refreshLodSectors`) and generates new sectors.
+    Ortho top-down rendering was never at fault — the capture simply never
+    re-ran. Fix: trailing-edge regen — marks dropped by the cooldown are
+    re-armed in `_PendingRegen` (key -> earliest eligible time) and
+    `pump()` re-enqueues them once due; a capture success clears the
+    tile's pending entry, and `dyn_minimap state` reports the count as
+    `pendingRegen=`.
+  - **Live bugfix — spawn dirty marks never fired at all (2026-12-05,
+    fifth pass):** the trailing-edge fix above had no effect live: the
+    player tile still froze at its first image. `generateMeshes()` — the
+    only non-transition site that calls `markMinimapDirtyForSector` — is
+    dead code (no callers): spawn-time generation runs entirely through
+    `postGenerateMeshesCommands` / `updateGenerateMeshesCommands`, which
+    inserted the completed mesh into `m_regionsList` WITHOUT marking the
+    map dirty. So the spawn capture came from `reveal` alone (early, few
+    meshes generated), and no dirty mark ever fired while the burst
+    completed — the trailing regen had nothing to park. Camera rotation
+    "worked" only because it triggers LOD transitions, whose completion
+    (`extractCompletedTransition`) does mark. Fix: `updateGenerateMeshes
+    Commands` now marks the tiles of a mesh it freshly inserts into
+    `m_regionsList` (the no-transition branch), matching the synchronous
+    path's contract.
+  - **Live tuning — traveller tile latency (2026-12-05, log review):** the
+    pipeline converges (spawn fills in, `client.log` shows the burst of
+    regen captures tracking generation), but while travelling the tile
+    under the player lagged tens of seconds behind: its first capture
+    (reveal, on tile entry) runs before generation reaches the area → 0
+    meshes → blank, and every later generation mark was parked for the
+    full 10 s `RegenCooldownMs` trailing cycle. Fix: the tile under the
+    player (tracked as `_PlayerTile` each `pump()`) refreshes on a short
+    2 s interval (`PlayerTileRefreshMs`) instead of the 10 s cooldown —
+    queue dedupe + debounce still cap the rate; other tiles keep the
+    10 s trailing regen (LOD-transition churn across the vision area must
+    not turn into a capture storm).
+  - **Investigation — holes at the LOD0/LOD1 ring after respawn (2026-12-05,
+    log + store audit):** the user respawned in an already-explored area and
+    saw holes appear around the position. Evidence gathered: the on-disk
+    store was decoded wholesale (background flood-fill per tile) and the
+    neighbourhood of the spawn is full — zero interior holes, the only
+    background is the legitimate edge-of-generated-area bite on far tiles;
+    no `cannot bind` / `read-back failed` / decode warnings in the log;
+    `scanStore` adopted the 45 previous-session tiles before any capture.
+    So the composite IS protecting the store. Remaining suspects: (a) the
+    hole pixels seen live are the partial recapture passes of the respawn
+    rebuild window (region list regenerates from scratch, coarse LODs
+    last), meaning they should be transient — to be confirmed; (b) a pass
+    over a tile with NO stored image bakes its background as-is (only path
+    that can bake a hole with content). Instrumentation added:
+    `compositeOverStored` now logs pass-background px count and filled px
+    count (or the reason it could not fill), and a pass that lost coverage
+    without a stored image logs `holes kept`. Next repro: respawn, then
+    check the `DYNMINI: composite` / `holes kept` lines against what the
+    map view shows.
+  - Release client builds and links clean (2026-12-05); AC3.1–AC3.3 to be
+    checked live in the sandbox (P4).
+  - **VALIDATED 2026-12-05 (live, sandbox):** AC3.1–AC3.3 checked over
+    several play sessions — north-up world-anchored view with player marker,
+    follow/pan/zoom, no holes appearing during LOD transitions, spawn in
+    ungenerated areas fills in autonomously, and a long travel test updates
+    the map correctly the whole way. Bugfixes 1–5 plus the trailing regen,
+    deferred-mesh dirty mark and traveller fast-path above were all
+    validated in these sessions. Restart persistence of the store confirmed
+    by the log (each client restart re-adopts the previous session's tiles,
+    e.g. `scanStore: 45 tiles from a previous session`). Voxel-edit refresh
+    also validated live the same day: edited terrain reaches the map tiles
+    through the `edit` queue path.
 - [ ] P4 validation & doc consolidation
+  — **live smoke validated 2026-12-05; knowledge consolidated into
+  `docs/DynMinimap.md` 2026-12-05; plan kept for the two open §7 items**
+  - AC4.1 live smoke: done — large-area exploration across tiles, long
+    travel with continuous map updates, spawn in ungenerated areas,
+    voxel-edit refresh, client restarts re-adopting the store (log:
+    `scanStore: 45 tiles from a previous session`), steady-state cost
+    within the capture throttle (see §7 capture-cost note).
+  - AC4.2: `docs/DynMinimap.md` created and added to the ToC; code-comment
+    and `DynClientRuntime.md` references repointed to it. This plan stays
+    as the decisions/history record and still tracks the two open items in
+    §7 (stored-tile detail resolution, montage truncation); strip its
+    inbound references once those close.

@@ -146,6 +146,14 @@ public:
 	/// as it found it.
 	uint renderTopDown(const NLMISC::CVector &center, float extent);
 
+	/// True while any resident mesh with displayFactor < 1 (a sector
+	/// transition in flight) overlaps the square of \a extent meters centered
+	/// on \a center (world x/y). A minimap capture must wait for it to finish:
+	/// renderTopDown skips transitioning meshes, and the transition has
+	/// already replaced the previous mesh in the region list, so a capture
+	/// taken now would bake a hole into the image.
+	bool hasTransitioningMesh(const NLMISC::CVector &center, float extent) const;
+
 	/// Mark the minimap tiles covered by the world-space bounds of the resident
 	/// mesh (lod, sectorId) stale. Called from the mesh lifecycle when a sector
 	/// is generated or replaced (paging, voxel edit). No-op when the mesh is

@@ -20,6 +20,7 @@
 #include "stdpch.h"
 #include "interface_3d_scene.h"
 #include "view_radar.h"
+#include "../dynworld/minimap_view.h"
 #include "dbctrl_sheet.h"
 #include "dbgroup_list_sheet.h"
 #include "sphrase_manager.h"
@@ -38,6 +39,9 @@ void registerInterfaceElements()
 
 	REGISTER_REFLECTABLE_CLASS(CViewRadar, CViewBase);
 	REGISTER_REFLECTABLE_CLASS(CGroupMap, CInterfaceGroup);
+	// DynWorld minimap: pulls the dynworld TU that holds the factory
+	// registration of the "dynminimap" group type (see minimap_view.cpp).
+	REGISTER_REFLECTABLE_CLASS(CGroupDynMinimap, CInterfaceGroup);
 	REGISTER_REFLECTABLE_CLASS(CDBCtrlSheet, CCtrlDraggable);
 	REGISTER_REFLECTABLE_CLASS(IListSheetBase, CInterfaceGroup);
 	REGISTER_REFLECTABLE_CLASS(CInterface3DScene, CInterfaceGroup);

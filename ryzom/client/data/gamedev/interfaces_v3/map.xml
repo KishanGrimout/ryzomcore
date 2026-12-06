@@ -565,4 +565,15 @@
 </tree>
 
 
+	<!-- DynWorld minimap: world-anchored tile viewport (see docs/DYNWORLD_MINIMAP_PLAN.md).
+	     Independent of the stock map windows; inert outside dynworld sessions. -->
+	<group id="dyn_minimap" type="dynminimap" w="200" h="200" posref="TR TR" x="-16" y="-330"
+		movable="false" active="true" resizer="false"
+		view_meters="768" min_view_meters="256" max_view_meters="4096"
+		follow="true" browsable="true" clamp_margin="0"
+		bg_color="20 24 28 200" player_color="255 255 255 255"
+	/>
+<tree node="dyn_minimap">
+</tree>
+
 </interface_config>

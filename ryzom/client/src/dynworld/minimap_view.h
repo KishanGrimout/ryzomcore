@@ -1,0 +1,114 @@
+// DynWorld - in-game map, view side
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+#ifndef DYN_MINIMAP_VIEW_H
+#define DYN_MINIMAP_VIEW_H
+
+#include "nel/gui/interface_group.h"
+
+#include "nel/3d/u_material.h"
+
+#include "nel/misc/rgba.h"
+#include "nel/misc/types_nl.h"
+
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace NL3D
+{
+	class UMaterial;
+}
+
+namespace NLGUI
+{
+	class CViewRenderer;
+}
+
+// ***************************************************************************
+/**
+ * World-space minimap viewport over the tile store of CDynMinimapCapture
+ * (docs/DynMinimap.md).
+ *
+ * A rectangular, north-up window over the explored world: every stored tile
+ * is drawn at its world position, so the view is a viewport on an
+ * accumulating map, never a re-centered snapshot. The view follows the
+ * player until it is panned; the mouse wheel zooms. Both draw and input are
+ * gated on IsInDynWorldSession, so the group is inert in legacy sessions.
+ *
+ * Design note: a CInterfaceGroup child, not a CGroupMap child. CGroupMap
+ * draws a single continent-sheet texture (no per-tile hook, its pan/zoom
+ * state is private) and plain CViewBase views receive no mouse/wheel events
+ * in normal play, while interface groups do.
+ */
+class CGroupDynMinimap : public CInterfaceGroup
+{
+public:
+	CGroupDynMinimap(const TCtorParam &param);
+	~CGroupDynMinimap();
+
+	virtual bool parse(xmlNodePtr cur, CInterfaceGroup *parentGroup) NL_OVERRIDE;
+	virtual void draw() NL_OVERRIDE;
+	virtual void setActive(bool state) NL_OVERRIDE;
+	virtual bool handleEvent(const NLGUI::CEventDescriptor &event) NL_OVERRIDE;
+
+	REFLECT_EXPORT_START(CGroupDynMinimap, CInterfaceGroup)
+	REFLECT_EXPORT_END
+
+private:
+	/// Center of the view: the player while following, the pan center else.
+	void getCenter(double &centerX, double &centerY) const;
+	/// Keep the pan center inside the explored-tile bounding box, grown by
+	/// the clamp margin (no-op when nothing is explored or margin is 0).
+	void clampPanCenter();
+	/// Clamp a screen-space quad to the group rect; false when it is fully
+	/// outside (drawFilledQuad and the entity dots are not clipped by the
+	/// driver).
+	static bool clipQuadToGroup(const CGroupDynMinimap &group, float &x, float &y, float &w, float &h);
+
+	void drawBackground(NLGUI::CViewRenderer &vr);
+	void drawTiles(NLGUI::CViewRenderer &vr, double centerX, double centerY, float pxPerMeter);
+	void drawPlayerMarker(NLGUI::CViewRenderer &vr, double centerX, double centerY, float pxPerMeter);
+	void drawEntityDots(NLGUI::CViewRenderer &vr, double centerX, double centerY, float pxPerMeter);
+
+	// XML settings.
+	float _ViewMeters;		// view width in meters (zoom is this value)
+	float _MinViewMeters;
+	float _MaxViewMeters;
+	bool _FollowByDefault;
+	bool _Browsable;
+	NLMISC::CRGBA _BgColor;
+	NLMISC::CRGBA _PlayerColor;
+	float _ClampMarginMeters;
+
+	// Runtime state.
+	NL3D::UMaterial _Material;	// blank until parse created it (no Driver yet)
+	bool _FollowPlayer;			// center on the player until the first pan
+	bool _Panning;
+	sint32 _StartXForPanning;
+	sint32 _StartYForPanning;
+	double _StartCenterX;		// world center when the pan started
+	double _StartCenterY;
+	double _PanCenterX;			// view center while not following
+	double _PanCenterY;
+	/// Disk loads done in the current draw (throttle: the LRU budget may be
+	/// smaller than the visible tile count, and a synchronous PNG decode per
+	/// missing tile per frame would stall the frame).
+	uint _LoadsThisFrame;
+	/// Explored-tile keys, refreshed each draw; used for the pan clamp.
+	std::vector<std::pair<sint32, sint32> > _StoredTiles;
+};
+
+#endif // DYN_MINIMAP_VIEW_H

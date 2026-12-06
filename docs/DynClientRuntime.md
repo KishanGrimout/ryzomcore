@@ -118,8 +118,8 @@ listed below.
   the terrain generation workers — so the frame never waits for libpng) and
   reloaded from there after a restart or an LRU eviction, so the explored map
   persists; the resident budget is 16 textures. `state` also reports
-  `writes=`/`pending=` for the pending store writes. The UI is still to
-  come (see `docs/DYNWORLD_MINIMAP_PLAN.md`, P3).
+  `writes=`/`pending=` for the pending store writes. The UI viewport is
+  documented in `docs/DynMinimap.md`.
 - Lod/render switches: `dyn_baselod`, `dyn_maxlod`, `dyn_fardist`, `dyn_useVP`,
   `dyn_usePP`, `dyn_reloadenvconfig`, `dyn_renderoldlandscape`.
 - Movement: `dyn_snap` — toggles `g_noSnap` (`entity_cl.cpp`: client PACS ground-snap is
