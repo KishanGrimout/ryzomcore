@@ -496,7 +496,9 @@ bool CDynMinimapCapture::compositeOverStored(TTileKey key, CBitmap& image) const
 	CBitmap old;
 	if (!loadTileBitmap(key, old))
 	{
-		nlwarning("DYNMINI: composite tile (%d, %d): no stored image to fill from",
+		// Expected for a tile that was never stored (first visit to an area):
+		// the caller logs "holes kept" when this is the coverage-loss path.
+		nldebug("DYNMINI: composite tile (%d, %d): no stored image to fill from",
 			key.first, key.second);
 		return false;
 	}
@@ -511,7 +513,6 @@ bool CDynMinimapCapture::compositeOverStored(TTileKey key, CBitmap& image) const
 	uint8 *dst = image.getPixels().getPtr();
 	const uint8 *src = old.getPixels().getPtr();
 	const uint count = image.getWidth() * image.getHeight();
-	bool keptStoredPixel = false;
 	uint passBackground = 0;
 	uint filled = 0;
 	for (uint i = 0; i < count; ++i, dst += 4, src += 4)
@@ -524,7 +525,6 @@ bool CDynMinimapCapture::compositeOverStored(TTileKey key, CBitmap& image) const
 			if (!isMinimapBackgroundPixel(src))
 			{
 				memcpy(dst, src, 4);
-				keptStoredPixel = true;
 				++filled;
 			}
 		}
@@ -532,7 +532,9 @@ bool CDynMinimapCapture::compositeOverStored(TTileKey key, CBitmap& image) const
 	nlinfo("DYNMINI: composite tile (%d, %d): pass background %u px (%.1f%%), filled %u from store",
 		key.first, key.second, passBackground,
 		100.0 * passBackground / count, filled);
-	return keptStoredPixel;
+	// The stored image was found and used as the base: the pass can never
+	// replace its content with background, even where both have a hole.
+	return true;
 }
 
 void CDynMinimapCapture::writeTileToStore(TTileKey key, CBitmap& bitmap, uint generation) const
@@ -1154,19 +1156,21 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 			// generating its coarser replacement, ...). New content always
 			// wins. Only a capture that actually lost coverage pays the store
 			// decode.
-			if (hadImage)
+			//
+			// The source of truth is the file on disk, not just the in-memory
+			// store state: hadImage is false when the store has not been
+			// adopted yet (a capture can race the store scan before ShardId
+			// arrives), and trusting it would bake the pass background over a
+			// valid image from a previous session. Only a tile with no image
+			// at all keeps its background - the one path that can create a
+			// holed tile.
+			if (hasMinimapBackgroundPixel(image))
 			{
-				if (hasMinimapBackgroundPixel(image))
-					compositeOverStored(key, image);
-			}
-			else if (hasMinimapBackgroundPixel(image))
-			{
-				// No stored image to fill from: the background pixels of
-				// this pass are baked as-is. Diagnostic for the "holes at
-				// the lod ring" reports: this is the only path that can
-				// bake a hole into a tile with content.
-				nlinfo("DYNMINI: pass lost coverage and tile (%d, %d) has no stored image: %u meshes only, holes kept",
-					key.first, key.second, _LastMeshCount);
+				if (!compositeOverStored(key, image))
+				{
+					nlinfo("DYNMINI: pass lost coverage and tile (%d, %d) has no stored image: %u meshes only, holes kept",
+						key.first, key.second, _LastMeshCount);
+				}
 			}
 			// Blank passes are not stored: they carry no terrain and would
 			// hide a valid image from a previous session. The tile stays
@@ -1263,8 +1267,23 @@ void CDynMinimapCapture::pump(IDriver& driver, CDynLandscape& landscape, const C
 	// First pump after login/landscape load: adopt the tiles already on disk
 	// before reveal decides what is missing (otherwise every startup would
 	// re-capture the whole explored area).
+	//
+	// No capture may run before the store has been adopted: revealAround()
+	// would queue every tile around the player as missing (the in-memory set
+	// is empty after invalidateAll(), or at startup) and a pass that lost
+	// coverage would see hadImage == false, so its background holes would be
+	// baked into the PNG and *replace a valid image from a previous session*.
+	// ShardId is only known after login (impulseShardId), and scanStore()
+	// waits for it: keep the queues parked until then. Observed at spawn:
+	// a capture ran milliseconds before SHARD_ID 901 arrived, overwrote a
+	// full tile (86,-132) with a 14.5% background strip, and every later
+	// capture composited over that hole so it never healed.
 	if (!_StoreScanned)
+	{
 		scanStore();
+		if (!_StoreScanned)
+			return;
+	}
 
 	if (_Auto)
 		revealAround(center);

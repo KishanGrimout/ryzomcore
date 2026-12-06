@@ -29,6 +29,15 @@ track `_PlayerTile` → flush due trailing regens → forced capture (debug) →
 debounce check (1 s) → drain up to 2 tiles per window, most important class
 first; a regen capture stops the batch after one tile.
 
+**Store-adoption gate:** nothing may capture while the store has not been
+scanned. `scanStore()` waits for `ShardId` (set by `impulseShardId` only after
+login), and the pump returns while `_StoreScanned` is still false. Without this
+gate the pump can capture during the login/spawn window with an empty in-memory
+tile set: `revealAround` queues the player's neighbourhood as "missing" and a
+coverage-loss pass is written over a valid previous-session PNG (observed at
+spawn, see Pitfalls). The gate also covers the `invalidateAll()` reset done by
+`clearGeneratedMeshes()` on landscape load.
+
 ### Queue classes (priority order)
 
 1. `edit` — voxel edits; always queue, never cooldown.
@@ -74,10 +83,14 @@ first; a regen capture stops the batch after one tile.
 
 ### Post-pass rules
 
-- **Composite over stored:** if the pass has background pixels and the tile
-  has a stored image, every background pixel is refilled from the store
-  (logged as `DYNMINI: composite ... filled N from store`). New content always
-  wins; only background is refilled.
+- **Composite over stored:** if the pass has background pixels, the tile image
+  on disk is loaded and every background pixel is refilled from it (logged as
+  `DYNMINI: composite ... filled N from store`). New content always wins; only
+  background is refilled. The file is the source of truth, **not** the in-memory
+  `hadImage` flag: a tile can exist on disk before `scanStore()` adopted it, and
+  trusting `hadImage` in that window bakes the pass background over a valid
+  image (see Pitfalls). A missing file is expected for a never-visited tile and
+  is the only case that keeps its holes (`holes kept`).
 - **Resident texture after a capture:** every capture swaps its 512² render
   target (colour + depth) for an upright 256² display image (the same kind the
   store loader makes), so the RT only lives for the duration of the pass and
@@ -178,6 +191,37 @@ first; a regen capture stops the batch after one tile.
   missing. The budget must be derived from the visible cell count (an upper
   bound on visible stored tiles), not a constant; store images are downscaled
   to 256² so the wide viewport still fits the memory cap.
+- **A capture that races the store scan overwrites a good tile (2026-12-06):**
+  `ShardId` is set by `impulseShardId` only after login, and `scanStore()`
+  waits for it, but the pump used to run captures in that window. With the
+  in-memory tile set empty (fresh process, or right after
+  `clearGeneratedMeshes()` → `invalidateAll()`), `revealAround` queued the
+  player's neighbourhood as missing and `hadImage` was false even for tiles
+  that had a valid PNG on disk, so a coverage-loss pass (spawn generation: 37
+  meshes) baked its background and wrote it over the good image. Later passes
+  composited over the new hole, `filled 0`, so it never healed. Observed at
+  spawn: `capture #1 (regen)` ran milliseconds before `SHARD_ID 901` and
+  `scanStore: 69 tiles`, replacing a full `86_-132.png` from the previous
+  session with a 14.5% background strip (later captures logged `pass
+  background 14.5%, filled 0` for 3 minutes). Two protections: the pump
+  returns until `_StoreScanned` (store-adoption gate), and the composite reads
+  the PNG on disk instead of trusting `hadImage`. A tile already damaged this
+  way heals on the next capture that actually renders the missing pixels;
+  otherwise recapture it (`dyn_minimap tile <tx> <ty>`) or delete its PNG.
+  Validated on two fresh client launches (2026-12-06): both logged
+  `invalidateAll` → `SHARD_ID 901` → `scanStore: 69 tiles` → first capture,
+  never a capture before the scan. The second launch's first pass had only 8
+  meshes yet logged `composite ... filled 261120 from store` (99.6%) instead
+  of baking that background, no `holes kept` line appeared in either session,
+  and the repaired `86_-132.png` ended with 0 exact-background pixels. The
+  damage from the earlier session healed on the first re-launch (the
+  composite refilled the intact 75% immediately; later full-coverage passes
+  replaced the 14.5% strip).
+- **Rendering holes vs. store holes:** a pass over a tile with no image at all
+  still keeps its background (nothing to composite), so the first visit to an
+  area can bake the transient LOD-ring coverage gap. It heals only when a
+  later pass renders those pixels (new content wins) or the tile is recaptured
+  once generation has settled; the store composite cannot invent pixels.
 
 ## Tuning knobs
 

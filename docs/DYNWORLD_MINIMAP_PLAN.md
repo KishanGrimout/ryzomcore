@@ -724,6 +724,31 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
     viewport stays inside the ~128 MiB cap. Montage/tile dumps still use the
     full-resolution PNGs. A zoom-out now fills progressively and then stays
     stable. Details in `docs/DynMinimap.md`.
+  - **Live bugfix — spawn capture overwrote a good tile before the store scan
+    (2026-12-06, closes the respawn-holes investigation above):** spawning
+    after a landscape reload left a dark 14.5% strip on the player's tile
+    (`86_-132`, right next to the spawn point). The log gives the exact
+    sequence: `invalidateAll` (landscape load) → `capture #1 (regen)` runs
+    while `ShardId == 0` (so `scanStore()` is skipped) → `impulseShardId 901` →
+    `scanStore: 69 tiles`. Because the in-memory tile set was empty, the
+    player tile's `hadImage` was false even though a full PNG from the
+    previous session existed (`21:05:15`, ~0% background); the 37-mesh spawn
+    pass baked its background and the async write replaced the good file. All
+    later captures (291…789 meshes) composited over the new hole and logged
+    `filled 0`, so the strip stayed for the whole session. The LOD-ring
+    investigation's suspect (b) is therefore confirmed, with a capture/store
+    ordering race as the mechanism — the on-disk store itself was intact.
+    Fixes: (1) `pump()` returns until `scanStore()` has actually run, so no
+    reveal/regen/forced capture can run while `ShardId` is unknown (this also
+    covers the `invalidateAll()` after `clearGeneratedMeshes()`); (2) the
+    composite now loads the PNG from disk whenever the pass lost coverage,
+    instead of trusting `hadImage`, so the file is the source of truth.
+    **Validated 2026-12-06 on two fresh launches:** each logged
+    `invalidateAll` → `SHARD_ID 901` → `scanStore: 69 tiles` → first capture,
+    with no capture before the scan and no `holes kept` in either session. The
+    second launch's first pass had 8 meshes but composited 99.6% from store,
+    and the previously damaged `86_-132.png` is back to 0 background pixels.
+    Details and the healing note in `docs/DynMinimap.md`.
 - [ ] P4 validation & doc consolidation
   — **live smoke validated 2026-12-05; knowledge consolidated into
   `docs/DynMinimap.md` 2026-12-05; plan kept for the two open §7 items**
