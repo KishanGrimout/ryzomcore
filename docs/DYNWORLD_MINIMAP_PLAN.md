@@ -711,6 +711,19 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
     e.g. `scanStore: 45 tiles from a previous session`). Voxel-edit refresh
     also validated live the same day: edited terrain reaches the map tiles
     through the `edit` queue path.
+  - **Live bugfix — zoomed-out view flickered (2026-12-06):** at full zoom-out
+    a few tiles were missing every frame and the missing set kept changing.
+    Root cause: the view raised the resident budget to a fixed 64 while
+    displayed, but a fully zoomed-out view spans up to 17×17 tile cells and the
+    test store already had 69 explored tiles in view — the LRU evicted
+    on-screen tiles every frame and the 2-loads-per-frame throttle re-loaded
+    only a couple, so a rotating handful was always absent. Fix: the view now
+    sizes the budget to the visible cell count + headroom (floor 64, capture
+    hard cap raised 128 → 512), and the capture loads store images downscaled
+    to 256² (exact /2 resample, 256 KiB vs 1 MiB per tile) so the wide
+    viewport stays inside the ~128 MiB cap. Montage/tile dumps still use the
+    full-resolution PNGs. A zoom-out now fills progressively and then stays
+    stable. Details in `docs/DynMinimap.md`.
 - [ ] P4 validation & doc consolidation
   — **live smoke validated 2026-12-05; knowledge consolidated into
   `docs/DynMinimap.md` 2026-12-05; plan kept for the two open §7 items**

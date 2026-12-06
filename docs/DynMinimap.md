@@ -77,8 +77,11 @@ first; a regen capture stops the batch after one tile.
 - **Composite over stored:** if the pass has background pixels and the tile
   has a stored image, every background pixel is refilled from the store
   (logged as `DYNMINI: composite ... filled N from store`). New content always
-  wins; only background is refilled. The resident texture is then replaced by
-  the composite (`CTextureMem`, same kind the view loads from the store).
+  wins; only background is refilled.
+- **Resident texture after a capture:** every capture swaps its 512² render
+  target (colour + depth) for an upright 256² display image (the same kind the
+  store loader makes), so the RT only lives for the duration of the pass and
+  all resident textures are uniformly small.
 - **Blank passes** (`0 meshes`) are never stored — they would hide a valid
   image from a previous session; the RT is released and the store image
   reloads.
@@ -103,10 +106,23 @@ first; a regen capture stops the batch after one tile.
 - Writes are async on the dyn world worker pool (encode + write off the render
   thread; temp name + replace so a crash leaves the previous tile intact).
   `flushStoreWrites` runs at landscape shutdown.
-- Resident budget: LRU over in-memory textures, 16 default, raised to 64 while
-  the map view is displayed, hard cap 128 (~128 MiB). Evicted tiles reload
-  from the store on demand (PNG decode on the render thread — move to a worker
-  if browsing hitches).
+- Resident budget: LRU over in-memory textures, 16 default, raised while the
+  map view is displayed to the **number of tile cells the viewport spans**
+  (plus a small headroom, floor 64), hard cap 512. The view loads store images
+  **downscaled to 256²** (an exact /2 resample, 256 KiB instead of 1 MiB per
+  tile), so a fully zoomed-out viewport (up to 17×17 = 289 cells) fits the
+  ~128 MiB cap. Debug dumps (montage, tile) still read the full 512² PNGs.
+  Evicted tiles reload from the store on demand (PNG decode on the render
+  thread — move to a worker if browsing hitches).
+- Why 256² is enough for the view: the group is fixed at 200×200 logical px
+  (`resizer="false"`), so at the closest zoom (256 m) one tile fills the whole
+  group and the display needs ~200 px per tile — a 256² source (1 px/m) is
+  already oversampled. Caveat: the group's *device* size is
+  `200 × interface_scale` (default scale 1.0, user range up to 2.0), so at
+  scale > ~1.28 the closest zoom would softly undersample a 256² source. That
+  is the accepted trade for fitting a full 17×17 viewport in memory; raise
+  `ViewTilePixels` (and the cap) only if high-DPI crispness at max zoom-in
+  becomes a requirement.
 
 ## Map view (`CGroupDynMinimap`, XML type `"dynminimap"`)
 
@@ -116,8 +132,10 @@ first; a regen capture stops the batch after one tile.
   world position (V-flip for render-target textures only), player marker,
   entity dots; follows the player until panned, wheel zoom is cursor-anchored
   when not following. Gated on `IsInDynWorldSession`.
-- Calls `touchTile` for every drawn tile (LRU) and raises the resident budget
-  while displayed; throttled to 2 disk loads per frame.
+- Calls `touchTile` for every drawn tile (LRU) and sizes the resident budget to
+  the viewport while displayed (see Tile store); throttled to 2 disk loads per
+  frame, so a freshly zoomed-out view fills in progressively and then stays
+  stable.
 
 ## Debug commands (`dyn_minimap`)
 
@@ -151,6 +169,15 @@ first; a regen capture stops the batch after one tile.
   selection on `playerPos + 8 * cameraForward` — rotating the view moves the
   generated/selected set, which shows up as sudden map chunk updates if
   captures are event-starved.
+- **A fixed resident budget smaller than the viewport flickers:** the view
+  used to raise the budget to a constant 64 while displayed. At full zoom-out
+  (4096 m over the 200 px group = a 17×17 tile span) an explored area of more
+  than 64 tiles put more stored tiles on screen than the budget could hold, so
+  the LRU evicted on-screen tiles every frame and the 2-loads-per-frame
+  throttle re-loaded only a couple — a rotating handful of tiles was always
+  missing. The budget must be derived from the visible cell count (an upper
+  bound on visible stored tiles), not a constant; store images are downscaled
+  to 256² so the wide viewport still fits the memory cap.
 
 ## Tuning knobs
 
@@ -162,7 +189,7 @@ first; a regen capture stops the batch after one tile.
 | `_DebounceMs` | 1 000 | capture batch window |
 | `MaxCaptureDeferMs` | 10 000 | transition-gate cap per tile |
 | `_RevealRadius` | 1 | tiles around the player probed for reveal |
-| `_ResidentBudget` | 16 (64 with view) | LRU in-memory tile textures (cap 128) |
+| `_ResidentBudget` | 16 (view: visible cells + 16, floor 64) | LRU in-memory tile textures (cap 512; store images loaded at 256²) |
 
 ## Open points
 

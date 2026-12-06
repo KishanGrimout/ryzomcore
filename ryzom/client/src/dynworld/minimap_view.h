@@ -77,6 +77,9 @@ private:
 	/// outside (drawFilledQuad and the entity dots are not clipped by the
 	/// driver).
 	static bool clipQuadToGroup(const CGroupDynMinimap &group, float &x, float &y, float &w, float &h);
+	/// Inclusive tile-index range covering the viewport at \a viewMeters.
+	static void visibleTileRange(double centerX, double centerY, float viewMeters,
+		sint32 &txMin, sint32 &txMax, sint32 &tyMin, sint32 &tyMax);
 
 	void drawBackground(NLGUI::CViewRenderer &vr);
 	void drawTiles(NLGUI::CViewRenderer &vr, double centerX, double centerY, float pxPerMeter);

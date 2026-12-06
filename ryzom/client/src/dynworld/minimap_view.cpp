@@ -38,10 +38,16 @@ using namespace NLMISC;
 using namespace NL3D;
 using namespace std;
 
-// Resident budget while a map view is displayed, and the capture default it
-// falls back to when the view hides or dies (see CDynMinimapCapture::setResidentBudget).
+// Lower bound of the resident budget while a map view is displayed, and the
+// capture default it falls back to when the view hides or dies (see
+// CDynMinimapCapture::setResidentBudget). The view raises the budget above
+// this to cover every tile cell it can display: a fixed budget smaller than
+// the visible tile count made the LRU evict on-screen tiles every frame.
 static const uint ActiveResidentBudget = 64;
 static const uint DefaultResidentBudget = 16;
+// Extra resident slots above the visible cell count, so a capture that lands
+// on a tile while the view is drawn never has to evict a tile the view shows.
+static const uint ResidentBudgetHeadroom = 16;
 
 // Synchronous PNG decodes the view may pay per frame when it browses past the
 // resident budget; the remaining visible tiles draw once they are loaded.
@@ -219,6 +225,19 @@ void CGroupDynMinimap::drawBackground(CViewRenderer &vr)
 
 // ***************************************************************************
 
+void CGroupDynMinimap::visibleTileRange(double centerX, double centerY, float viewMeters,
+	sint32 &txMin, sint32 &txMax, sint32 &tyMin, sint32 &tyMax)
+{
+	const double tileMeters = CDynMinimapCapture::TileMeters;
+	const double halfView = viewMeters * 0.5;
+	txMin = (sint32)std::floor((centerX - halfView) / tileMeters);
+	txMax = (sint32)std::floor((centerX + halfView) / tileMeters);
+	tyMin = (sint32)std::floor((centerY - halfView) / tileMeters);
+	tyMax = (sint32)std::floor((centerY + halfView) / tileMeters);
+}
+
+// ***************************************************************************
+
 void CGroupDynMinimap::drawTiles(CViewRenderer &vr, double centerX, double centerY, float pxPerMeter)
 {
 	if (_Material.empty())
@@ -226,11 +245,8 @@ void CGroupDynMinimap::drawTiles(CViewRenderer &vr, double centerX, double cente
 
 	CDynMinimapCapture &capture = dynMinimapCapture();
 	const double tileMeters = CDynMinimapCapture::TileMeters;
-	const double halfView = _ViewMeters * 0.5;
-	const sint32 txMin = (sint32)std::floor((centerX - halfView) / tileMeters);
-	const sint32 txMax = (sint32)std::floor((centerX + halfView) / tileMeters);
-	const sint32 tyMin = (sint32)std::floor((centerY - halfView) / tileMeters);
-	const sint32 tyMax = (sint32)std::floor((centerY + halfView) / tileMeters);
+	sint32 txMin, txMax, tyMin, tyMax;
+	visibleTileRange(centerX, centerY, _ViewMeters, txMin, txMax, tyMin, tyMax);
 
 	CRGBA gcol = CWidgetManager::getInstance()->getGlobalColorForContent();
 	CRGBA col(255, 255, 255, (uint8)(((sint32)255 * ((sint32)gcol.A + 1)) >> 8));
@@ -379,10 +395,6 @@ void CGroupDynMinimap::draw()
 	if (_WReal <= 0 || _HReal <= 0 || _ViewMeters <= 0.f)
 		return;
 
-	// Browsing loads many tiles at once: raise the resident budget while the
-	// view is displayed (restored by setActive(false)/the destructor).
-	dynMinimapCapture().setResidentBudget(ActiveResidentBudget);
-
 	sint32 oldSciX, oldSciY, oldSciW, oldSciH;
 	makeNewClip(oldSciX, oldSciY, oldSciW, oldSciH);
 
@@ -396,6 +408,20 @@ void CGroupDynMinimap::draw()
 	double centerX, centerY;
 	getCenter(centerX, centerY);
 	const float pxPerMeter = (float)_WReal / _ViewMeters;
+
+	// Size the resident budget to the viewport while the view is displayed
+	// (restored by setActive(false)/the destructor). A fully zoomed-out view
+	// spans up to 17x17 tiles: a fixed budget below that count made the LRU
+	// evict on-screen tiles every frame, and only two reloaded per frame, so
+	// a rotating handful of tiles was always missing. The visible cell count
+	// is an upper bound on the stored tiles the view will draw.
+	{
+		sint32 txMin, txMax, tyMin, tyMax;
+		visibleTileRange(centerX, centerY, _ViewMeters, txMin, txMax, tyMin, tyMax);
+		const uint visibleCells = (uint)(txMax - txMin + 1) * (uint)(tyMax - tyMin + 1);
+		dynMinimapCapture().setResidentBudget(
+			std::max<uint>(ActiveResidentBudget, visibleCells + ResidentBudgetHeadroom));
+	}
 
 	drawBackground(vr);
 	drawTiles(vr, centerX, centerY, pxPerMeter);

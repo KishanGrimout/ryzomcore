@@ -53,6 +53,14 @@ using namespace NL3D;
 const float CDynMinimapCapture::TileMeters = 256.f;
 const uint CDynMinimapCapture::TilePixels = 512;
 
+// Store tiles are 512 px, but the map view is only a few hundred pixels wide
+// even at the closest zoom, so a full-resolution texture is wasted memory. The
+// view loads store images downscaled to this size (an exact /2 resample, the
+// fast path): 256 KiB instead of 1 MiB per tile. That lets the resident budget
+// cover a fully zoomed-out viewport (up to 17x17 tiles) inside the same memory
+// cap. The debug dumps (montage, tile) still read the full-resolution PNGs.
+static const uint ViewTilePixels = 256;
+
 // Debug dumps written next to the client executable (its working directory).
 // The writer follows the extension, so both formats are one argument away.
 static const char *MinimapCaptureTgaFile = "minimap_capture.tga";
@@ -469,6 +477,20 @@ static ITexture* makeStoreImageTexture(IDriver& driver, const CBitmap& bitmap)
 	return tex;
 }
 
+/// The display texture of a tile: makeStoreImageTexture downscaled to the
+/// resolution the map view can actually show (see ViewTilePixels). Every
+/// resident texture is created this way, so the resident set stays small: a
+/// 512² render target (colour + depth) only lives for the duration of a
+/// capture pass, and a wide viewport full of captured tiles cannot blow past
+/// the memory cap.
+static ITexture* makeViewTexture(IDriver& driver, const CBitmap& bitmap)
+{
+	CBitmap view = bitmap;
+	if (view.getWidth() != ViewTilePixels || view.getHeight() != ViewTilePixels)
+		view.resample((sint32)ViewTilePixels, (sint32)ViewTilePixels);
+	return makeStoreImageTexture(driver, view);
+}
+
 bool CDynMinimapCapture::compositeOverStored(TTileKey key, CBitmap& image) const
 {
 	CBitmap old;
@@ -768,9 +790,11 @@ bool CDynMinimapCapture::isTileRenderTarget(sint32 tx, sint32 ty) const
 
 void CDynMinimapCapture::setResidentBudget(uint budget)
 {
-	// Cap so a misbehaving UI cannot push the resident set past ~128 MiB
-	// (128 tiles x 512x512x4 bytes).
-	static const uint MaxResidentBudget = 128;
+	// Cap so a misbehaving UI cannot push the resident set past ~128 MiB.
+	// Resident textures are ViewTilePixels^2 (256 KiB), so 512 tiles is
+	// ~128 MiB; a 512 px render target (colour + depth) only lives for the
+	// duration of a capture pass (captureTile swaps it for a view texture).
+	static const uint MaxResidentBudget = 512;
 	_ResidentBudget = std::max(1u, std::min(budget, MaxResidentBudget));
 	trimResidentTiles();
 }
@@ -792,8 +816,10 @@ NL3D::ITexture* CDynMinimapCapture::ensureTileLoaded(IDriver& driver, sint32 tx,
 	if (!loadTileBitmap(it->first, bitmap))
 		return nullptr;
 
-	// CTextureMem takes ownership of the pixel buffer (isFile = false).
-	it->second.Texture = makeStoreImageTexture(driver, bitmap);
+	// Downscale for display (see makeViewTexture): the view never needs more
+	// than its own pixel size, and the smaller texture lets many more tiles
+	// stay resident at a wide zoom.
+	it->second.Texture = makeViewTexture(driver, bitmap);
 	it->second.RenderTarget = false;
 	it->second.LastUse = CTime::getLocalTime();
 	trimResidentTiles();
@@ -1091,11 +1117,7 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 	const sint64 startMs = CTime::getLocalTime();
 	bool rendered = false;
 	bool haveImage = false;
-	// True when the pass lost mesh coverage and the stored image filled the
-	// gaps: the render target then holds a degraded image and must be
-	// replaced by the composite (deferred to after the render-target restore).
 	CBitmap image;
-	bool lostCoverage = false;
 	if (driver.setRenderTarget(tile.Texture, 0, 0, TilePixels, TilePixels))
 	{
 		CViewport fullViewport;
@@ -1131,11 +1153,11 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 			// corner left every lod generation radius, a transition is still
 			// generating its coarser replacement, ...). New content always
 			// wins. Only a capture that actually lost coverage pays the store
-			// decode and the resident-texture replacement.
+			// decode.
 			if (hadImage)
 			{
 				if (hasMinimapBackgroundPixel(image))
-					lostCoverage = compositeOverStored(key, image);
+					compositeOverStored(key, image);
 			}
 			else if (hasMinimapBackgroundPixel(image))
 			{
@@ -1178,17 +1200,6 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 		return false;
 	}
 
-	if (lostCoverage)
-	{
-		// The composite (stored pixels + this pass) already replaced the
-		// degraded render-target image in the store: swap the resident
-		// texture to the composite so the map view draws it immediately,
-		// without waiting for an eviction/reload cycle. Same texture kind as
-		// ensureTileLoaded, so the view's orientation handling is unchanged.
-		tile.Texture = makeStoreImageTexture(driver, image);
-		tile.RenderTarget = false;
-	}
-
 	tile.Captured = true;
 	_DeferStartTimes.erase(key);
 	if (_LastMeshCount == 0 && hadImage)
@@ -1206,6 +1217,16 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 	else
 	{
 		tile.Blank = (_LastMeshCount == 0);
+		// Swap the render target for the upright display texture the view
+		// draws (see makeViewTexture). The RT is 512² + depth; keeping one per
+		// captured tile would let a wide viewport full of captured tiles blow
+		// past the memory cap. The composite (if any) is already in `image`,
+		// and a later re-capture recreates the RT on demand.
+		if (haveImage)
+		{
+			tile.Texture = makeViewTexture(driver, image);
+			tile.RenderTarget = false;
+		}
 	}
 	tile.LastUse = CTime::getLocalTime();
 	tile.LastCapture = CTime::getLocalTime();
