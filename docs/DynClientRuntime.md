@@ -96,8 +96,9 @@ listed below.
   `minimap_capture.tga` (32-bit, upright; the writer follows the extension) into
   the client working directory; `tile <tx> <ty> [<file>]` captures and dumps a
   specific tile; `montage [<file>]` writes every stored tile as one image
-  (`minimap_montage.png`, at most 6×6 tiles, north up) so the accumulated
-  explored map can be inspected without the UI; montages are all kept on disk
+  (`minimap_montage.png`, north up; large areas are downsampled instead of
+  truncated) so the accumulated explored map can be inspected without the UI;
+  montages are all kept on disk
   — when the name exists the next one is written to the first free
   `minimap_montage_<n>.png`; `reveal <radius>` sets the
   reveal radius in tiles (default 1 → 3×3 around the player); `auto [on|off]`

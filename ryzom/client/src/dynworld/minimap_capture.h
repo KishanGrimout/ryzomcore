@@ -204,13 +204,20 @@ private:
 
 	struct STile
 	{
-		STile() : LastUse(0), LastCapture(0), Captured(false), Blank(true), RenderTarget(false) {}
+		STile() : LastUse(0), LastCapture(0), Captured(false), Blank(true), RenderTarget(false), BestLod(0) {}
 		NLMISC::CSmartPtr<NL3D::ITexture> Texture;
 		sint64 LastUse;
 		sint64 LastCapture;	// when the image was last rendered (regen cooldown)
 		bool Captured;	// a pass ran for this tile (its image is in the store)
 		bool Blank;		// no resident mesh was found (retry when meshes arrive)
 		bool RenderTarget;	// Texture is an offscreen target, not a loaded image
+		/// Finest lod index that contributed to the stored image (0 = finest).
+		/// A later pass whose finest overlapping mesh is coarser must not
+		/// replace its content (a re-capture made while the fine lods paged
+		/// out would otherwise degrade an already-fine tile). Tiles adopted
+		/// from the disk store start at 0: assume fine, never degrade, and let
+		/// the next real capture set the truth.
+		sint32 BestLod;
 	};
 
 	/// Player position -> integer tile index (floor division).
@@ -246,9 +253,17 @@ private:
 	/// pass left as neutral background keeps the stored pixel, so a capture
 	/// that lost mesh coverage (the player moved away, a lod transition is
 	/// still generating) can never punch a hole into an existing map. New
-	/// content always wins. Returns true when at least one stored pixel was
-	/// kept (the caller must refresh the resident texture from the composite).
-	bool compositeOverStored(TTileKey key, NLMISC::CBitmap& image) const;
+	/// content always wins, except when \a storedWins is set (the pass is
+	/// coarser than the image that produced the store, see STile::BestLod):
+	/// then every stored pixel survives and the new pass only fills the
+	/// stored background, so a fine image is never downgraded. \a filled
+	/// receives the number of pixels the stored image supplied,
+	/// \a addedFromPass the number of pixels the new pass supplied where the
+	/// store had background (used to know whether a coarser pass added
+	/// anything worth writing back). Returns true when the stored image was
+	/// used (the caller must refresh the resident texture from the composite).
+	bool compositeOverStored(TTileKey key, NLMISC::CBitmap& image, bool storedWins,
+		uint *filled = nullptr, uint *addedFromPass = nullptr) const;
 
 	/// Hand one tile image to the dyn world worker pool. The capture only pays
 	/// the read-back: PNG encoding is ~100 ms and must not block the frame.
@@ -267,8 +282,10 @@ private:
 	/// Reap the finished writes (main thread, every pump).
 	void pollStoreWrites();
 
-	/// Compose the stored tiles into one image (grid at most 6x6, centered on
-	/// the last captured tile) and write it to \a fileName.
+	/// Compose every stored tile into one north-up image and write it to
+	/// \a fileName. The image is bounded (MaxMontagePixels per axis): when
+	/// the explored area is wider, the tiles are downsampled by a power of
+	/// two instead of being dropped.
 	void dumpMontage(const std::string& fileName);
 
 	/// Release the least-recently-used textures when the resident budget is

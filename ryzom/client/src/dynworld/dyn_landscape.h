@@ -141,10 +141,14 @@ public:
 	/// \a extent meters centered on \a center (world x/y). Coarse lods are
 	/// drawn first and the depth buffer is cleared between lods, so the finest
 	/// resident mesh always wins over a coarser one. Returns the number of
-	/// region meshes drawn. The caller owns the render target and the driver
+	/// region meshes drawn. \a finestLod receives the finest lod index that
+	/// actually drew a mesh overlapping the captured square (0 = finest), or
+	/// LOD_COUNT when nothing was drawn; the capture uses it to refuse
+	/// replacing a fine stored image with a coarser pass (see
+	/// docs/DynMinimap.md). The caller owns the render target and the driver
 	/// camera state (save/restore); the pass leaves the shader/material state
 	/// as it found it.
-	uint renderTopDown(const NLMISC::CVector &center, float extent);
+	uint renderTopDown(const NLMISC::CVector &center, float extent, sint32 &finestLod);
 
 	/// True while any resident mesh with displayFactor < 1 (a sector
 	/// transition in flight) overlaps the square of \a extent meters centered

@@ -372,29 +372,36 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
   visible in play: capture one tile per window, or read back through a pixel
   buffer object (async `glReadPixels`) so the GPU stall leaves the frame.
   Measure with `lastMs` in `dyn_minimap state` and the `DYNHITCH` gap lines.
-- **OPEN — detail resolution of stored tiles (2026-12-05):** as the player
-  moves away from an area, the map loses resolution there. Expected mechanism:
-  the tiles are re-captured while the fine LODs have paged out near the old
-  position, so the coarse-LOD pass *overwrites* the finer store content (the
-  composite only protects background pixels — new content always wins, and a
-  coarse mesh covering a previously fine-captured pixel is new content). To
-  look into: (a) confirm with the composite log lines that re-captures at
-  coarser coverage actually rewrite fine pixels; (b) then decide the fix —
-  candidates: never replace a stored pixel with a *coarser* capture (would
-  need a per-tile or per-pixel notion of the capture's finest LOD), keep the
-  best-LOD capture per tile, or re-capture at full detail when the fine LODs
-  page back in.
-- **OPEN — montage output truncation (2026-12-05):** `dyn_minimap montage`
-  output can be truncated. Suspected cause: the montage is composed at a fixed
-  span cap (`maxSpan` 6 tiles per axis in `dumpMontage`) into a single
-  CBitmap / PNG, and large explored areas exceed it (tiles outside the span
-  are dropped, and very large single images may also fail to encode). To look
-  into: make the montage either paginate (several PNGs) or render tiles
-  downsampled, and verify the dump size limits.
+- **CLOSED — detail resolution of stored tiles (opened 2026-12-05, fixed 2026-12-06):**
+  as the player moves away from an area, the map used to lose resolution there:
+  the tiles were re-captured while the fine LODs had paged out near the old
+  position, so the coarse-LOD pass *overwrote* the finer store content (the
+  composite only protected background pixels — new content always won, and a
+  coarse mesh covering a previously fine-captured pixel is new content). Fix:
+  the pass now reports the finest LOD it actually drew
+  (`CDynLandscape::renderTopDown(center, extent, finestLod)`) and each tile
+  remembers the finest LOD of its stored image (`STile::BestLod`; disk-adopted
+  tiles start at 0 = finest, so adoption can never degrade). A re-capture
+  whose pass is coarser than `BestLod` composites in *stored-wins* mode: every
+  stored pixel survives and the coarse pass only fills the store's own
+  background (logged as `composite ... stored wins (coarser pass), ... coarse
+  pass added N px`), and a downgrade that adds nothing is not re-written. A
+  later fine pass updates normally and becomes the new `BestLod`. Details in
+  `docs/DynMinimap.md`. **Live check pending:** walk away from a fine tile and
+  compare its montage crop before/after (the `coarser pass` log lines should
+  appear and the fine pixels must survive).
+- **CLOSED — montage output truncation (opened 2026-12-05, fixed 2026-12-06):**
+  `dyn_minimap montage` used to trim the explored area to a fixed 6×6 tiles
+  centered on the last capture. It now composes **every** stored tile; when the
+  span exceeds 4096 px per axis the per-tile images are downsampled by a power
+  of two (down to 16 px per tile) instead of being dropped, and the log line
+  reports the scale (`montage ... (scale 1/N)`). No truncation path remains.
+  **Live check pending:** dump a montage of an area wider than 6 tiles and
+  verify the edge tiles are present (possibly downsampled).
 
 ## 8. Progress
 
-- [ ] P0 capture prototype — **implemented 2026-12-02, live captures validated (AC0.2 visual check pending)**
+- [x] P0 capture prototype — **implemented 2026-12-02, live captures validated; signed off 2026-12-06**
   - `dynworld/minimap_capture.{h,cpp}`: render target (`CTextureOffscreen`,
     depth+stencil, no mipmaps, clamp), request state, driver save/restore,
     read-back, TGA dump, timing/counters, `dyn_minimap` command.
@@ -443,11 +450,13 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
     is irrelevant (no read-back at all): D2 only has to budget the ~30 ms render
     pass, and P2 keeps the dump strictly a debug action. No GL/FBO errors after
     any capture.
-  - Still to do for P0 sign-off: AC0.1 "edits included" (voxel edit then
-    re-capture), AC0.2 (`dyn_shaderdebug` + visual comparison of the frame after
-    a capture; the P1 auto-capture exercises this every second, so a broken
-    restore would be immediately visible), and the P1 ACs below.
-- [ ] P1 world tiles & exploration lifecycle — **implemented 2026-12-03 (compile clean; link/runtime pending)**
+  - **Signed off 2026-12-06:** AC0.2 (state restore) is exercised implicitly by
+    every live session since — captures run every few seconds in normal play
+    and the following frames render normally; AC0.1 "edits included" was
+    validated live with the voxel-edit refresh. The P0 square commands were
+    replaced by the tile surface in P1.
+- [x] P1 world tiles & exploration lifecycle — **implemented 2026-12-03,
+  validated live 2026-12-05**
   - `CDynMinimapCapture` is now a tile store: `std::map<(tx,ty), STile>` with
     one 512² `CTextureOffscreen` per tile (256 m → 2 px/m, D3), an LRU trim at
     16 resident tiles (≈32 MB with depth/stencil), and a pending queue with a
@@ -471,15 +480,17 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
     the measured 34 ms pass (to confirm at runtime).
   - **Commands:** `state`, `capture`, `png [<file>]`, `tga [<file>]`,
     `tile <tx> <ty> [<file>]`, `montage [<file>]` (all stored tiles as one
-    north-up image, at most 6×6; every montage is kept — when the name exists
-    the dump goes to the first free `<base>_<n>` name instead of overwriting),
+    north-up image; later downsampled instead of capped at 6×6; every montage
+    is kept — when the name exists the dump goes to the first free
+    `<base>_<n>` name instead of overwriting),
     `reveal <radius>`, `auto [on|off]`, `debounce <ms>`, `clear`.
   - **Not yet:** the UI (P3). Evicted tiles reload from disk on demand (P2).
-  - Compiled and linked clean (Release client, 2026-12-04); runtime validation
-    pending (the sandbox client was closed for the link).
-  - Open for validation: AC1.1 (accumulation, no recentering), AC1.2 (edit
-    refreshes only the edited tile), AC1.3 (steady-state zero, bounded spikes).
-- [ ] P2 tile store: memory budget & persistence — **implemented and live-validated 2026-12-04**
+  - Compiled and linked clean (Release client, 2026-12-04); runtime validated
+    in the P3 live sessions.
+  - AC1.1 (accumulation, no recentering), AC1.2 (edit refreshes only the edited
+    tile) and AC1.3 (steady-state zero, bounded spikes) validated live
+    2026-12-05.
+- [x] P2 tile store: memory budget & persistence — **implemented and live-validated 2026-12-04**
   - `save/minimap/v2/512px_256m/<shardId>/<tx>_<ty>.png`, written on every
     non-blank capture through a temporary file + `CFile::replaceFile`; no
     manifest, the version/geometry/shard live in the path (D6).
@@ -749,16 +760,20 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
     second launch's first pass had 8 meshes but composited 99.6% from store,
     and the previously damaged `86_-132.png` is back to 0 background pixels.
     Details and the healing note in `docs/DynMinimap.md`.
-- [ ] P4 validation & doc consolidation
-  — **live smoke validated 2026-12-05; knowledge consolidated into
-  `docs/DynMinimap.md` 2026-12-05; plan kept for the two open §7 items**
+- [x] P4 validation & doc consolidation — **closed 2026-12-06**
+  — live smoke validated 2026-12-05; knowledge consolidated into
+  `docs/DynMinimap.md`; the two open §7 items (stored-tile detail resolution,
+  montage truncation) fixed 2026-12-06 and documented there, so the plan is
+  closed and carries no inbound references.
   - AC4.1 live smoke: done — large-area exploration across tiles, long
     travel with continuous map updates, spawn in ungenerated areas,
     voxel-edit refresh, client restarts re-adopting the store (log:
     `scanStore: 45 tiles from a previous session`), steady-state cost
     within the capture throttle (see §7 capture-cost note).
-  - AC4.2: `docs/DynMinimap.md` created and added to the ToC; code-comment
-    and `DynClientRuntime.md` references repointed to it. This plan stays
-    as the decisions/history record and still tracks the two open items in
-    §7 (stored-tile detail resolution, montage truncation); strip its
-    inbound references once those close.
+  - AC4.2: `docs/DynMinimap.md` is the canonical system doc (added to the ToC;
+    code-comment and `DynClientRuntime.md` references point at it). This plan
+    stays as the decisions/history record only.
+  - **Follow-up fixes (2026-12-06):** the stored-tile detail rule and the
+    montage downsample are implemented and compile clean in the Release client;
+    the two live checks recorded in §7 are the next sandbox steps. Their code
+    notes live in `docs/DynMinimap.md`.

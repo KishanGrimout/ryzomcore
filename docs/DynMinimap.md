@@ -85,12 +85,30 @@ spawn, see Pitfalls). The gate also covers the `invalidateAll()` reset done by
 
 - **Composite over stored:** if the pass has background pixels, the tile image
   on disk is loaded and every background pixel is refilled from it (logged as
-  `DYNMINI: composite ... filled N from store`). New content always wins; only
-  background is refilled. The file is the source of truth, **not** the in-memory
-  `hadImage` flag: a tile can exist on disk before `scanStore()` adopted it, and
-  trusting `hadImage` in that window bakes the pass background over a valid
-  image (see Pitfalls). A missing file is expected for a never-visited tile and
-  is the only case that keeps its holes (`holes kept`).
+  `DYNMINI: composite ... new content wins, pass background N px, filled M from
+  store`). New content always wins; only background is refilled. The file is the
+  source of truth, **not** the in-memory `hadImage` flag: a tile can exist on
+  disk before `scanStore()` adopted it, and trusting `hadImage` in that window
+  bakes the pass background over a valid image (see Pitfalls). A missing file
+  is expected for a never-visited tile and is the only case that keeps its
+  holes (`holes kept`).
+- **Never downgrade a stored tile to a coarser lod:** each tile remembers the
+  finest lod that contributed to its stored image (`STile::BestLod`; tiles
+  adopted from disk start at 0 = finest, so adoption can never degrade). A
+  re-capture whose finest overlapping mesh is *coarser* than that (moving away
+  from a tile: its fine lods page out while a coarse lod replacement is still
+  resident, and the regen marks re-capture it) runs the composite in
+  **stored-wins** mode: every stored pixel survives, and the coarse pass only
+  fills the store's own background (`composite ... stored wins (coarser pass),
+  ... coarse pass added N px`). A pass at least as fine as `BestLod` updates the
+  tile normally and becomes the new `BestLod`. This closes the resolution-loss
+  point: previously the coarse pass overwrote the fine pixels (new content
+  always won) and the detail was gone until the player returned; now the tile
+  keeps its best image and a later fine pass refreshes it as usual. A
+  downgrade that adds nothing is not re-encoded/re-written (the store file
+  already holds exactly that image). Implemented 2026-12-06; the live check
+  (walk away from a fine tile, confirm the `coarser pass` log lines and that
+  its fine pixels survive) is still to run.
 - **Resident texture after a capture:** every capture swaps its 512² render
   target (colour + depth) for an upright 256² display image (the same kind the
   store loader makes), so the RT only lives for the duration of the pass and
@@ -157,9 +175,10 @@ spawn, see Pitfalls). The gate also covers the `invalidateAll()` reset done by
 - `capture` / `png [<file>]` / `tga [<file>]` — forced capture of the player
   tile (bypasses gate, debounce and cooldown), optional file dump.
 - `tile <tx> <ty> [<file>]` — forced capture of a specific tile.
-- `montage [<file>]` — dump all stored tiles into one PNG (store content, not
-  live RTs). Composed at a fixed 6-tile span cap — large explored areas get
-  truncated (open point).
+- `montage [<file>]` — dump **every** stored tile into one north-up PNG (store
+  content, not live RTs). When the explored area is wider than 4096 px per
+  axis, the tiles are downsampled by a power of two (never dropped; the log
+  line reports `scale 1/N`).
 - `reveal <radius>` / `auto [on|off]` / `debounce <ms>` / `clear`.
 
 ## Pitfalls & lessons (validated 2026-12-05)
@@ -178,6 +197,12 @@ spawn, see Pitfalls). The gate also covers the `invalidateAll()` reset done by
   `generateMeshes` means spawn captures never refresh.
 - **Composite protects, never degrades:** keep prior pixels wherever the new
   pass rendered background; compare against the exact clear color.
+- **A re-capture can be coarser than the store:** the finest lod resident in a
+  tile changes with the player distance, so "new content always wins" alone
+  loses detail permanently when a tile is refreshed while its fine lods are
+  paged out. Pass background is not the only thing that must be protected — a
+  pass whose finest lod is coarser than the stored image's must not overwrite
+  the stored content at all (`STile::BestLod` + stored-wins composite).
 - **LOD selection is camera-coupled:** `refreshLodSectors` centers the
   selection on `playerPos + 8 * cameraForward` — rotating the view moves the
   generated/selected set, which shows up as sudden map chunk updates if
@@ -237,13 +262,18 @@ spawn, see Pitfalls). The gate also covers the `invalidateAll()` reset done by
 
 ## Open points
 
-- Stored tiles can lose detail: a re-capture made while the fine LODs have
-  paged out overwrites fine pixels with coarse content (the composite only
-  protects background). Candidates: never replace fine with coarser, keep the
-  best-LOD capture per tile, or re-capture when fine LODs page back in.
-- `dyn_minimap montage` truncates on large explored areas (fixed span cap,
-  single image).
-- Both are tracked with analysis in `docs/DYNWORLD_MINIMAP_PLAN.md` §7.
+- **Live checks pending for the 2026-12-06 follow-up fixes:** (a) walk away
+  from a fine-captured tile and confirm the coarse re-capture logs
+  `stored wins (coarser pass)` and keeps the fine pixels; (b) dump a montage of
+  an explored area wider than 6 tiles and confirm every tile is present
+  (downsampled if needed).
+- PNG decode on load still runs on the render thread (tiles the view asks for,
+  throttled to 2 per frame); if browsing hitches, move the decode to a worker.
+- A stored tile whose fine lods were never resident (first visit made from the
+  coarse ring, or a coarse-only capture) stays coarse until a fine capture runs
+  over it; the lod rule above prevents further degradation but cannot invent
+  detail. Recapturing with `dyn_minimap tile <tx> <ty>` while standing near it
+  fixes such a tile.
 
 ## Footprint
 

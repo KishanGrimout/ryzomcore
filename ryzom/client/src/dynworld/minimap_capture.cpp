@@ -491,8 +491,13 @@ static ITexture* makeViewTexture(IDriver& driver, const CBitmap& bitmap)
 	return makeStoreImageTexture(driver, view);
 }
 
-bool CDynMinimapCapture::compositeOverStored(TTileKey key, CBitmap& image) const
+bool CDynMinimapCapture::compositeOverStored(TTileKey key, CBitmap& image, bool storedWins,
+	uint *filled, uint *addedFromPass) const
 {
+	if (filled != nullptr)
+		*filled = 0;
+	if (addedFromPass != nullptr)
+		*addedFromPass = 0;
 	CBitmap old;
 	if (!loadTileBitmap(key, old))
 	{
@@ -514,24 +519,55 @@ bool CDynMinimapCapture::compositeOverStored(TTileKey key, CBitmap& image) const
 	const uint8 *src = old.getPixels().getPtr();
 	const uint count = image.getWidth() * image.getHeight();
 	uint passBackground = 0;
-	uint filled = 0;
+	uint kept = 0;
+	uint added = 0;
 	for (uint i = 0; i < count; ++i, dst += 4, src += 4)
 	{
-		// New content wins; the stored pixel only survives where the new
-		// pass rendered the neutral background (no resident mesh there).
-		if (isMinimapBackgroundPixel(dst))
+		if (!storedWins)
 		{
-			++passBackground;
+			// New content wins; the stored pixel only survives where the new
+			// pass rendered the neutral background (no resident mesh there).
+			if (isMinimapBackgroundPixel(dst))
+			{
+				++passBackground;
+				if (!isMinimapBackgroundPixel(src))
+				{
+					memcpy(dst, src, 4);
+					++kept;
+				}
+			}
+		}
+		else
+		{
+			// The pass is coarser than the image that produced the store: a
+			// stored pixel always wins, and the coarse content only fills
+			// where the store has nothing (a hole at the edge of the finer
+			// capture). This is what keeps a fine tile from degrading when it
+			// is re-captured while its fine lods have paged out.
+			if (isMinimapBackgroundPixel(dst))
+				++passBackground;
 			if (!isMinimapBackgroundPixel(src))
 			{
-				memcpy(dst, src, 4);
-				++filled;
+				if (memcmp(dst, src, 4) != 0)
+					memcpy(dst, src, 4);
+				++kept;
+			}
+			else if (!isMinimapBackgroundPixel(dst))
+			{
+				++added;
 			}
 		}
 	}
-	nlinfo("DYNMINI: composite tile (%d, %d): pass background %u px (%.1f%%), filled %u from store",
-		key.first, key.second, passBackground,
-		100.0 * passBackground / count, filled);
+	std::string detail;
+	if (storedWins)
+		detail = ", coarse pass added " + toString(added) + " px";
+	nlinfo("DYNMINI: composite tile (%d, %d): %s, pass background %u px (%.1f%%), filled %u from store%s",
+		key.first, key.second, storedWins ? "stored wins (coarser pass)" : "new content wins",
+		passBackground, 100.0 * passBackground / count, kept, detail.c_str());
+	if (filled != nullptr)
+		*filled = kept;
+	if (addedFromPass != nullptr)
+		*addedFromPass = added;
 	// The stored image was found and used as the base: the pass can never
 	// replace its content with background, even where both have a hole.
 	return true;
@@ -965,6 +1001,16 @@ static bool readBackTile(IDriver& driver, CBitmap& bitmap)
 	return true;
 }
 
+// Montage output is a debug overview of the whole explored area, so it must
+// never silently drop tiles: when the area is larger than this (in pixels per
+// axis), every tile is downsampled by a power of two instead. 4096 px is a
+// 64 MiB RGBA bitmap - the PNG encode is happy with it and the result stays
+// viewable.
+static const sint32 MaxMontagePixels = 4096;
+// Smallest per-tile size the montage will downsample to (32x more tiles than
+// the 512 px store tiles across one axis).
+static const sint32 MinMontageTilePixels = 16;
+
 void CDynMinimapCapture::dumpMontage(const std::string& fileName)
 {
 	// The montage is composed from the PNGs on disk: finish the pending writes
@@ -996,26 +1042,30 @@ void CDynMinimapCapture::dumpMontage(const std::string& fileName)
 		return;
 	}
 
-	// Keep the image bounded: at most 6x6 tiles (3072 px), centered on the
-	// last captured tile when the explored area is larger.
-	const sint32 maxSpan = 6;
-	if (maxX - minX + 1 > maxSpan)
-	{
-		const sint32 center = _CaptureCount > 0 ? _LastTileX : (minX + maxX) / 2;
-		minX = std::max(minX, center - maxSpan / 2);
-		maxX = std::min(maxX, minX + maxSpan - 1);
-	}
-	if (maxY - minY + 1 > maxSpan)
-	{
-		const sint32 center = _CaptureCount > 0 ? _LastTileY : (minY + maxY) / 2;
-		minY = std::max(minY, center - maxSpan / 2);
-		maxY = std::min(maxY, minY + maxSpan - 1);
-	}
-
 	const sint32 tilesX = maxX - minX + 1;
 	const sint32 tilesY = maxY - minY + 1;
-	const uint32 width = (uint32)tilesX * TilePixels;
-	const uint32 height = (uint32)tilesY * TilePixels;
+
+	// Keep the image bounded by downsampling the tiles, never by dropping
+	// them: trimming the span used to silently cut the explored area off at
+	// 6x6 tiles. Halving keeps the resample on CBitmap's fast path.
+	sint32 tilePixels = (sint32)TilePixels;
+	while (tilePixels > MinMontageTilePixels
+		&& std::max(tilesX, tilesY) * tilePixels > MaxMontagePixels)
+	{
+		tilePixels /= 2;
+	}
+	if (std::max(tilesX, tilesY) * tilePixels > MaxMontagePixels)
+	{
+		// Only reachable with an absurd span (e.g. a corrupt store filename
+		// far from the explored area): do not allocate a huge bitmap, refuse
+		// loudly instead of silently dropping tiles.
+		nlwarning("DYNMINI: montage spans %dx%d tiles, still %dx%d px at the smallest tile size; dump skipped",
+			tilesX, tilesY, tilesX * tilePixels, tilesY * tilePixels);
+		return;
+	}
+
+	const uint32 width = (uint32)tilesX * tilePixels;
+	const uint32 height = (uint32)tilesY * tilePixels;
 
 	CBitmap montage;
 	montage.resize(width, height, CBitmap::RGBA);
@@ -1038,17 +1088,21 @@ void CDynMinimapCapture::dumpMontage(const std::string& fileName)
 			// still show up in the montage.
 			if (!loadTileBitmap(TTileKey(tx, ty), tileBitmap))
 				continue;
+			if (tilePixels != (sint32)TilePixels)
+				tileBitmap.resample(tilePixels, tilePixels);
 
 			// North up: the highest tile row goes to the top of the image.
-			const sint32 dx = (tx - minX) * (sint32)TilePixels;
-			const sint32 dy = (maxY - ty) * (sint32)TilePixels;
-			montage.blit(&tileBitmap, dx, dy);
+			const sint32 dx = (tx - minX) * tilePixels;
+			const sint32 dy = (maxY - ty) * tilePixels;
+			if (!montage.blit(&tileBitmap, dx, dy))
+				nlwarning("DYNMINI: montage blit failed at tile (%d, %d)", tx, ty);
 			++composed;
 		}
 	}
 
-	nlinfo("DYNMINI: montage %dx%d tiles (%u composed), %ux%u px",
-		tilesX, tilesY, composed, width, height);
+	nlinfo("DYNMINI: montage %dx%d tiles (%u composed), %ux%u px (scale 1/%d)",
+		tilesX, tilesY, composed, width, height,
+		(sint32)TilePixels / tilePixels);
 	writeBitmapToFile(montage, uniqueDumpFileName(fileName));
 }
 
@@ -1119,7 +1173,11 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 	const sint64 startMs = CTime::getLocalTime();
 	bool rendered = false;
 	bool haveImage = false;
+	// Set when the pass is coarser than the image that produced the store
+	// (see the composite below); also drives the BestLod update.
+	bool coarserPass = false;
 	CBitmap image;
+	sint32 passFinestLod = 0;
 	if (driver.setRenderTarget(tile.Texture, 0, 0, TilePixels, TilePixels))
 	{
 		CViewport fullViewport;
@@ -1139,7 +1197,7 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 		// the loaded area); opaque so a map view can draw it as-is.
 		driver.clear2D(CRGBA(26, 26, 30, 255));
 
-		_LastMeshCount = landscape.renderTopDown(center, TileMeters);
+		_LastMeshCount = landscape.renderTopDown(center, TileMeters, passFinestLod);
 		rendered = true;
 
 		// Read the tile back once: it is both the persistent image and the
@@ -1149,13 +1207,25 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 			nlwarning("DYNMINI: read-back failed for tile (%d, %d)", key.first, key.second);
 		else if (_LastMeshCount > 0)
 		{
+			// A pass whose finest overlapping mesh is coarser than the mesh
+			// that produced the stored image is a downgrade: it happens when a
+			// tile is re-captured after the player walked away and the fine
+			// lods paged out. Letting it win would permanently replace fine
+			// pixels with coarse content (the composite only protected
+			// background), so a stored-wins composite keeps every stored pixel
+			// and lets the coarse pass fill only the store's own background.
+			coarserPass = hadImage && passFinestLod > tile.BestLod;
+			const bool lostCoverage = hasMinimapBackgroundPixel(image);
+			uint added = 0;
+			bool composited = false;
+
 			// Never punch holes into an existing map: composite the pass over
 			// the stored image so a pixel with no resident mesh keeps the
 			// previously captured terrain (the player moved away and the far
 			// corner left every lod generation radius, a transition is still
 			// generating its coarser replacement, ...). New content always
-			// wins. Only a capture that actually lost coverage pays the store
-			// decode.
+			// wins, except on a coarser pass (above). Only a capture that lost
+			// coverage, or a coarser pass, pays the store decode.
 			//
 			// The source of truth is the file on disk, not just the in-memory
 			// store state: hadImage is false when the store has not been
@@ -1164,19 +1234,34 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 			// valid image from a previous session. Only a tile with no image
 			// at all keeps its background - the one path that can create a
 			// holed tile.
-			if (hasMinimapBackgroundPixel(image))
+			if (coarserPass || lostCoverage)
+				composited = compositeOverStored(key, image, coarserPass, nullptr, &added);
+
+			if (coarserPass)
 			{
-				if (!compositeOverStored(key, image))
-				{
-					nlinfo("DYNMINI: pass lost coverage and tile (%d, %d) has no stored image: %u meshes only, holes kept",
-						key.first, key.second, _LastMeshCount);
-				}
+				if (!composited)
+					nlinfo("DYNMINI: coarser pass (lod %d) and tile (%d, %d) has no stored image: %u meshes kept",
+						passFinestLod, key.first, key.second, _LastMeshCount);
+				else
+					nlinfo("DYNMINI: coarser pass (lod %d) for tile (%d, %d) over a finer stored image (lod %d): stored content kept",
+						passFinestLod, key.first, key.second, tile.BestLod);
 			}
+			else if (!composited && lostCoverage)
+			{
+				nlinfo("DYNMINI: pass lost coverage and tile (%d, %d) has no stored image: %u meshes only, holes kept",
+					key.first, key.second, _LastMeshCount);
+			}
+
 			// Blank passes are not stored: they carry no terrain and would
 			// hide a valid image from a previous session. The tile stays
 			// queued for a retry when its meshes arrive. The encode/write runs
 			// on the store writer thread.
-			queueTileWrite(key, image);
+			//
+			// A downgrade that had nothing to fill (the whole image came from
+			// the store) is not written back either: the file it would replace
+			// is exactly what it already holds.
+			if (!coarserPass || !composited || added > 0)
+				queueTileWrite(key, image);
 		}
 		if (haveImage && !dumpFileName.empty())
 			writeBitmapToFile(image, dumpFileName);
@@ -1221,6 +1306,11 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 	else
 	{
 		tile.Blank = (_LastMeshCount == 0);
+		// A pass at least as fine as the stored image is the new best
+		// reference; a downgrade leaves the tile's best lod untouched (its
+		// content still comes from the finer capture).
+		if (!coarserPass && _LastMeshCount > 0)
+			tile.BestLod = passFinestLod;
 		// Swap the render target for the upright display texture the view
 		// draws (see makeViewTexture). The RT is 512² + depth; keeping one per
 		// captured tile would let a wide viewport full of captured tiles blow

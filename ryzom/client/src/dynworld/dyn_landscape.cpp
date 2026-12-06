@@ -1828,9 +1828,10 @@ void CDynLandscape::renderRegions(const CPlane* pyramid, sint nbPlanes)
 	}
 }
 
-uint CDynLandscape::renderTopDown(const CVector &center, float extent)
+uint CDynLandscape::renderTopDown(const CVector &center, float extent, sint32 &finestLod)
 {
 	const float halfExtent = extent * 0.5f;
+	finestLod = LOD_COUNT;
 
 	struct TMeshDraw
 	{
@@ -1937,6 +1938,9 @@ uint CDynLandscape::renderTopDown(const CVector &center, float extent)
 			renderRegion(draws[lod][i].Mesh, draws[lod][i].Matrix);
 			++meshCount;
 		}
+		// The loop descends, so the last non-empty lod is the finest one the
+		// pass actually rendered.
+		finestLod = lod;
 	}
 
 	endRegionDraw();
