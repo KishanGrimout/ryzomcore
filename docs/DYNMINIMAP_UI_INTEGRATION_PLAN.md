@@ -13,7 +13,8 @@ phases and progress. Client runtime/validation environment:
 [`docs/DynClientRuntime.md`](DynClientRuntime.md),
 [`docs/TestEnvironmentNotes.md`](TestEnvironmentNotes.md).
 
-Status: **open** (started 2026-12-06).
+Status: **in progress** (started 2026-12-06; P0/P1 implemented 2026-12-07,
+live validation pending).
 
 ## Current state (facts)
 
@@ -57,6 +58,14 @@ Status: **open** (started 2026-12-06).
   Dynworld-owned code maintains `Local:DYNWORLD:IN_SESSION` (sint32 0/1);
   pure-XML `<link>`s bind `actual_map:active` (and the dyn-only-irrelevant
   controls) to it. No `interface_v3` C++ edit.
+  **Implementation note:** the dyn group itself is deliberately *not* bound to
+  the node. Its `active` stays true so `draw()` keeps running (self-gated) and
+  can publish the flag in both directions; `draw()` does not run on an
+  inactive group, so linking the group would prevent it from ever syncing the
+  flag after a legacy→dyn transition with the window open. The stock
+  `actual_map`/`map_back`/`lm_search_btn` are the gated elements (inactive
+  group members do not take mouse events, so the always-active dyn group stays
+  inert in legacy sessions).
 - **D4 — button dispatch in dynworld-owned handlers with stock fallback.**
   New action handlers (`dynmap_zoom_in`/`dynmap_zoom_out`/`dynmap_center`/
   `dynmap_back`) registered from `minimap_view.cpp` (registration is a free
@@ -214,13 +223,27 @@ Status: **open** (started 2026-12-06).
 - **Two map windows:** `respawn_map` also contains an `actual_map`; links
   added in P0 must target the `map` window's ids explicitly, not a shared
   template (D6).
+- **Never-drawn buttons have a 0x0 size (P0 live-validation finding,
+  2026-12-07).** Nel loads interface textures lazily on first draw
+  (`CCtrlButton::updateCoords` takes `_W`/`_H` from
+  `CViewRenderer::getTextureSizeFromId`, which is 0 until the texture file has
+  been drawn once). The P0 gating hides `map_back` and `lm_search_btn` in dyn
+  sessions, so those buttons never draw and stay 0x0; anything anchored to
+  them then shifts: `zoom_in` (posparent `map_back`) pulled the button chain
+  16 px left, and the `time`/date view (posparent `lm_search_btn`, 14x16
+  expected) rode ~8 px up with its top half clipped by the map-content top.
+  Fix (map.xml only): `zoom_in` anchors to `map_content` (`TL TL` x=24) and
+  the `time` view to `center` (`MR ML` x=30 — `center` is always drawn, so
+  its 16 px texture size is loaded; offsets keep the legacy position
+  identical). Rule: active elements must posparent only on elements that stay
+  drawn in every session state.
 
 ## Progress
 
 | Phase | Status | Notes |
 |---|---|---|
-| P0 | pending | |
-| P1 | pending | |
-| P2 | pending | |
-| P3 | pending | |
-| P4 | pending | |
+| P0 | code done, live validation pending | floating overlay removed; window sibling + XML gating + `dynmap_sync` in place; compile OK; first live pass fine except the 0x0-button anchor bug (fixed 2026-12-07, re-validation pending) |
+| P1 | code done, live validation pending | `zoomStep`/`centerOnPlayer` + `dynmap_*` dispatchers with stock fallback; buttons repointed; compile OK |
+| P2 | pending | runtime checks only (budget at large sizes, header views, save/restore) |
+| P3 | pending | landmark store + view controls |
+| P4 | pending | consolidate into `docs/DynMinimap.md` once validated |

@@ -22,8 +22,11 @@
 #include "nel/3d/material.h"
 
 #include "../interface_v3/interface_manager.h"
+#include "nel/gui/action_handler.h"
+#include "nel/gui/db_manager.h"
 #include "nel/gui/view_renderer.h"
 #include "nel/gui/widget_manager.h"
+#include "nel/misc/cdb_leaf.h"
 #include "nel/misc/factory.h"
 #include "nel/misc/xml_auto_ptr.h"
 
@@ -57,6 +60,27 @@ static const uint MaxTileLoadsPerFrame = 2;
 static const float PlayerMarkerOuter = 5.f;
 static const float PlayerMarkerInner = 3.f;
 static const float EntityDotSize = 3.f;
+
+// Session gating node: 1 while the client is in a dynworld session. Written
+// by this view and read by pure-XML links in map.xml, so the stock map window
+// can switch between the blank stock map and the dyn view without a shared
+// C++ edit. The node name must match the <variable> in map.xml.
+static const char *const InSessionDbPath = "LOCAL:DYNWORLD:IN_SESSION";
+
+extern bool IsInDynWorldSession;
+
+/// Publish the session flag to the DB node (write-on-change). Must run even
+/// when the view is not drawn (legacy session early return), so the links see
+/// transitions in both directions.
+static void syncInSessionDbNode()
+{
+	NLMISC::CCDBNodeLeaf *node = NLGUI::CDBManager::getInstance()->getDbProp(InSessionDbPath, true);
+	if (node == nullptr)
+		return;
+	const sint64 value = IsInDynWorldSession ? 1 : 0;
+	if (node->getValue64() != value)
+		node->setValue64(value);
+}
 
 NLMISC_REGISTER_OBJECT(CViewBase, CGroupDynMinimap, std::string, "dynminimap");
 
@@ -149,9 +173,32 @@ bool CGroupDynMinimap::parse(xmlNodePtr cur, CInterfaceGroup *parentGroup)
 
 void CGroupDynMinimap::setActive(bool state)
 {
+	// Also a sync point: the window can be (re)activated without a draw()
+	// (closed window), and the links need the current session flag.
+	syncInSessionDbNode();
 	CInterfaceGroup::setActive(state);
 	if (!state)
 		dynMinimapCapture().setResidentBudget(DefaultResidentBudget);
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::zoomStep(float factor)
+{
+	if (factor <= 0.f)
+		return;
+	// The view center is the anchor (the player while following, the pan
+	// center otherwise), matching CGroupMap's center-anchored zoom.
+	const float newViewMeters = std::min(std::max(_ViewMeters / factor, _MinViewMeters), _MaxViewMeters);
+	if (newViewMeters != _ViewMeters)
+		_ViewMeters = newViewMeters;
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::centerOnPlayer()
+{
+	_FollowPlayer = true;
 }
 
 // ***************************************************************************
@@ -381,9 +428,12 @@ void CGroupDynMinimap::drawEntityDots(CViewRenderer &vr, double centerX, double 
 
 void CGroupDynMinimap::draw()
 {
+	// Publish the session flag before the early return: the XML links use it
+	// to switch the stock map and the dyn view, and the flag must change even
+	// when this view draws nothing (legacy session).
+	syncInSessionDbNode();
 	// Hidden in legacy sessions: no dyn tile store exists there. Checked
 	// before anything else, including the clip setup.
-	extern bool IsInDynWorldSession;
 	if (!IsInDynWorldSession)
 		return;
 	if (!_Active)
@@ -436,7 +486,6 @@ void CGroupDynMinimap::draw()
 bool CGroupDynMinimap::handleEvent(const NLGUI::CEventDescriptor &event)
 {
 	// Inert in legacy sessions.
-	extern bool IsInDynWorldSession;
 	if (!IsInDynWorldSession)
 		return false;
 	if (!_Active)
@@ -532,5 +581,95 @@ bool CGroupDynMinimap::handleEvent(const NLGUI::CEventDescriptor &event)
 
 	return CInterfaceGroup::handleEvent(event);
 }
+
+// ***************************************************************************
+// Stock map-window button dispatch.
+//
+// The header buttons in map.xml call the dynmap_* handlers. In a dynworld
+// session they drive CGroupDynMinimap; otherwise they forward to the stock
+// CGroupMap handler with the caller's params, so a legacy session behaves
+// exactly as before. The dyn view is found by its fixed map-window id; the
+// parameters keep targeting the stock map for the fallback path.
+
+static const char *const MapWindowDynMinimapId = "ui:interface:map:content:map_content:dyn_minimap";
+
+static CGroupDynMinimap *getMapWindowDynMinimap()
+{
+	return dynamic_cast<CGroupDynMinimap *>(CWidgetManager::getInstance()->getElementFromId(MapWindowDynMinimapId));
+}
+
+static void forwardToStockMapHandler(const char *handler, CCtrlBase *caller, const std::string &params)
+{
+	CAHManager::getInstance()->runActionHandler(handler, caller, params);
+}
+
+class CAHDynMapSync : public IActionHandler
+{
+	virtual void execute(CCtrlBase * /* caller */, const std::string & /* params */) NL_OVERRIDE
+	{
+		syncInSessionDbNode();
+	}
+};
+REGISTER_ACTION_HANDLER(CAHDynMapSync, "dynmap_sync");
+
+class CAHDynMapZoomIn : public IActionHandler
+{
+	virtual void execute(CCtrlBase *caller, const std::string &params) NL_OVERRIDE
+	{
+		if (IsInDynWorldSession)
+		{
+			CGroupDynMinimap *view = getMapWindowDynMinimap();
+			if (view != nullptr)
+				view->zoomStep(1.3f);
+			return;
+		}
+		forwardToStockMapHandler("map_zoom_in", caller, params);
+	}
+};
+REGISTER_ACTION_HANDLER(CAHDynMapZoomIn, "dynmap_zoom_in");
+
+class CAHDynMapZoomOut : public IActionHandler
+{
+	virtual void execute(CCtrlBase *caller, const std::string &params) NL_OVERRIDE
+	{
+		if (IsInDynWorldSession)
+		{
+			CGroupDynMinimap *view = getMapWindowDynMinimap();
+			if (view != nullptr)
+				view->zoomStep(1.f / 1.3f);
+			return;
+		}
+		forwardToStockMapHandler("map_zoom_out", caller, params);
+	}
+};
+REGISTER_ACTION_HANDLER(CAHDynMapZoomOut, "dynmap_zoom_out");
+
+class CAHDynMapCenter : public IActionHandler
+{
+	virtual void execute(CCtrlBase *caller, const std::string &params) NL_OVERRIDE
+	{
+		if (IsInDynWorldSession)
+		{
+			CGroupDynMinimap *view = getMapWindowDynMinimap();
+			if (view != nullptr)
+				view->centerOnPlayer();
+			return;
+		}
+		forwardToStockMapHandler("map_center", caller, params);
+	}
+};
+REGISTER_ACTION_HANDLER(CAHDynMapCenter, "dynmap_center");
+
+// There is no parent map in a dyn session: the button is hidden by map.xml.
+class CAHDynMapBack : public IActionHandler
+{
+	virtual void execute(CCtrlBase *caller, const std::string &params) NL_OVERRIDE
+	{
+		if (IsInDynWorldSession)
+			return;
+		forwardToStockMapHandler("map_back", caller, params);
+	}
+};
+REGISTER_ACTION_HANDLER(CAHDynMapBack, "dynmap_back");
 
 // ***************************************************************************

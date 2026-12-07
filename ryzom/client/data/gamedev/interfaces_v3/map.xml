@@ -7,6 +7,11 @@
 <!-- flag for game:onLoadMap() handler to override map texture or not -->
 <variable entry="UI:VARIABLES:SHOW_ALT_MAP" type="bool" value="0" />
 
+<!-- dynworld session flag: 1 while the client is in a dynworld session.
+     Written by CGroupDynMinimap (minimap_view.cpp) and read by the links
+     below to switch the stock map and the dyn tile view. -->
+<variable entry="LOCAL:DYNWORLD:IN_SESSION" type="sint32" value="0" />
+
 <!-- base menu of landmark -->
 <group type="menu" id="land_mark_menu" extends="base_menu">	
 	<action id="target" name="uiTargetLM" handler="land_mark_selected" params=""/>		
@@ -153,6 +158,9 @@
 <variable entry="UI:VARIABLES:ISACTIVE:MAP_SEARCH" type="sint32" value="0" />
 
 <proc id="map_proc_active">
+	<!-- draw() does not run while the window is closed: re-sync the session
+	     flag when the window is (re)activated (see minimap_view.cpp). -->
+	<action handler="dynmap_sync" params="" />
 	<action handler="set" params="dblink=UI:VARIABLES:ISACTIVE:MAP|value=1" />
 	<action handler="lua" params="if (r2 and r2.Mode == 'Edit') then r2.ToolUI:updateToggleWindowButtons() end" />
 </proc>
@@ -255,20 +263,26 @@
 
 			<!-- back -->
 			<ctrl type="button" id="map_back" button_type="push_button" posref="TL TL" y="0"  x="4" tx_normal="w_back_map.tga" tx_pushed="W_button_16_over.tga" tx_over="W_button_16_over.tga"
-				onclick_l="map_back" params_l="map=ui:interface:map:content:map_content:actual_map" tooltip="uittBack" />			
-			<!-- zoom in -->			
-			<ctrl type="button" id="zoom_in" button_type="push_button" posparent="map_back" posref="TR TL" y="0"  x="4" tx_normal="w_zoom_in.tga" tx_pushed="W_button_16_over.tga" tx_over="W_button_16_over.tga"
-				onclick_l="map_zoom_in" params_l="map=ui:interface:map:content:map_content:actual_map" tooltip="uittZoomIn" />			
+				onclick_l="dynmap_back" params_l="map=ui:interface:map:content:map_content:actual_map" tooltip="uittBack" />			
+			<!-- NB: active elements must anchor (posparent) only on elements that
+			     stay drawn in every session state: an interface texture is loaded
+			     lazily on first draw, so a button hidden by the dynworld session
+			     gating below reports a 0x0 size in updateCoords, and anything
+			     anchored to it shifts (zoom_in chain, time/date text). Hence
+			     zoom_in anchors to map_content, and the time view to `center`. -->
+			<!-- zoom in -->
+			<ctrl type="button" id="zoom_in" button_type="push_button" posref="TL TL" y="0"  x="24" tx_normal="w_zoom_in.tga" tx_pushed="W_button_16_over.tga" tx_over="W_button_16_over.tga"
+				onclick_l="dynmap_zoom_in" params_l="map=ui:interface:map:content:map_content:actual_map" tooltip="uittZoomIn" />			
 			<!-- zoom out -->			
 			<ctrl type="button" id="zoom_out" button_type="push_button" posparent="zoom_in" posref="TR TL" y="0"  x="4" tx_normal="w_zoom_out.tga" tx_pushed="W_button_16_over.tga" tx_over="W_button_16_over.tga"
-				onclick_l="map_zoom_out" params_l="map=ui:interface:map:content:map_content:actual_map" tooltip="uittZoomOut" />			
+				onclick_l="dynmap_zoom_out" params_l="map=ui:interface:map:content:map_content:actual_map" tooltip="uittZoomOut" />			
 			<!-- center on player -->			
 			<ctrl type="button" id="center" button_type="push_button" posparent="zoom_out" posref="TR TL" y="0"  x="4" tx_normal="w_center_map.tga" tx_pushed="W_button_16_over.tga" tx_over="W_button_16_over.tga"
-				onclick_l="map_center" params_l="map=ui:interface:map:content:map_content:actual_map" tooltip="uittCenter" />						
+				onclick_l="dynmap_center" params_l="map=ui:interface:map:content:map_content:actual_map" tooltip="uittCenter" />						
 			<ctrl type="button" id="lm_search_btn" button_type="push_button" posparent="center" posref="TR TL" y="0" x="4" tx_normal="w_help_1.tga" tx_pushed="W_button_16_over.tga" tx_over="W_button_16_over.tga"
 				onclick_l="proc" params_l="map_search_toggle" tooltip="uittMapSearch" />
 
-			<view type="text" id="time" x="12" y="0" posparent="lm_search_btn" posref="MR ML" color="255 255 255 255" fontsize="12" shadow="true" hardtext="" />
+			<view type="text" id="time" x="30" y="0" posparent="center" posref="MR ML" color="255 255 255 255" fontsize="12" shadow="true" hardtext="" />
 			<view type="text" id="weather" x="8" y="-16" posref="TL TL" color="255 255 255 255" fontsize="12" shadow="true" hardtext="" />
 			<ctrl type="tooltip" id="weather_tt" posparent="weather" sizeref="wh" w="0" h="0" tooltip="" tooltip_parent="ctrl" tooltip_posref="BL TL" />
 			
@@ -393,6 +407,18 @@
 			 
 			 compass="ui:interface:compass"			 
 			/>
+
+			<!-- DynWorld minimap: world-anchored tile viewport over the dyn
+			     terrain store (see docs/DynMinimap.md). Sibling of the stock
+			     map with the same inset; the view self-gates on the dynworld
+			     session (draw/handleEvent) while the links below hide the
+			     stock map surface in dyn sessions. -->
+			<group id="dyn_minimap" type="dynminimap" sizeref="wh" w="-4" h="-4" posparent="back" posref="TL TL" x="2" y="-2" render_layer="2"
+				active="true" movable="false" resizer="false"
+				view_meters="768" min_view_meters="256" max_view_meters="4096"
+				follow="true" browsable="true" clamp_margin="0"
+				bg_color="20 24 28 200" player_color="255 255 255 255"
+			/>
 			<!-- border around the map -->
 
 			<group id="lm_search"
@@ -437,7 +463,16 @@
 					<ctrl style="skin_scroll" id="sv" posref="TL TL" x="0" y="0" target="rows" />
 				</group>
 			</group>
-			<link expr="@UI:VARIABLES:ISACTIVE:MAP_SEARCH" target="lm_search:active" />
+			<!-- DynWorld session gating (pure XML, flag written by
+			     minimap_view.cpp): in a dyn session there is no continent, so the
+			     blank stock map, the parent-map button and the stock landmark
+			     search are hidden and the dyn tile view is the map surface. In a
+			     legacy session the dyn view stays inert (self-gated) and the stock
+			     window behaves exactly as before. -->
+			<link expr="not(@LOCAL:DYNWORLD:IN_SESSION)" target="ui:interface:map:content:map_content:actual_map:active" />
+			<link expr="not(@LOCAL:DYNWORLD:IN_SESSION)" target="ui:interface:map:content:map_content:map_back:active" />
+			<link expr="not(@LOCAL:DYNWORLD:IN_SESSION)" target="ui:interface:map:content:map_content:lm_search_btn:active" />
+			<link expr="and(@UI:VARIABLES:ISACTIVE:MAP_SEARCH, not(@LOCAL:DYNWORLD:IN_SESSION))" target="lm_search:active" />
 
 		</group>		
 	</group>
@@ -562,18 +597,6 @@
 <tree node="map">
 </tree>
 <tree node="respawn_map">
-</tree>
-
-
-	<!-- DynWorld minimap: world-anchored tile viewport (see docs/DynMinimap.md).
-	     Independent of the stock map windows; inert outside dynworld sessions. -->
-	<group id="dyn_minimap" type="dynminimap" w="200" h="200" posref="TR TR" x="-16" y="-330"
-		movable="false" active="true" resizer="false"
-		view_meters="768" min_view_meters="256" max_view_meters="4096"
-		follow="true" browsable="true" clamp_margin="0"
-		bg_color="20 24 28 200" player_color="255 255 255 255"
-	/>
-<tree node="dyn_minimap">
 </tree>
 
 </interface_config>

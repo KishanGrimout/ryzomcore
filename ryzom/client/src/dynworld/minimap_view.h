@@ -64,6 +64,12 @@ public:
 	virtual void setActive(bool state) NL_OVERRIDE;
 	virtual bool handleEvent(const NLGUI::CEventDescriptor &event) NL_OVERRIDE;
 
+	/// Zoom one step around the view center: \a factor > 1 zooms in. The
+	/// view width is clamped to the configured min/max.
+	void zoomStep(float factor);
+	/// Follow the player again (same semantics as CGroupMap::centerOnPlayer).
+	void centerOnPlayer();
+
 	REFLECT_EXPORT_START(CGroupDynMinimap, CInterfaceGroup)
 	REFLECT_EXPORT_END
 
