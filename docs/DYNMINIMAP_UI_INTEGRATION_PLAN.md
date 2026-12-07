@@ -13,8 +13,8 @@ phases and progress. Client runtime/validation environment:
 [`docs/DynClientRuntime.md`](DynClientRuntime.md),
 [`docs/TestEnvironmentNotes.md`](TestEnvironmentNotes.md).
 
-Status: **in progress** (started 2026-12-06; P0/P1 implemented 2026-12-07,
-live validation pending).
+Status: **in progress** (started 2026-12-06; P0/P1 implemented 2026-12-07;
+P2 validated live 2026-12-07).
 
 ## Current state (facts)
 
@@ -206,9 +206,31 @@ live validation pending).
   `map.xml` (`view_meters` fresh). Zoom (`_ViewMeters`) is a plain member —
   mutated only by `zoomStep`/wheel, not bound to any DB node → session-local.
 
-**Remaining runtime-only checks** (need a live client in a dyn session):
-resize/maximize/restore while exploring → no tile flicker/holes;
-`dyn_minimap state` → resident budget tracking the visible cell count.
+**Findings (runtime pass, 2026-12-07 — live-tested by user)**
+
+- Resize, zoom in/out, pan, header buttons and player tracking all behave
+  correctly at window sizes (map rendering comparable to the previous
+  overlay integration); no tile flicker/holes observed.
+- `dyn_minimap state` run twice at two zoom levels; resident budget tracked
+  the visible cell count as expected.
+
+**Follow-up: pan cursor & player marker icon (2026-12-07, uncommitted)**
+
+- Pan cursor: added a stock-safe virtual
+  `CGroupInterface::isPanningMap(bool&)` (default: no-op false, in
+  `nel/include/nel/gui/interface_group.h`) and a branch in
+  `CViewPointerRyzom::drawPan` (`ryzom/client/src/interface_v3/
+  view_pointer_ryzom.cpp`) that consults it and draws `curs_pan.tga`/
+  `curs_can_pan.tga` for any group answering true — `CGroupDynMinimap`
+  overrides it from `_Panning`. Residual shared-code change (header virtual +
+  pointer branch), **strippable** if dynworld ever moves off the shared
+  pointer; see `docs/DynMinimap.md` § Footprint.
+- Player marker icon: `CGroupDynMinimap::drawPlayerMarker` now lazily loads
+  an optional `player_pos_tex` attribute (default `player_pos.tga`, same
+  asset as stock `CGroupMap::loadPlayerPos`) and draws a heading-rotated
+  driver quad (own scissor save/restore, `CQuadColorUV` math mirrored from
+  `CGroupMap::draw`); falls back to the old circle markers if the texture
+  fails to load. Dynworld-owned code only.
 
 ### P3 — user landmarks on the dyn map
 
@@ -282,6 +304,6 @@ resize/maximize/restore while exploring → no tile flicker/holes;
 |---|---|---|
 | P0 | code done, live validation pending | floating overlay removed; window sibling + XML gating + `dynmap_sync` in place; compile OK; first live pass fine except the 0x0-button anchor bug (fixed 2026-12-07, re-validation pending) |
 | P1 | code done, live validation pending | `zoomStep`/`centerOnPlayer` + `dynmap_*` dispatchers with stock fallback; buttons repointed; compile OK |
-| P2 | static checks done 2026-12-07, runtime checks pending | budget math, header-view path, save/restore verified statically (see P2 findings); live resize + `dyn_minimap state` checks remain |
+| P2 | done 2026-12-07 | static pass (budget math, header views, save/restore) + live pass (resize/zoom/pan/buttons/tracking OK, `dyn_minimap state` at 2 zoom levels); pan-cursor & player-icon follow-up implemented, live validation of those two pending |
 | P3 | pending | landmark store + view controls |
 | P4 | pending | consolidate into `docs/DynMinimap.md` once validated |

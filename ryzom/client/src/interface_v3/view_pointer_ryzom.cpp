@@ -175,6 +175,20 @@ bool CViewPointerRyzom::drawPan(CCtrlBase* pCB, NLMISC::CRGBA col)
 		drawCursor(texId, col, 0);
 		return true;
 	}
+
+	// Strippable dynworld extension (dyn minimap UI integration): groups that
+	// advertise themselves as pannable maps reuse the stock pan cursors. See
+	// CInterfaceGroup::isPanningMap; the stock CGroupMap path above is unchanged.
+	CInterfaceGroup *pg = dynamic_cast<CInterfaceGroup *>(pCB);
+	if (pg != nullptr)
+	{
+		bool panning = false;
+		if (pg->isPanningMap(panning))
+		{
+			drawCursor(panning ? _TxIdPan : _TxIdCanPan, col, 0);
+			return true;
+		}
+	}
 	return false;
 }
 

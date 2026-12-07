@@ -26,7 +26,12 @@
 #include "nel/gui/db_manager.h"
 #include "nel/gui/view_renderer.h"
 #include "nel/gui/widget_manager.h"
+#include "nel/3d/u_texture.h"
+#include "nel/misc/bitmap.h"
 #include "nel/misc/cdb_leaf.h"
+#include "nel/misc/file.h"
+#include "nel/misc/geom_ext.h"
+#include "nel/misc/path.h"
 #include "nel/misc/factory.h"
 #include "nel/misc/xml_auto_ptr.h"
 
@@ -96,6 +101,11 @@ CGroupDynMinimap::CGroupDynMinimap(const TCtorParam &param)
 , _BgColor(CRGBA(20, 24, 28, 200))
 , _PlayerColor(CRGBA(255, 255, 255, 255))
 , _ClampMarginMeters(0.f)
+, _PlayerPosTexName("player_pos.tga")
+, _PlayerPosTF(nullptr)
+, _PlayerPosTexW(0)
+, _PlayerPosTexH(0)
+, _PlayerPosLoadFailure(false)
 , _FollowPlayer(true)
 , _Panning(false)
 , _StartXForPanning(0)
@@ -115,6 +125,14 @@ CGroupDynMinimap::~CGroupDynMinimap()
 	// Give the raised resident budget back; a still-visible sibling view
 	// raises it again on its next draw.
 	dynMinimapCapture().setResidentBudget(DefaultResidentBudget);
+	if (Driver)
+	{
+		if (!_PlayerPosMaterial.empty())
+			Driver->deleteMaterial(_PlayerPosMaterial);
+		if (_PlayerPosTF)
+			Driver->deleteTextureFile(_PlayerPosTF);
+	}
+	_PlayerPosTF = nullptr;
 }
 
 // ***************************************************************************
@@ -140,6 +158,9 @@ bool CGroupDynMinimap::parse(xmlNodePtr cur, CInterfaceGroup *parentGroup)
 	if (prop) _BgColor = convertColor(prop);
 	prop = (char*) xmlGetProp(cur, (xmlChar*)"player_color");
 	if (prop) _PlayerColor = convertColor(prop);
+	// Same icon the stock map window uses (CGroupMap player_pos_tex).
+	prop = (char*) xmlGetProp(cur, (xmlChar*)"player_pos_tex");
+	if (prop) _PlayerPosTexName = (const char*)prop;
 
 	_ViewMeters = std::min(std::max(_ViewMeters, _MinViewMeters), _MaxViewMeters);
 	_FollowPlayer = _FollowByDefault;
@@ -365,6 +386,64 @@ void CGroupDynMinimap::drawTiles(CViewRenderer &vr, double centerX, double cente
 
 // ***************************************************************************
 
+void CGroupDynMinimap::loadPlayerPos()
+{
+	if (_PlayerPosLoadFailure)
+		return;
+	_PlayerPosLoadFailure = true;
+	if (Driver == nullptr)
+		return;
+	if (_PlayerPosMaterial.empty())
+	{
+		_PlayerPosMaterial = Driver->createMaterial();
+		if (_PlayerPosMaterial.empty())
+			return;
+		// Same driver setup as the stock CGroupMap player icon.
+		_PlayerPosMaterial.initUnlit();
+		_PlayerPosMaterial.setSrcBlend(UMaterial::srcalpha);
+		_PlayerPosMaterial.setDstBlend(UMaterial::invsrcalpha);
+		_PlayerPosMaterial.setBlend(true);
+		_PlayerPosMaterial.setZFunc(UMaterial::always);
+		_PlayerPosMaterial.setZWrite(false);
+	}
+	std::string fullName = NLMISC::CPath::lookup(_PlayerPosTexName, false, false);
+	if (fullName.empty())
+	{
+		nlwarning("DYNMINI: cannot find player pos texture '%s'", _PlayerPosTexName.c_str());
+		return;
+	}
+	uint32 w, h;
+	NLMISC::CIFile bm;
+	if (bm.open(fullName))
+	{
+		try
+		{
+			NLMISC::CBitmap::loadSize(fullName, w, h);
+		}
+		catch (const NLMISC::Exception &e)
+		{
+			nlwarning("DYNMINI: %s", e.what());
+			return;
+		}
+	}
+	else
+	{
+		nlwarning("DYNMINI: cannot open player pos texture '%s'", fullName.c_str());
+		return;
+	}
+	_PlayerPosTF = Driver->createTextureFile(fullName);
+	if (!_PlayerPosTF)
+		return;
+	_PlayerPosTF->setWrapS(NL3D::UTexture::Clamp);
+	_PlayerPosTF->setWrapT(NL3D::UTexture::Clamp);
+	_PlayerPosTexW = w;
+	_PlayerPosTexH = h;
+	_PlayerPosMaterial.setTexture(_PlayerPosTF);
+	_PlayerPosLoadFailure = false;
+}
+
+// ***************************************************************************
+
 void CGroupDynMinimap::drawPlayerMarker(CViewRenderer &vr, double centerX, double centerY, float pxPerMeter)
 {
 	CEntityCL *user = EntitiesMngr.entity(0);
@@ -376,6 +455,59 @@ void CGroupDynMinimap::drawPlayerMarker(CViewRenderer &vr, double centerX, doubl
 	const float sy = (float)(_YReal + (pos.y - centerY) * pxPerMeter + _HReal * 0.5);
 
 	CRGBA gcol = CWidgetManager::getInstance()->getGlobalColorForContent();
+
+	if (!_PlayerPosTF && !_PlayerPosLoadFailure)
+		loadPlayerPos();
+
+	if (_PlayerPosTF != nullptr && _PlayerPosTexW != 0 && _PlayerPosTexH != 0)
+	{
+		// Same heading-rotated icon as the stock map window (CGroupMap::draw):
+		// flush the view-renderer batch, then draw the icon immediately through
+		// the driver with the current clip window as scissor.
+		vr.flush();
+		NL3D::CScissor oldScissor = Driver->getScissor();
+		sint32 clipX, clipY, clipW, clipH;
+		vr.getClipWindow(clipX, clipY, clipW, clipH);
+		uint32 sw, sh;
+		vr.getScreenSize(sw, sh);
+		NL3D::CScissor newScissor;
+		newScissor.X = clipX / (float)sw;
+		newScissor.Y = clipY / (float)sh;
+		newScissor.Width = clipW / (float)sw;
+		newScissor.Height = clipH / (float)sh;
+		Driver->setScissor(newScissor);
+
+		// Rotated bitmap: the icon tip points along the player heading.
+		const NLMISC::CVector &front3f = user->front();
+		NLMISC::CVector2f front(front3f.x, front3f.y);
+		NLMISC::CVector2f right(front3f.y, -front3f.x);
+		NLMISC::CVector center(sx, sy, 0.f);
+		NLMISC::CQuadColorUV quv;
+		quv.V0 = center - 0.5f * (float)_PlayerPosTexW * right - 0.5f * (float)_PlayerPosTexH * front;
+		quv.V1 = center + 0.5f * (float)_PlayerPosTexW * right - 0.5f * (float)_PlayerPosTexH * front;
+		quv.V2 = center + 0.5f * (float)_PlayerPosTexW * right + 0.5f * (float)_PlayerPosTexH * front;
+		quv.V3 = center - 0.5f * (float)_PlayerPosTexW * right + 0.5f * (float)_PlayerPosTexH * front;
+		quv.Uv0.set(0.f, 1.f);
+		quv.Uv1.set(1.f, 1.f);
+		quv.Uv2.set(1.f, 0.f);
+		quv.Uv3.set(0.f, 0.f);
+		CRGBA col(255, 255, 255, gcol.A);
+		quv.Color0 = quv.Color1 = quv.Color2 = quv.Color3 = col;
+		quv.V0.x /= (float)sw;
+		quv.V0.y /= (float)sh;
+		quv.V1.x /= (float)sw;
+		quv.V1.y /= (float)sh;
+		quv.V2.x /= (float)sw;
+		quv.V2.y /= (float)sh;
+		quv.V3.x /= (float)sw;
+		quv.V3.y /= (float)sh;
+		Driver->drawQuads(&quv, 1, _PlayerPosMaterial);
+
+		Driver->setScissor(oldScissor);
+		return;
+	}
+
+	// Fallback (icon missing or failed to load): flat marker circles.
 	CRGBA outer = _PlayerColor;
 	outer.A = (uint8)(((sint32)outer.A * ((sint32)gcol.A + 1)) >> 8);
 	CRGBA inner = CRGBA(0, 0, 0, outer.A);

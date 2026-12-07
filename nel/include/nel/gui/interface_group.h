@@ -66,6 +66,13 @@ namespace NLGUI
 		virtual void addCtrl  (CCtrlBase *child, sint eltOrder = -1);
 		virtual void addGroup (CInterfaceGroup *child, sint eltOrder = -1);
 
+		/// Pannable map-like group under the pointer: the pointer view shows the
+		/// stock pan cursors (can-pan on hover, pan while dragging). Sets \p panning
+		/// to whether the group is being panned right now. Stock-safe default:
+		/// not a pannable map (consulted by CViewPointerRyzom::drawPan; stock
+		/// CGroupMap keeps its own dedicated branch there).
+		virtual bool isPanningMap(bool &panning) const { panning = false; return false; }
+
 		CViewBase*		 getView (const std::string &id);
 		CCtrlBase*		 getCtrl (const std::string &id);
 		CInterfaceGroup* getGroup(const std::string &id) const;

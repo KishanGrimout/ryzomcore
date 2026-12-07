@@ -30,6 +30,7 @@
 namespace NL3D
 {
 	class UMaterial;
+	class UTextureFile;
 }
 
 namespace NLGUI
@@ -64,6 +65,14 @@ public:
 	virtual void setActive(bool state) NL_OVERRIDE;
 	virtual bool handleEvent(const NLGUI::CEventDescriptor &event) NL_OVERRIDE;
 
+	/// Pannable map: the pointer shows the stock pan cursors while over the
+	/// view (see CViewPointerRyzom::drawPan).
+	virtual bool isPanningMap(bool &panning) const NL_OVERRIDE
+	{
+		panning = _Panning;
+		return true;
+	}
+
 	/// Zoom one step around the view center: \a factor > 1 zooms in. The
 	/// view width is clamped to the configured min/max.
 	void zoomStep(float factor);
@@ -91,6 +100,9 @@ private:
 	void drawTiles(NLGUI::CViewRenderer &vr, double centerX, double centerY, float pxPerMeter);
 	void drawPlayerMarker(NLGUI::CViewRenderer &vr, double centerX, double centerY, float pxPerMeter);
 	void drawEntityDots(NLGUI::CViewRenderer &vr, double centerX, double centerY, float pxPerMeter);
+	/// Load the stock player-position icon (same texture file and driver setup
+	/// as CGroupMap::loadPlayerPos); lazily on first draw, once-only on failure.
+	void loadPlayerPos();
 
 	// XML settings.
 	float _ViewMeters;		// view width in meters (zoom is this value)
@@ -101,9 +113,16 @@ private:
 	NLMISC::CRGBA _BgColor;
 	NLMISC::CRGBA _PlayerColor;
 	float _ClampMarginMeters;
+	std::string _PlayerPosTexName;	// heading-rotated player icon (stock map icon)
 
 	// Runtime state.
 	NL3D::UMaterial _Material;	// blank until parse created it (no Driver yet)
+	// Stock player-position icon (player_pos.tga), driver-drawn like CGroupMap.
+	NL3D::UMaterial _PlayerPosMaterial;
+	NL3D::UTextureFile *_PlayerPosTF;
+	uint _PlayerPosTexW;
+	uint _PlayerPosTexH;
+	bool _PlayerPosLoadFailure;
 	bool _FollowPlayer;			// center on the player until the first pan
 	bool _Panning;
 	sint32 _StartXForPanning;
