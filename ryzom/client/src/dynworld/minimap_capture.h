@@ -73,6 +73,18 @@ public:
 	/// stored tile and any future on-disk store.
 	static const float TileMeters;
 	static const uint TilePixels;
+	/// Per-tile lod coverage mask resolution: one byte per cell, a cell spans
+	/// TilePixels / LodMaskPixels = 4 px = 2 m. The mask holds the finest lod
+	/// that rendered each cell of the stored image (255 = no content), so a
+	/// later pass can refuse a coarser pixel over a finer stored one even when
+	/// the pass mixes lods across the tile. It is session-local: a tile
+	/// adopted from the disk store has no mask and falls back to the
+	/// tile-level rule.
+	static const uint LodMaskPixels;
+	/// Alpha tag base the capture shader writes per pixel (lod N -> TagBase +
+	/// N, see dyn_landscape_fp.glsl). 16 keeps the tag clear of the opaque
+	/// alpha (255) that untagged pixels and the background carry.
+	static const uint8 LodTagBase;
 
 	CDynMinimapCapture();
 
@@ -211,13 +223,15 @@ private:
 		bool Captured;	// a pass ran for this tile (its image is in the store)
 		bool Blank;		// no resident mesh was found (retry when meshes arrive)
 		bool RenderTarget;	// Texture is an offscreen target, not a loaded image
-		/// Finest lod index that contributed to the stored image (0 = finest).
-		/// A later pass whose finest overlapping mesh is coarser must not
-		/// replace its content (a re-capture made while the fine lods paged
-		/// out would otherwise degrade an already-fine tile). Tiles adopted
-		/// from the disk store start at 0: assume fine, never degrade, and let
-		/// the next real capture set the truth.
+		/// Finest lod index of the stored image (0 = finest). Used as the
+		/// tile-level fallback when LodMask is unavailable (tile adopted from
+		/// disk, or evicted and reloaded), where it makes a coarse re-capture
+		/// keep the stored image instead of degrading it.
 		sint32 BestLod;
+		/// Finest lod per 2 m cell of the stored image (see LodMaskPixels);
+		/// empty when not known. Dropped with the texture on LRU eviction to
+		/// keep the memory bounded.
+		std::vector<uint8> LodMask;
 	};
 
 	/// Player position -> integer tile index (floor division).
@@ -249,21 +263,28 @@ private:
 	/// Read a tile image from the store into \a bitmap (upright). False when
 	/// the tile has no file or the file cannot be decoded.
 	bool loadTileBitmap(TTileKey key, NLMISC::CBitmap& bitmap) const;
-	/// Composite \a image over the stored image of \a key: a pixel the new
-	/// pass left as neutral background keeps the stored pixel, so a capture
-	/// that lost mesh coverage (the player moved away, a lod transition is
-	/// still generating) can never punch a hole into an existing map. New
-	/// content always wins, except when \a storedWins is set (the pass is
-	/// coarser than the image that produced the store, see STile::BestLod):
-	/// then every stored pixel survives and the new pass only fills the
-	/// stored background, so a fine image is never downgraded. \a filled
-	/// receives the number of pixels the stored image supplied,
-	/// \a addedFromPass the number of pixels the new pass supplied where the
-	/// store had background (used to know whether a coarser pass added
-	/// anything worth writing back). Returns true when the stored image was
-	/// used (the caller must refresh the resident texture from the composite).
-	bool compositeOverStored(TTileKey key, NLMISC::CBitmap& image, bool storedWins,
-		uint *filled = nullptr, uint *addedFromPass = nullptr) const;
+	/// Composite \a image over the stored image of \a key. \a passLod is the
+	/// per-pixel lod of the new pass, indexed `y * TilePixels + x` (empty when
+	/// unavailable); the rule is per pixel: a stored pixel survives where the
+	/// pass left background, and also where the stored pixel came from a
+	/// *finer* lod than the pass pixel (the stored side is the per-cell mask,
+	/// conservative). When \a passLod is empty the tile-level fallback
+	/// applies: a pass whose finest lod (\a passFinestLod) is coarser than
+	/// STile::BestLod keeps the whole stored content and only fills its
+	/// background. Updates \a tile's LodMask/BestLod from the resulting image.
+	/// \a changed is set when the composite differs from the stored image (the
+	/// caller skips the re-encode otherwise). Returns true when a stored image
+	/// was found and used.
+	bool compositeOverStored(TTileKey key, NLMISC::CBitmap& image,
+		const std::vector<uint8>& passLod, sint32 passFinestLod, STile& tile, bool& changed);
+
+	/// Extract the capture shader's lod tag from \a image's alpha (TagBase+lod;
+	/// see the landscape fragment stage), reset every alpha byte to opaque and
+	/// return the per-pixel lod array (`y * TilePixels + x`, 255 = pixel not
+	/// tagged). Returns false when no tag is found (the shader was not
+	/// reloaded, or the pass drew nothing), leaving the caller on the
+	/// tile-level fallback.
+	bool takePassLod(NLMISC::CBitmap& image, std::vector<uint8>& passLod) const;
 
 	/// Hand one tile image to the dyn world worker pool. The capture only pays
 	/// the read-back: PNG encoding is ~100 ms and must not block the frame.

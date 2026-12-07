@@ -372,32 +372,37 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
   visible in play: capture one tile per window, or read back through a pixel
   buffer object (async `glReadPixels`) so the GPU stall leaves the frame.
   Measure with `lastMs` in `dyn_minimap state` and the `DYNHITCH` gap lines.
-- **CLOSED — detail resolution of stored tiles (opened 2026-12-05, fixed 2026-12-06):**
+- **CLOSED — detail resolution of stored tiles (opened 2026-12-05, fixed
+  2026-12-06 in two passes):**
   as the player moves away from an area, the map used to lose resolution there:
   the tiles were re-captured while the fine LODs had paged out near the old
   position, so the coarse-LOD pass *overwrote* the finer store content (the
   composite only protected background pixels — new content always won, and a
-  coarse mesh covering a previously fine-captured pixel is new content). Fix:
-  the pass now reports the finest LOD it actually drew
+  coarse mesh covering a previously fine-captured pixel is new content). First
+  fix: the pass reports the finest LOD it drew
   (`CDynLandscape::renderTopDown(center, extent, finestLod)`) and each tile
   remembers the finest LOD of its stored image (`STile::BestLod`; disk-adopted
-  tiles start at 0 = finest, so adoption can never degrade). A re-capture
-  whose pass is coarser than `BestLod` composites in *stored-wins* mode: every
-  stored pixel survives and the coarse pass only fills the store's own
-  background (logged as `composite ... stored wins (coarser pass), ... coarse
-  pass added N px`), and a downgrade that adds nothing is not re-written. A
-  later fine pass updates normally and becomes the new `BestLod`. Details in
-  `docs/DynMinimap.md`. **Live check pending:** walk away from a fine tile and
-  compare its montage crop before/after (the `coarser pass` log lines should
-  appear and the fine pixels must survive).
+  tiles start at 0 = finest); a pass coarser than `BestLod` composites in
+  stored-wins mode. The live re-check showed the *mixed-lod* case still
+  degraded: a pass can reach the finest LOD in one corner while most of its
+  content is coarser, so `passFinestLod > BestLod` never fires. Second fix —
+  per-pixel protection with a per-cell stored mask: the capture shader tags
+  every pixel's alpha with the lod that drew it (the map pass disables the
+  material's blend so the tag stays in alpha), the tile keeps a 128×128
+  `LodMask` (one cell = 2 m) of the finest lod per cell, and the composite
+  keeps a stored pixel wherever the store is strictly finer than that pass
+  pixel. `BestLod` remains the fallback for maskless tiles (adopted/evicted). Details in `docs/DynMinimap.md`. **Live check pending:**
+  walk away from a fine tile and compare its montage crop before/after (the
+  `kept finer` / `coarser pass` log lines should appear and the detail must
+  survive).
 - **CLOSED — montage output truncation (opened 2026-12-05, fixed 2026-12-06):**
   `dyn_minimap montage` used to trim the explored area to a fixed 6×6 tiles
   centered on the last capture. It now composes **every** stored tile; when the
   span exceeds 4096 px per axis the per-tile images are downsampled by a power
   of two (down to 16 px per tile) instead of being dropped, and the log line
   reports the scale (`montage ... (scale 1/N)`). No truncation path remains.
-  **Live check pending:** dump a montage of an area wider than 6 tiles and
-  verify the edge tiles are present (possibly downsampled).
+  **Validated 2026-12-06:** a montage wider than 6 tiles contains every stored
+  tile (downsampled where needed).
 
 ## 8. Progress
 
@@ -773,7 +778,9 @@ Retarget the P0 pass to the fixed world grid and make exploration accumulate.
   - AC4.2: `docs/DynMinimap.md` is the canonical system doc (added to the ToC;
     code-comment and `DynClientRuntime.md` references point at it). This plan
     stays as the decisions/history record only.
-  - **Follow-up fixes (2026-12-06):** the stored-tile detail rule and the
-    montage downsample are implemented and compile clean in the Release client;
-    the two live checks recorded in §7 are the next sandbox steps. Their code
-    notes live in `docs/DynMinimap.md`.
+  - **Follow-up fixes (2026-12-06):** the stored-tile detail rule was
+    strengthened to a per-cell lod mask after the live re-check showed the
+    tile-level rule missed mixed-lod passes; the montage downsample was
+    validated live. The per-cell rule compiles clean in the Release client and
+    its walk-away live check is the remaining sandbox step (see §7). Code notes
+    live in `docs/DynMinimap.md`.

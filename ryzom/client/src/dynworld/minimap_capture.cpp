@@ -52,6 +52,11 @@ using namespace NL3D;
 
 const float CDynMinimapCapture::TileMeters = 256.f;
 const uint CDynMinimapCapture::TilePixels = 512;
+// 128 cells across a 512 px tile: one mask cell is 4 px = 2 m. The mask is
+// conservative at the edges (the finest lod of any pixel in a cell wins), which
+// can only over-protect a stored pixel, never degrade one.
+const uint CDynMinimapCapture::LodMaskPixels = 128;
+const uint8 CDynMinimapCapture::LodTagBase = 16;
 
 // Store tiles are 512 px, but the map view is only a few hundred pixels wide
 // even at the closest zoom, so a full-resolution texture is wasted memory. The
@@ -491,13 +496,76 @@ static ITexture* makeViewTexture(IDriver& driver, const CBitmap& bitmap)
 	return makeStoreImageTexture(driver, view);
 }
 
-bool CDynMinimapCapture::compositeOverStored(TTileKey key, CBitmap& image, bool storedWins,
-	uint *filled, uint *addedFromPass) const
+bool CDynMinimapCapture::takePassLod(CBitmap& image, std::vector<uint8>& passLod) const
 {
-	if (filled != nullptr)
-		*filled = 0;
-	if (addedFromPass != nullptr)
-		*addedFromPass = 0;
+	passLod.clear();
+	const uint width = image.getWidth();
+	const uint height = image.getHeight();
+	if (width == 0 || height == 0)
+		return false;
+
+	// Only a full-size tile can carry a usable mask, but the alpha reset must
+	// run even on a cropped read-back (a small window) so the tag never leaks
+	// into the stored image.
+	const bool fullSize = (width == TilePixels && height == TilePixels);
+	const uint pixelCount = width * height;
+	std::vector<uint8> lods(fullSize ? pixelCount : 0, (uint8)255);
+	uint8 *px = image.getPixels().getPtr();
+	uint tagged = 0;
+	for (uint i = 0; i < pixelCount; ++i, px += 4)
+	{
+		const uint8 tag = px[3];
+		// The store, the view and the dumps are opaque: the tag is read here
+		// and never leaves the capture path.
+		px[3] = 255;
+		if (fullSize && tag >= LodTagBase && tag < LodTagBase + LOD_COUNT)
+		{
+			++tagged;
+			lods[i] = uint8(tag - LodTagBase);
+		}
+	}
+	if (!fullSize || tagged == 0)
+	{
+		// Cropped read-back, or the capture shader did not tag its pixels (not
+		// reloaded yet): the caller falls back to the tile-level rule.
+		nldebug("DYNMINI: capture pass has no lod tag (cropped read-back or shader not reloaded?)");
+		return false;
+	}
+	passLod.swap(lods);
+	return true;
+}
+
+/// Downsample a per-pixel pass lod array (255 = no content) into the stored
+/// per-cell mask: each cell keeps the finest (minimum) lod that covers it, so
+/// the stored mask can only over-protect when the image is compared later.
+static void buildLodMaskFromPass(const std::vector<uint8>& passLod,
+	std::vector<uint8>& mask)
+{
+	const uint pixels = CDynMinimapCapture::TilePixels;
+	const uint cells = CDynMinimapCapture::LodMaskPixels;
+	mask.assign(cells * cells, (uint8)255);
+	if (passLod.size() != pixels * pixels)
+		return;
+	const uint blockSize = pixels / cells;
+	if (blockSize == 0 || blockSize * cells != pixels)
+		return;
+	for (uint y = 0; y < pixels; ++y)
+	{
+		const uint8 *row = &passLod[y * pixels];
+		uint8 *cellRow = &mask[(y / blockSize) * cells];
+		for (uint x = 0; x < pixels; ++x)
+		{
+			uint8 &cell = cellRow[x / blockSize];
+			if (row[x] < cell)
+				cell = row[x];
+		}
+	}
+}
+
+bool CDynMinimapCapture::compositeOverStored(TTileKey key, CBitmap& image,
+	const std::vector<uint8>& passLod, sint32 passFinestLod, STile& tile, bool& changed)
+{
+	changed = false;
 	CBitmap old;
 	if (!loadTileBitmap(key, old))
 	{
@@ -515,61 +583,110 @@ bool CDynMinimapCapture::compositeOverStored(TTileKey key, CBitmap& image, bool 
 		return false;
 	}
 
+	const uint maskCells = LodMaskPixels * LodMaskPixels;
+	const uint pixelCount = TilePixels * TilePixels;
+	const bool havePassLod = passLod.size() == pixelCount;
+	const bool haveStoredMask = tile.LodMask.size() == maskCells;
+	const uint blockSize = TilePixels / LodMaskPixels;
+	const uint8 fallbackStoredLod = uint8(std::min<sint32>(LOD_COUNT - 1, std::max<sint32>(0, tile.BestLod)));
+	const uint8 fallbackPassLod = uint8(std::min<sint32>(LOD_COUNT - 1, std::max<sint32>(0, passFinestLod)));
+
+	std::vector<uint8> resultMask(maskCells, (uint8)255);
 	uint8 *dst = image.getPixels().getPtr();
 	const uint8 *src = old.getPixels().getPtr();
-	const uint count = image.getWidth() * image.getHeight();
 	uint passBackground = 0;
-	uint kept = 0;
-	uint added = 0;
-	for (uint i = 0; i < count; ++i, dst += 4, src += 4)
+	uint filled = 0;	// stored pixel put back where the pass had background
+	uint kept = 0;		// stored pixel kept because it is finer than the pass
+	uint replaced = 0;	// pass pixel that replaces different stored content
+	for (uint y = 0; y < TilePixels; ++y)
 	{
-		if (!storedWins)
+		const uint maskRow = (y / blockSize) * LodMaskPixels;
+		const uint pixelRow = y * TilePixels;
+		for (uint x = 0; x < TilePixels; ++x, dst += 4, src += 4)
 		{
-			// New content wins; the stored pixel only survives where the new
-			// pass rendered the neutral background (no resident mesh there).
-			if (isMinimapBackgroundPixel(dst))
+			const uint cell = maskRow + x / blockSize;
+			const bool dstBackground = isMinimapBackgroundPixel(dst);
+			const bool srcBackground = isMinimapBackgroundPixel(src);
+			uint8 newLod = 255;
+			if (!dstBackground)
+			{
+				if (havePassLod)
+					newLod = passLod[pixelRow + x];
+				// Untagged content (shader not reloaded) falls back to the
+				// pass's finest lod for the whole tile.
+				if (newLod == 255)
+					newLod = fallbackPassLod;
+			}
+			uint8 storedLod = 255;
+			if (!srcBackground)
+				storedLod = haveStoredMask ? tile.LodMask[cell] : fallbackStoredLod;
+
+			uint8 resultLod;
+			if (dstBackground)
 			{
 				++passBackground;
-				if (!isMinimapBackgroundPixel(src))
+				if (!srcBackground)
 				{
-					memcpy(dst, src, 4);
-					++kept;
+					// Hole in the new pass: the stored pixel survives.
+					if (memcmp(dst, src, 4) != 0)
+					{
+						memcpy(dst, src, 4);
+						changed = true;
+					}
+					++filled;
+					resultLod = storedLod;
+				}
+				else
+				{
+					resultLod = 255;
 				}
 			}
-		}
-		else
-		{
-			// The pass is coarser than the image that produced the store: a
-			// stored pixel always wins, and the coarse content only fills
-			// where the store has nothing (a hole at the edge of the finer
-			// capture). This is what keeps a fine tile from degrading when it
-			// is re-captured while its fine lods have paged out.
-			if (isMinimapBackgroundPixel(dst))
-				++passBackground;
-			if (!isMinimapBackgroundPixel(src))
+			else if (!srcBackground && storedLod < newLod)
 			{
+				// A coarser pass must not replace a pixel captured at a finer
+				// lod (the reported detail-loss path: a mixed-lod pass over a
+				// stored fine tile).
 				if (memcmp(dst, src, 4) != 0)
+				{
 					memcpy(dst, src, 4);
+					changed = true;
+				}
 				++kept;
+				resultLod = storedLod;
 			}
-			else if (!isMinimapBackgroundPixel(dst))
+			else
 			{
-				++added;
+				// New content wins here. It still changes the stored image:
+				// over a stored pixel with different content, or over a
+				// stored background pixel the store did not cover.
+				if (!srcBackground)
+				{
+					++replaced;
+					if (memcmp(dst, src, 4) != 0)
+						changed = true;
+				}
+				else
+				{
+					changed = true;
+				}
+				resultLod = newLod;
 			}
+			if (resultLod < resultMask[cell])
+				resultMask[cell] = resultLod;
 		}
 	}
-	std::string detail;
-	if (storedWins)
-		detail = ", coarse pass added " + toString(added) + " px";
-	nlinfo("DYNMINI: composite tile (%d, %d): %s, pass background %u px (%.1f%%), filled %u from store%s",
-		key.first, key.second, storedWins ? "stored wins (coarser pass)" : "new content wins",
-		passBackground, 100.0 * passBackground / count, kept, detail.c_str());
-	if (filled != nullptr)
-		*filled = kept;
-	if (addedFromPass != nullptr)
-		*addedFromPass = added;
-	// The stored image was found and used as the base: the pass can never
-	// replace its content with background, even where both have a hole.
+
+	tile.LodMask.swap(resultMask);
+	// Refresh the tile-level fallback used once this mask is dropped.
+	uint8 best = 255;
+	for (uint i = 0; i < maskCells; ++i)
+		best = std::min(best, tile.LodMask[i]);
+	if (best != 255)
+		tile.BestLod = best;
+
+	nlinfo("DYNMINI: composite tile (%d, %d): %s, pass background %u px (%.1f%%), filled %u, kept finer %u, replaced %u",
+		key.first, key.second, havePassLod ? "per-pixel lod" : "tile-level lod",
+		passBackground, 100.0 * passBackground / (TilePixels * TilePixels), filled, kept, replaced);
 	return true;
 }
 
@@ -916,11 +1033,14 @@ void CDynMinimapCapture::trimResidentTiles()
 			break;
 
 		// Only the device copy goes away: the image stays in the store and is
-		// reloaded on demand, so explored areas never disappear.
+		// reloaded on demand, so explored areas never disappear. The per-cell
+		// lod mask is dropped too (see STile::LodMask); the tile-level
+		// BestLod survives as the fallback once the tile is reloaded.
 		if (lru->first.first == _LastTileX && lru->first.second == _LastTileY)
 			_LastTexture = nullptr;
 		lru->second.Texture = nullptr;
 		lru->second.RenderTarget = false;
+		lru->second.LodMask.clear();
 		++_EvictedCount;
 	}
 }
@@ -1173,11 +1293,12 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 	const sint64 startMs = CTime::getLocalTime();
 	bool rendered = false;
 	bool haveImage = false;
-	// Set when the pass is coarser than the image that produced the store
-	// (see the composite below); also drives the BestLod update.
-	bool coarserPass = false;
 	CBitmap image;
 	sint32 passFinestLod = 0;
+	// Outcome of the composite when one ran: the stored image was adopted as
+	// the base, and the resulting image differs from what is on disk.
+	bool composed = false;
+	bool composedChanged = false;
 	if (driver.setRenderTarget(tile.Texture, 0, 0, TilePixels, TilePixels))
 	{
 		CViewport fullViewport;
@@ -1207,25 +1328,80 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 			nlwarning("DYNMINI: read-back failed for tile (%d, %d)", key.first, key.second);
 		else if (_LastMeshCount > 0)
 		{
-			// A pass whose finest overlapping mesh is coarser than the mesh
-			// that produced the stored image is a downgrade: it happens when a
-			// tile is re-captured after the player walked away and the fine
-			// lods paged out. Letting it win would permanently replace fine
-			// pixels with coarse content (the composite only protected
-			// background), so a stored-wins composite keeps every stored pixel
-			// and lets the coarse pass fill only the store's own background.
-			coarserPass = hadImage && passFinestLod > tile.BestLod;
+			// The capture shader tagged every pixel with the lod that drew it
+			// (alpha = LodTagBase + lod; takePassLod reads it back and resets
+			// alpha to opaque). The per-pixel tag is compared against the
+			// tile's per-cell stored mask (finest lod per 2 m cell), so a pass
+			// that mixes lods is protected pixel by pixel.
+			std::vector<uint8> passLod;
+			const bool havePassLod = takePassLod(image, passLod);
+
 			const bool lostCoverage = hasMinimapBackgroundPixel(image);
-			uint added = 0;
-			bool composited = false;
+			const uint maskCells = LodMaskPixels * LodMaskPixels;
+			const bool haveStoredMask = tile.LodMask.size() == maskCells;
+			const uint8 fallbackStoredLod = uint8(std::min<sint32>(LOD_COUNT - 1,
+				std::max<sint32>(0, tile.BestLod)));
+
+			// Does the pass put a coarser pixel over a stored pixel that came
+			// from a finer lod? That is the reported detail-loss path: a
+			// re-capture after walking away, where the pass as a whole still
+			// reaches the finest lod somewhere in the tile but most of its
+			// content is coarser. A tile-level comparison misses it.
+			bool downgrade = false;
+			if (hadImage)
+			{
+				if (havePassLod && haveStoredMask)
+				{
+					const uint blockSize = TilePixels / LodMaskPixels;
+					for (uint y = 0; y < TilePixels && !downgrade; ++y)
+					{
+						const uint pixelRow = y * TilePixels;
+						const uint maskRow = (y / blockSize) * LodMaskPixels;
+						for (uint x = 0; x < TilePixels; ++x)
+						{
+							const uint8 passCell = passLod[pixelRow + x];
+							if (passCell == 255)
+								continue;
+							const uint8 storedCell = tile.LodMask[maskRow + x / blockSize];
+							if (storedCell != 255 && storedCell < passCell)
+							{
+								downgrade = true;
+								break;
+							}
+						}
+					}
+				}
+				else if (havePassLod)
+				{
+					// The tile has no per-cell mask (adopted from disk or
+					// evicted): compare the exact pass pixels against the
+					// tile-level hint. Fine when adopted (BestLod = 0), so a
+					// coarse pass can never degrade the store.
+					for (uint i = 0; i < TilePixels * TilePixels; ++i)
+					{
+						const uint8 passCell = passLod[i];
+						if (passCell != 255 && fallbackStoredLod < passCell)
+						{
+							downgrade = true;
+							break;
+						}
+					}
+				}
+				else if (passFinestLod > tile.BestLod)
+				{
+					// The shader did not tag the pass: tile-level rule.
+					downgrade = true;
+				}
+			}
 
 			// Never punch holes into an existing map: composite the pass over
 			// the stored image so a pixel with no resident mesh keeps the
 			// previously captured terrain (the player moved away and the far
 			// corner left every lod generation radius, a transition is still
-			// generating its coarser replacement, ...). New content always
-			// wins, except on a coarser pass (above). Only a capture that lost
-			// coverage, or a coarser pass, pays the store decode.
+			// generating its coarser replacement, ...). The composite also
+			// keeps a stored pixel that is finer than the pass pixel. It is
+			// only worth the store decode when the pass lost coverage or can
+			// degrade the store.
 			//
 			// The source of truth is the file on disk, not just the in-memory
 			// store state: hadImage is false when the store has not been
@@ -1234,22 +1410,35 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 			// valid image from a previous session. Only a tile with no image
 			// at all keeps its background - the one path that can create a
 			// holed tile.
-			if (coarserPass || lostCoverage)
-				composited = compositeOverStored(key, image, coarserPass, nullptr, &added);
-
-			if (coarserPass)
+			if (lostCoverage || downgrade)
 			{
-				if (!composited)
+				composed = compositeOverStored(key, image, passLod, passFinestLod, tile, composedChanged);
+				if (downgrade && !composed)
 					nlinfo("DYNMINI: coarser pass (lod %d) and tile (%d, %d) has no stored image: %u meshes kept",
 						passFinestLod, key.first, key.second, _LastMeshCount);
-				else
-					nlinfo("DYNMINI: coarser pass (lod %d) for tile (%d, %d) over a finer stored image (lod %d): stored content kept",
-						passFinestLod, key.first, key.second, tile.BestLod);
+				else if (downgrade)
+					nlinfo("DYNMINI: coarser pass (lod %d) for tile (%d, %d): stored content kept",
+						passFinestLod, key.first, key.second);
+				else if (!composed && lostCoverage)
+					nlinfo("DYNMINI: pass lost coverage and tile (%d, %d) has no stored image: %u meshes only, holes kept",
+						key.first, key.second, _LastMeshCount);
 			}
-			else if (!composited && lostCoverage)
+
+			if (!composed)
 			{
-				nlinfo("DYNMINI: pass lost coverage and tile (%d, %d) has no stored image: %u meshes only, holes kept",
-					key.first, key.second, _LastMeshCount);
+				// The pass is the new store content (no stored image, or no
+				// re-composite was needed): its per-cell mask becomes the
+				// tile's. When the shader did not tag the pass, keep any
+				// existing mask (it can only over-protect, never degrade) and
+				// keep the finer of the two lod hints.
+				if (havePassLod)
+				{
+					std::vector<uint8> mask;
+					buildLodMaskFromPass(passLod, mask);
+					tile.LodMask.swap(mask);
+				}
+				tile.BestLod = hadImage ? std::min(tile.BestLod, passFinestLod)
+					: passFinestLod;
 			}
 
 			// Blank passes are not stored: they carry no terrain and would
@@ -1257,10 +1446,10 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 			// queued for a retry when its meshes arrive. The encode/write runs
 			// on the store writer thread.
 			//
-			// A downgrade that had nothing to fill (the whole image came from
-			// the store) is not written back either: the file it would replace
-			// is exactly what it already holds.
-			if (!coarserPass || !composited || added > 0)
+			// A composite that left the stored image unchanged is not written
+			// back either: the file it would replace is exactly what it
+			// already holds.
+			if (!composed || composedChanged)
 				queueTileWrite(key, image);
 		}
 		if (haveImage && !dumpFileName.empty())
@@ -1306,11 +1495,9 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 	else
 	{
 		tile.Blank = (_LastMeshCount == 0);
-		// A pass at least as fine as the stored image is the new best
-		// reference; a downgrade leaves the tile's best lod untouched (its
-		// content still comes from the finer capture).
-		if (!coarserPass && _LastMeshCount > 0)
-			tile.BestLod = passFinestLod;
+		// The LodMask/BestLod of the resulting image were already set above:
+		// by the composite (which merges the stored and pass masks), or from
+		// the pass mask when the pass became the store content.
 		// Swap the render target for the upright display texture the view
 		// draws (see makeViewTexture). The RT is 512² + depth; keeping one per
 		// captured tile would let a wide viewport full of captured tiles blow

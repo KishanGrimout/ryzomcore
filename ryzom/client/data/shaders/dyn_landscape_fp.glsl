@@ -25,7 +25,9 @@
 //                     per-object light table; .y = 1 swaps the sun and point
 //                     lights for a fixed north-west hillshade in the production
 //                     path (minimap capture: time-of-day independent, relief
-//                     still readable).
+//                     still readable); .z = LodTagBase + lod while the minimap
+//                     capture draws that lod, written into the alpha channel so
+//                     the tile store knows the lod of every captured pixel.
 //
 // Semantics ported from the assembly:
 //   triplanar fetch: texture 1 on the X plane (coord zy, weight TEX1.x),
@@ -242,6 +244,15 @@ void main()
 	float alpha = texCoord2.w * landscapeParams.z;
 	if (dbg == 6)
 		alpha = 1.0;
+
+	// Map capture lod tag: renderTopDown() sets landscapeLightingParams.z to
+	// LodTagBase + lod for the lod it is drawing (map pass only). The capture
+	// reads the tag back from the alpha channel to know which lod produced
+	// each pixel, so the tile store can refuse a coarser pixel over a finer
+	// stored one even when the pass mixes lods across the tile. The store
+	// resets alpha to opaque after reading the tag.
+	if (landscapeLightingParams.y > 0.5 && landscapeLightingParams.z > 0.5)
+		alpha = landscapeLightingParams.z / 255.0;
 
 	fragColor = vec4(color, alpha);
 }

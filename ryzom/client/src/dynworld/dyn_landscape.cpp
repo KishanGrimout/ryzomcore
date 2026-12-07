@@ -1921,6 +1921,15 @@ uint CDynLandscape::renderTopDown(const CVector &center, float extent, sint32 &f
 	s_LandscapeUB->set(s_LandscapeUBOOffsets.LightingParams, 0.f, 1.f, 0.f, 0.f);
 	s_LandscapeUB->unlock();
 
+	// The map pass writes the per-pixel lod tag into the alpha channel (tagged
+	// pixels get alpha = tag / 255, see the fragment stage). The landscape
+	// material has blending enabled for the world's transition fades, and a
+	// low-alpha fragment would blend the terrain colour toward the background;
+	// every mesh drawn here is fully displayed (displayFactor == 1), so opaque
+	// blending was a no-op. Disable it for the pass so the tag only reaches the
+	// alpha channel, and restore the material afterwards.
+	m_Mat.setBlend(false);
+
 	beginRegionDraw();
 
 	uint meshCount = 0;
@@ -1932,6 +1941,13 @@ uint CDynLandscape::renderTopDown(const CVector &center, float extent, sint32 &f
 	{
 		if (draws[lod].empty())
 			continue;
+		// Tag this lod's pixels (alpha) so the capture can tell, per pixel,
+		// which lod produced the image and never replace a finer stored pixel
+		// with a coarser one (see CDynMinimapCapture::takePassLod).
+		s_LandscapeUB->lock();
+		s_LandscapeUB->set(s_LandscapeUBOOffsets.LightingParams, 0.f, 1.f,
+			float(CDynMinimapCapture::LodTagBase + lod), 0.f);
+		s_LandscapeUB->unlock();
 		_Driver->clearZBuffer();
 		for (uint i = 0; i < draws[lod].size(); ++i)
 		{
@@ -1944,6 +1960,7 @@ uint CDynLandscape::renderTopDown(const CVector &center, float extent, sint32 &f
 	}
 
 	endRegionDraw();
+	m_Mat.setBlend(true);
 
 	s_LandscapeUB->lock();
 	s_LandscapeUB->set(s_LandscapeUBOOffsets.LightingParams, 0.f, 0.f, 0.f, 0.f);
