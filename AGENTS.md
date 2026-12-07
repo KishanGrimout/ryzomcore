@@ -76,6 +76,7 @@ Plan/handoff docs:
 | `docs/DYNWORLD_MICROVEGETATION_PLAN.md` | GitHub issue #7 — reuse the stock NeL microvegetation system, planted client-side from extracted meshes on soft soil (audit, decisions D1–D4, phases P0–P5) |
 | `docs/VOXEL_PAGING_CONTENTION_PLAN.md` | voxel paging mutex contention — instrument, profile, optimize (decisions D1–D5, phases P0–P5; **closed 2026-11-20**, P4 async paging out of scope, markers kept; knowledge in `docs/VoxelVolumePaging.md`) |
 | `docs/DYNWORLD_MINIMAP_PLAN.md` | in-game minimap — ortho top-down render of the dyn terrain meshes into world-anchored tiles, north-up rectangular UI, dirty-driven debounced capture (**closed 2026-12-06**; knowledge in `docs/DynMinimap.md`) |
+| `docs/DYNMINIMAP_UI_INTEGRATION_PLAN.md` | dyn minimap into the stock MAP window — sibling overlay + DB-node session gating, `dynmap_*` button dispatchers with stock fallback, dynworld-owned user landmarks |
 
 Deployment-local (stay where they are, linked from here):
 

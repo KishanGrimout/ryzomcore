@@ -1,0 +1,226 @@
+# DynMinimap stock map-window integration plan
+
+Goal: show the dyn minimap viewport (`CGroupDynMinimap`) **inside the stock MAP
+window** (`ui:interface:map`) instead of the current always-on floating
+overlay, hide the blank stock continent map in dynworld sessions, make the
+window's stock buttons work on the dyn view, and support **user landmarks** on
+the dyn map. Legacy (non-dynworld) sessions keep the stock map window
+pixel-identical to today.
+
+Knowledge lives in [`docs/DynMinimap.md`](DynMinimap.md) (tile geometry,
+capture pipeline, store, view, pitfalls); this plan holds only decisions,
+phases and progress. Client runtime/validation environment:
+[`docs/DynClientRuntime.md`](DynClientRuntime.md),
+[`docs/TestEnvironmentNotes.md`](TestEnvironmentNotes.md).
+
+Status: **open** (started 2026-12-06).
+
+## Current state (facts)
+
+- `CGroupDynMinimap` (`ryzom/client/src/dynworld/minimap_view.*`, XML type
+  `dynminimap`) is registered in
+  `ryzom/client/src/interface_v3/register_interface_elements.cpp` (the single
+  strippable shared-code line pair, see `docs/DynMinimap.md` § Footprint) and
+  configured in `ryzom/client/data/gamedev/interfaces_v3/map.xml` as a
+  standalone 200×200 group pinned `TR TR x=-16 y=-330`, self-gated on
+  `IsInDynWorldSession` in `draw()`/`handleEvent()` (early return).
+- The stock MAP window (`map.xml`, group id `map`, type `container`,
+  `resizer="true"`, `savable="true"`) contains `map_content` with header
+  buttons (`map_back`, `zoom_in`, `zoom_out`, `center`, `lm_search_btn`), the
+  `time`/`weather` text views, a `box_widget` back (`back`) and
+  `actual_map` (type `map`, shared `CGroupMap`). A second copy exists in the
+  `respawn_map` window.
+- The header buttons fire shared action handlers registered in
+  `interface_v3/group_map.cpp` (`map_zoom_in`, `map_zoom_out`, `map_center`,
+  `map_back`) which act on `CGroupMap` only.
+- In dynworld sessions there is no continent, so `actual_map` draws only its
+  background + player spot (the empty window observed in game).
+- User landmarks in stock code live in `CContinent::UserLandMarks`
+  (`CGroupMap::addUserLandMark`/`updateUserLandMarks`/...) — unusable as-is in
+  dyn sessions (no continent object).
+- Ryzom UI mechanics available for gating without C++: `<link
+  expr="not(@...)" target="...:active"/>`, the `set` handler with
+  `dblink=...`, and `lua`/`proc` action handlers
+  (`map_proc_active`/`map_proc_deactive` already exist in `map.xml`).
+
+## Decisions
+
+- **D1 — sibling overlay, not a `CGroupMap` hook.** The dyn view stays a
+  plain `CInterfaceGroup` placed inside the map window next to `actual_map`
+  (same conclusion as `docs/DynMinimap.md` § Map view: `CGroupMap`'s
+  pan/zoom is private and has no per-tile hook). Session gating switches the
+  visible sibling; no shared `CGroupMap` change.
+- **D2 — the floating overlay is removed.** The map window is the only
+  surface. No resident-budget contention between two views (the capture's
+  LRU budget is a singleton: `setResidentBudget` per draw would fight).
+- **D3 — session gating via a local DB node + XML links, zero shared C++.**
+  Dynworld-owned code maintains `Local:DYNWORLD:IN_SESSION` (sint32 0/1);
+  pure-XML `<link>`s bind `actual_map:active` (and the dyn-only-irrelevant
+  controls) to it. No `interface_v3` C++ edit.
+- **D4 — button dispatch in dynworld-owned handlers with stock fallback.**
+  New action handlers (`dynmap_zoom_in`/`dynmap_zoom_out`/`dynmap_center`/
+  `dynmap_back`) registered from `minimap_view.cpp` (registration is a free
+  global table, no shared edit). In a dyn session they act on
+  `CGroupDynMinimap`; otherwise they forward to the stock handlers via
+  `CAHManager::runActionHandler(...)`. `map.xml` buttons repoint to the new
+  names; legacy behavior is preserved by the fallback, not by duplicated XML.
+- **D5 — user landmarks are dynworld-owned, stock menus reused.** Stock
+  landmarks hang off `CContinent`; inventing a fake continent is worse than a
+  small dynworld store. The dyn view renders landmark buttons (stock
+  `LM_user.tga` family, `CUserLandMark` colors/types) as dynamic child
+  controls and reuses the stock `user_land_mark_menu` /
+  `enter_landmark_name` UI where possible.
+- **D6 — `respawn_map` stays stock.** Death/respawn is not exercised in dyn
+  sessions yet; its `actual_map` copy is untouched (it stays blank there, as
+  today).
+
+## Footprint
+
+- Dynworld-owned code only: `ryzom/client/src/dynworld/minimap_view.*`
+  (+ a landmark store file in the same TU set if needed).
+- Data only: `ryzom/client/data/gamedev/interfaces_v3/map.xml`.
+- Shared code: **no new edits**. The existing strippable registration line
+  pair in `register_interface_elements.cpp` stays (same as today).
+
+## Phases
+
+### P0 — move the view into the window, session gating
+
+1. `CGroupDynMinimap`: maintain the `Local:DYNWORLD:IN_SESSION` DB node
+   (write-on-change; must run **before** the `IsInDynWorldSession` early
+   return in `draw()`, and in `setActive()`, so the flag also resets after
+   logout while the node can still be observed).
+2. `map.xml`:
+   - delete the standalone `dyn_minimap` group block + its `<tree>` node;
+   - add the group inside `map:content:map_content` as sibling of
+     `actual_map`: `posparent="back"`, `sizeref="wh" w="-4" h="-4" x="2"
+     y="-2"` (same inset as `actual_map`), `render_layer` above `back`,
+     keeping the current `view_meters`/`follow`/`browsable`/color settings;
+   - `<link expr="not(@Local:DYNWORLD:IN_SESSION)"
+     target="ui:interface:map:content:map_content:actual_map:active"/>` and
+     matching links to hide `map_back` (no parent-map concept in dyn mode)
+     and the landmark-search button/group in dyn sessions;
+   - add a `dynmap_sync` action step to the `map_proc_active` proc: re-syncs
+     the DB node from the C++ flag when the window is (re)activated — covers
+     the stale case "flag changed while the window was closed" (draw() does
+     not run then).
+3. Check the view renders correctly at arbitrary group sizes (it already
+   derives `pxPerMeter = _WReal / _ViewMeters` and clips to the group rect).
+
+**Acceptance**
+
+- Dyn session: opening the MAP window shows the dyn tiles filling the frame
+  (resizable), stock blank map/spot not visible, no floating overlay.
+- Legacy session: MAP window behaves exactly as before (stock map, landmarks,
+  dyn group inert); the DB node is 0.
+- Transition both ways (login/logout) with the window open and closed: no
+  stale gating state.
+
+### P1 — stock header buttons drive the dyn view
+
+1. `CGroupDynMinimap` public API: `zoomStep(float factor)` (multiplies
+   `_ViewMeters` by `1/factor`, clamped to `_MinViewMeters`/`_MaxViewMeters`,
+   anchored on the view center — matches stock center-anchored zoom) and
+   `centerOnPlayer()` (`_FollowPlayer = true`, same semantics as
+   `CGroupMap::centerOnPlayer`).
+2. Dispatcher handlers (dynworld-owned, `minimap_view.cpp`):
+   `dynmap_zoom_in` (factor 1.3), `dynmap_zoom_out` (1/1.3), `dynmap_center`,
+   `dynmap_back` (no-op in dyn mode). Non-dyn fallback: `runActionHandler`
+   of the stock handler with the caller's params.
+3. `map.xml`: repoint the four buttons' `onclick_l`/`params_l` to the
+   `dynmap_*` names (params keep the target id for the fallback path).
+   Wheel zoom (cursor-anchored) and drag-pan are untouched.
+
+**Acceptance**
+
+- Dyn session: zoom in/out/center buttons and wheel behave sensibly; pan
+  clamps to the explored-tile bounding box; `dynmap_back` does nothing
+  harmful (button hidden per P0).
+- Legacy session: buttons act on the stock map exactly as before (fallback
+  path exercised, not just compiled).
+
+### P2 — window lifecycle & store interaction at window sizes
+
+1. Verify the resident-budget derivation (`visibleTileRange` span +
+   headroom, cap 512) holds for a maximized window at max zoom-out
+   (16384 px window / 4096 m view ≈ 16×16 cells — fits; a *bigger* view
+   span than the old 200 px overlay's 17×17 must not reintroduce the
+   eviction flicker of `docs/DynMinimap.md` § Pitfalls).
+2. Confirm the `time`/`weather` header views still update (they live in
+   `map_content`, outside the gated subtree).
+3. Note the existing resolution caveat at large sizes: store tiles are 256²
+   (1 px/m); a window wider than 256 device px at the closest zoom
+   (256 m) softly undersamples — accepted trade, documented in
+   `docs/DynMinimap.md` § Tile store; revisit `ViewTilePixels` only if it
+   bothers in practice.
+4. Confirm window geometry save/restore (`savable="true"`) is unaffected;
+   zoom level stays session-local (as today).
+
+**Acceptance**
+
+- Resize/maximize/restore the map window while exploring: no tile flicker,
+  no holes, budget grows/shrinks without log spam.
+- A `dyn_minimap state` check shows the resident budget tracking the visible
+  cell count.
+
+### P3 — user landmarks on the dyn map
+
+1. Store (dynworld-owned): one file per shard next to the tile store
+   (e.g. `save/minimap/v2/512px_256m/<shardId>/landmarks`), holding
+   `(worldX, worldY, title, type)` entries; loaded with the store scan
+   (after `ShardId` is known — same gate as the tiles, see
+   `docs/DynMinimap.md` § Capture pipeline), saved on edit.
+2. View: draw landmarks as dynamic child `CCtrlButton`s (stock
+   `LM_user.tga` textures, `CUserLandMark` per-type colors) parented to the
+   dyn group; reposition on zoom/pan (world→view conversion helpers on
+   `CGroupDynMinimap`); right-click on a landmark opens the stock
+   `user_land_mark_menu`; edit/delete/rename reuse the stock
+   `enter_landmark_name` flow where it is group-agnostic — otherwise small
+   dynworld-owned handlers alongside the D4 dispatchers.
+3. Creation: right-click on the dyn view opens a dyn counterpart of
+   `world_map_right_click` (menu reuse via XML) → "create landmark" → click
+   places a landmark at the world position under the cursor.
+4. Keep landmark state independent of the tile LRU (landmarks are UI
+   children, not store tiles).
+
+**Acceptance**
+
+- Create/edit/rename/delete a landmark on the dyn map; it persists across a
+  client restart on the same shard and is absent under another shard id.
+- Landmarks track pan/zoom exactly (no drift at min/max zoom).
+- Legacy sessions: stock landmark flow untouched.
+
+### P4 — consolidation
+
+- Update `docs/DynMinimap.md` (§ Map view: window integration, button
+  dispatch, DB node, landmarks; § Debug commands unchanged) and the roadmap
+  status; strip this plan's `§` references from the tree once merged and
+  validated (per `AGENTS.md` rules).
+
+## Risks / pitfalls
+
+- **DB-node staleness:** `draw()` does not run while the window is closed —
+  the write must not be the only sync path (hence the `map_proc_active`
+  step and the `setActive()` write).
+- **Gating failure exposes both maps:** if the DB node is never written
+  (e.g. early return ordering bug), the stock blank map and the dyn view
+  overlap. P0 acceptance covers this explicitly.
+- **Handler-name collision:** `REGISTER_ACTION_HANDLER` names are global;
+  the `dynmap_*` names must not exist in stock code (grep before adding).
+- **Store-scan gate:** landmark load must respect the same
+  "wait for `ShardId`/`scanStore`" discipline as captures
+  (`docs/DynMinimap.md` § Capture pipeline) — nothing reads the store
+  directory before the scan.
+- **Two map windows:** `respawn_map` also contains an `actual_map`; links
+  added in P0 must target the `map` window's ids explicitly, not a shared
+  template (D6).
+
+## Progress
+
+| Phase | Status | Notes |
+|---|---|---|
+| P0 | pending | |
+| P1 | pending | |
+| P2 | pending | |
+| P3 | pending | |
+| P4 | pending | |
