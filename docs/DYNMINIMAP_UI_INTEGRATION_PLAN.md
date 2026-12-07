@@ -172,6 +172,44 @@ live validation pending).
 - A `dyn_minimap state` check shows the resident budget tracking the visible
   cell count.
 
+**Findings (static pass, 2026-12-07)**
+
+- *Budget derivation (item 1): verified by computation over the full zoom
+  range.* `visibleTileRange` depends only on `_ViewMeters` (tile 256 m), not
+  on window size — resizing changes `pxPerMeter` only. Worst case at max
+  zoom-out (4096 m) is 17×17 = 289 cells (the same 17×17 as the old 200 px
+  overlay), giving budget `289 + 16 = 305`, below the hard cap 512
+  (`minimap_capture.cpp` `MaxResidentBudget`) and ≈ 76 MiB of 256 KiB
+  resident textures. Budget ≥ visible cells + 16 headroom at every zoom, so
+  the LRU can never evict an on-screen tile — the fixed-budget flicker of
+  `docs/DynMinimap.md` § Pitfalls cannot recur. `setResidentBudget` logs
+  nothing, so no spam. NB: the budget is zoom-derived, not window-derived —
+  resizing does not move it (the acceptance wording above assumed it would).
+- *Header views (item 2): update path intact.* `interface_manager.cpp` writes
+  `time`/`weather` every 3 s via `getElementFromId`, the ids are unchanged,
+  both views are direct children of `map_content` (never gated by the
+  IN_SESSION links, which only touch `actual_map`/`map_back`/
+  `lm_search_btn`/`lm_search`), and `checkCoords`/`updateCoords` run on active
+  children. Live-confirmed by both P0 validation screenshots (text updates
+  in dyn sessions); position fixed by the 0×0-button anchor fix (P0
+  finding above).
+- *Resolution caveat (item 3): the doc note was stale* — it described the
+  old fixed 200×200 overlay. `docs/DynMinimap.md` § Tile store updated to the
+  window case: at the closest zoom (256 m) the viewport spans exactly one
+  tile, so a maximized frame undersamples the 256² store source by
+  `window_width / 256` (≈7.5× for 1920 px at interface scale 1.0). Accepted
+  trade; `ViewTilePixels` revisit deferred.
+- *Save/restore (item 4): unaffected.* Savable windows persist only the
+  `CGroupContainer`'s own properties; config save is opt-in via
+  `wantSerialConfig()` (default false, `CGroupDynMinimap` does not override),
+  so the dyn group never enters the save stream, and restoring re-parses
+  `map.xml` (`view_meters` fresh). Zoom (`_ViewMeters`) is a plain member —
+  mutated only by `zoomStep`/wheel, not bound to any DB node → session-local.
+
+**Remaining runtime-only checks** (need a live client in a dyn session):
+resize/maximize/restore while exploring → no tile flicker/holes;
+`dyn_minimap state` → resident budget tracking the visible cell count.
+
 ### P3 — user landmarks on the dyn map
 
 1. Store (dynworld-owned): one file per shard next to the tile store
@@ -244,6 +282,6 @@ live validation pending).
 |---|---|---|
 | P0 | code done, live validation pending | floating overlay removed; window sibling + XML gating + `dynmap_sync` in place; compile OK; first live pass fine except the 0x0-button anchor bug (fixed 2026-12-07, re-validation pending) |
 | P1 | code done, live validation pending | `zoomStep`/`centerOnPlayer` + `dynmap_*` dispatchers with stock fallback; buttons repointed; compile OK |
-| P2 | pending | runtime checks only (budget at large sizes, header views, save/restore) |
+| P2 | static checks done 2026-12-07, runtime checks pending | budget math, header-view path, save/restore verified statically (see P2 findings); live resize + `dyn_minimap state` checks remain |
 | P3 | pending | landmark store + view controls |
 | P4 | pending | consolidate into `docs/DynMinimap.md` once validated |

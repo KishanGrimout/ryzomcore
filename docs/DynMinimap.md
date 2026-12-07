@@ -163,14 +163,16 @@ spawn, see Pitfalls). The gate also covers the `invalidateAll()` reset done by
   ~128 MiB cap. Debug dumps (montage, tile) still read the full 512² PNGs.
   Evicted tiles reload from the store on demand (PNG decode on the render
   thread — move to a worker if browsing hitches).
-- Why 256² is enough for the view: the group is fixed at 200×200 logical px
-  (`resizer="false"`), so at the closest zoom (256 m) one tile fills the whole
-  group and the display needs ~200 px per tile — a 256² source (1 px/m) is
-  already oversampled. Caveat: the group's *device* size is
-  `200 × interface_scale` (default scale 1.0, user range up to 2.0), so at
-  scale > ~1.28 the closest zoom would softly undersample a 256² source. That
-  is the accepted trade for fitting a full 17×17 viewport in memory; raise
-  `ViewTilePixels` (and the cap) only if high-DPI crispness at max zoom-in
+- Why 256² is enough for the view: at the closest zoom (256 m) the viewport
+  spans exactly one tile, so the display stretches one 256² source (1 px/m)
+  over the whole map-frame width. The original fixed 200×200 overlay
+  oversampled (200 px per tile < 256). Since the P0 window integration the
+  map frame is the resizable MAP window body (256..16384 logical px ×
+  interface scale), so at the closest zoom a maximized window softly
+  undersamples the 256² source (e.g. ~7.5× for a 1920 px frame at scale 1.0;
+  the factor steps as `window_width / 256` while resizing). Accepted trade
+  for fitting a full 17×17 viewport in memory; raise `ViewTilePixels` (and
+  the resident cap accordingly) only if high-DPI crispness at max zoom-in
   becomes a requirement.
 
 ## Map view (`CGroupDynMinimap`, XML type `"dynminimap"`)
