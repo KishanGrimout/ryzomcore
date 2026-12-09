@@ -32,7 +32,6 @@ namespace NL3D
 {
 	class UMaterial;
 	class UTextureFile;
-	class UTextureMem;
 }
 
 namespace NLGUI
@@ -104,11 +103,6 @@ public:
 	/// Open it for the selected landmark (rename).
 	void openRenameLandmarkDialog();
 
-	/// Width in pixels of the black falloff drawn where the explored tiles
-	/// end (0 disables). Clamped to [0, 128].
-	void setBorderFade(float pixels);
-	float getBorderFade() const { return _BorderFadePx; }
-
 	REFLECT_EXPORT_START(CGroupDynMinimap, CInterfaceGroup)
 	REFLECT_EXPORT_END
 
@@ -128,12 +122,6 @@ private:
 
 	void drawBackground(NLGUI::CViewRenderer &vr);
 	void drawTiles(NLGUI::CViewRenderer &vr, double centerX, double centerY, float pxPerMeter);
-	/// Soften the explored border: one black alpha ramp per stored-tile edge
-	/// whose neighbour is not stored (docs/DynMinimap.md § Map view).
-	void drawBorderFade(NLGUI::CViewRenderer &vr, double centerX, double centerY, float pxPerMeter);
-	/// Create the white 1x1 texture and the black-blend material used by
-	/// drawBorderFade; false when the driver cannot provide them.
-	bool ensureBorderFadeResources();
 	void drawPlayerMarker(NLGUI::CViewRenderer &vr, double centerX, double centerY, float pxPerMeter);
 	void drawEntityDots(NLGUI::CViewRenderer &vr, double centerX, double centerY, float pxPerMeter);
 	/// Load the stock player-position icon (same texture file and driver setup
@@ -155,16 +143,10 @@ private:
 	NLMISC::CRGBA _BgColor;
 	NLMISC::CRGBA _PlayerColor;
 	float _ClampMarginMeters;
-	float _BorderFadePx;	// explored-border falloff width, 0 = hard edge
 	std::string _PlayerPosTexName;	// heading-rotated player icon (stock map icon)
 
 	// Runtime state.
 	NL3D::UMaterial _Material;	// blank until parse created it (no Driver yet)
-	// Explored-border fade: unlit blend material over a 1x1 white texture, so
-	// only the per-vertex alpha of the black quads varies.
-	NL3D::UMaterial _BorderFadeMaterial;
-	NL3D::UTextureMem *_BorderFadeTex;
-	bool _BorderFadeFailure;
 	// Stock player-position icon (player_pos.tga), driver-drawn like CGroupMap.
 	NL3D::UMaterial _PlayerPosMaterial;
 	NL3D::UTextureFile *_PlayerPosTF;
@@ -194,10 +176,5 @@ private:
 	double _RightClickWorldX;	// world position of the last right click
 	double _RightClickWorldY;
 };
-
-/// Live tuning of the explored-border fade on the map-window view. A negative
-/// \a pixels only reads the current value. Returns the applied width in
-/// pixels, or -1 when the map-window view is not in the widget tree.
-sint32 dynMinimapBorderFade(sint32 pixels);
 
 #endif // DYN_MINIMAP_VIEW_H

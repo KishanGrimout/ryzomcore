@@ -172,6 +172,13 @@ public:
 	/// while it is displayed; hard-capped so a stuck UI cannot exhaust memory.
 	void setResidentBudget(uint budget);
 	uint getResidentBudget() const { return _ResidentBudget; }
+	/// Fog-of-war feather width in meters applied to the *view* textures at
+	/// the explored border (0 disables). The stored tile images keep their
+	/// raw content: the feather is baked into the downscaled display copy,
+	/// next to the pixel that marks unexplored terrain. Changing the width
+	/// drops the resident view textures so the map redraws immediately.
+	void setViewFadeMeters(uint meters);
+	uint getViewFadeMeters() const { return _ViewFadeMeters; }
 	/// Directory of the on-disk tile store (created on first use; empty until
 	/// the shard is known). One PNG per tile, named `<tx>_<ty>.png`.
 	const std::string& getStoreDir() const;
@@ -216,13 +223,16 @@ private:
 
 	struct STile
 	{
-		STile() : LastUse(0), LastCapture(0), Captured(false), Blank(true), RenderTarget(false), BestLod(0) {}
+		STile() : LastUse(0), LastCapture(0), Captured(false), Blank(true), RenderTarget(false), BestLod(0), HasContent(-1) {}
 		NLMISC::CSmartPtr<NL3D::ITexture> Texture;
 		sint64 LastUse;
 		sint64 LastCapture;	// when the image was last rendered (regen cooldown)
 		bool Captured;	// a pass ran for this tile (its image is in the store)
 		bool Blank;		// no resident mesh was found (retry when meshes arrive)
 		bool RenderTarget;	// Texture is an offscreen target, not a loaded image
+		/// -1 unknown (adopted from disk and not inspected yet), 0 all
+		/// background, 1 holds terrain. Drives the fog-of-war border feather.
+		sint8 HasContent;
 		/// Finest lod index of the stored image (0 = finest). Used as the
 		/// tile-level fallback when LodMask is unavailable (tile adopted from
 		/// disk, or evicted and reloaded), where it makes a coarse re-capture
@@ -314,6 +324,22 @@ private:
 	/// demand.
 	void trimResidentTiles();
 
+	/// Sides of \a key (bitmask, see the Side* constants) whose neighbour tile
+	/// is stored with content. The fog-of-war feather treats every other side
+	/// as unexplored void, so the border of the explored area fades out
+	/// instead of stopping on a hard tile edge. A stored tile whose image is
+	/// pure background counts as void too (legacy blank captures): it must
+	/// not block the fade of the content next to it.
+	uint8 storedNeighborSides(TTileKey key);
+	/// Drop the view textures of the four neighbours of \a key: one of them
+	/// may have feathered its edge against the tile as void before this tile
+	/// became stored.
+	void invalidateNeighborViews(TTileKey key);
+	/// True when the stored image of \a key holds terrain (any pixel that is
+	/// not the capture background). Tiles adopted from the disk store are
+	/// decoded once, on demand, and the result is cached in STile::HasContent.
+	bool tileHasContent(TTileKey key);
+
 	/// Driver of the last pump() (the render thread's driver); used by the
 	/// driverless ensureTileLoaded() overload.
 	NL3D::IDriver *_RenderDriver;
@@ -380,6 +406,8 @@ private:
 	TTileKey _PlayerTile;
 	bool _HavePlayerTile;
 	uint _ResidentBudget;
+	/// Fog-of-war feather width in meters (see setViewFadeMeters).
+	uint _ViewFadeMeters;
 
 	std::string _LastCaptureReason;
 	uint _DebounceMs;

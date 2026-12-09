@@ -125,10 +125,7 @@ CGroupDynMinimap::CGroupDynMinimap(const TCtorParam &param)
 , _BgColor(CRGBA(20, 24, 28, 200))
 , _PlayerColor(CRGBA(255, 255, 255, 255))
 , _ClampMarginMeters(0.f)
-, _BorderFadePx(24.f)
 , _PlayerPosTexName("player_pos.tga")
-, _BorderFadeTex(nullptr)
-, _BorderFadeFailure(false)
 , _PlayerPosTF(nullptr)
 , _PlayerPosTexW(0)
 , _PlayerPosTexH(0)
@@ -162,13 +159,8 @@ CGroupDynMinimap::~CGroupDynMinimap()
 			Driver->deleteMaterial(_PlayerPosMaterial);
 		if (_PlayerPosTF)
 			Driver->deleteTextureFile(_PlayerPosTF);
-		if (!_BorderFadeMaterial.empty())
-			Driver->deleteMaterial(_BorderFadeMaterial);
-		if (_BorderFadeTex)
-			Driver->deleteTextureMem(_BorderFadeTex);
 	}
 	_PlayerPosTF = nullptr;
-	_BorderFadeTex = nullptr;
 }
 
 // ***************************************************************************
@@ -186,12 +178,14 @@ bool CGroupDynMinimap::parse(xmlNodePtr cur, CInterfaceGroup *parentGroup)
 	if (prop) fromString((const char*)prop, _MaxViewMeters);
 	prop = (char*) xmlGetProp(cur, (xmlChar*)"clamp_margin");
 	if (prop) fromString((const char*)prop, _ClampMarginMeters);
+	// The fade is baked into the display bitmap by the capture side (the
+	// store keeps its raw images), so the setting lives there.
 	prop = (char*) xmlGetProp(cur, (xmlChar*)"border_fade");
 	if (prop)
 	{
-		float pixels = _BorderFadePx;
-		fromString((const char*)prop, pixels);
-		setBorderFade(pixels);
+		sint32 meters = 0;
+		fromString((const char*)prop, meters);
+		dynMinimapCapture().setViewFadeMeters((uint)std::max(0, meters));
 	}
 	prop = (char*) xmlGetProp(cur, (xmlChar*)"follow");
 	if (prop) _FollowByDefault = strcmp((const char*)prop, "false") != 0 && strcmp((const char*)prop, "0") != 0;
@@ -263,18 +257,6 @@ void CGroupDynMinimap::zoomStep(float factor)
 void CGroupDynMinimap::centerOnPlayer()
 {
 	_FollowPlayer = true;
-}
-
-// ***************************************************************************
-
-void CGroupDynMinimap::setBorderFade(float pixels)
-{
-	// Sanity cap: the fade is a soft edge, not a vignette. It is additionally
-	// capped to half a tile on screen in drawBorderFade().
-	static const float MaxBorderFadePx = 128.f;
-	if (pixels != pixels)	// NaN from a malformed XML attribute
-		pixels = 0.f;
-	_BorderFadePx = std::min(std::max(pixels, 0.f), MaxBorderFadePx);
 }
 
 // ***************************************************************************
@@ -723,196 +705,6 @@ void CGroupDynMinimap::drawTiles(CViewRenderer &vr, double centerX, double cente
 
 // ***************************************************************************
 
-namespace
-{
-	/// Append one fade strip, in screen pixels, with the given corner colors
-	/// (bottom-left, bottom-right, top-right, top-left). The caller normalizes
-	/// the vertices to driver space once the whole pass is built.
-	void appendFadeStrip(std::vector<CQuadColorUV> &quads,
-		float x0, float y0, float x1, float y1,
-		const CRGBA &c0, const CRGBA &c1, const CRGBA &c2, const CRGBA &c3)
-	{
-		CQuadColorUV quad;
-		quad.V0.set(x0, y0, 0.f);
-		quad.V1.set(x1, y0, 0.f);
-		quad.V2.set(x1, y1, 0.f);
-		quad.V3.set(x0, y1, 0.f);
-		quad.Color0 = c0;
-		quad.Color1 = c1;
-		quad.Color2 = c2;
-		quad.Color3 = c3;
-		// All four corners sample the 1x1 white texel.
-		quad.Uv0.set(0.5f, 0.5f);
-		quad.Uv1 = quad.Uv0;
-		quad.Uv2 = quad.Uv0;
-		quad.Uv3 = quad.Uv0;
-		quads.push_back(quad);
-	}
-}
-
-// ***************************************************************************
-
-void CGroupDynMinimap::drawBorderFade(CViewRenderer &vr, double centerX, double centerY, float pxPerMeter)
-{
-	if (_BorderFadePx <= 0.f)
-		return;
-	if (!ensureBorderFadeResources())
-		return;
-
-	CDynMinimapCapture &capture = dynMinimapCapture();
-	const double tileMeters = CDynMinimapCapture::TileMeters;
-	sint32 txMin, txMax, tyMin, tyMax;
-	visibleTileRange(centerX, centerY, _ViewMeters, txMin, txMax, tyMin, tyMax);
-
-	CRGBA gcol = CWidgetManager::getInstance()->getGlobalColorForContent();
-	const uint8 maxAlpha = (uint8)(((sint32)255 * ((sint32)gcol.A + 1)) >> 8);
-	if (maxAlpha == 0)
-		return;
-	const CRGBA outer(0, 0, 0, maxAlpha);
-	const CRGBA inner(0, 0, 0, 0);
-
-	uint32 screenW = 0, screenH = 0;
-	vr.getScreenSize(screenW, screenH);
-	if (screenW == 0 || screenH == 0)
-		return;
-
-	// A strip per stored-tile edge whose neighbour is not stored. The edge
-	// test is store knowledge (isTileStored), not texture residency: a
-	// stored-but-evicted tile must not grow a fade.
-	std::vector<CQuadColorUV> quads;
-	quads.reserve(64);	// typical explored border in view; grows if needed
-	for (sint32 ty = tyMin; ty <= tyMax; ++ty)
-	{
-		for (sint32 tx = txMin; tx <= txMax; ++tx)
-		{
-			if (!capture.isTileStored(tx, ty))
-				continue;
-
-			const float sx0f = (float)(_XReal + ((double)tx * tileMeters - centerX) * pxPerMeter + _WReal * 0.5);
-			const float sy0f = (float)(_YReal + ((double)ty * tileMeters - centerY) * pxPerMeter + _HReal * 0.5);
-			const float sx1f = (float)(_XReal + ((double)(tx + 1) * tileMeters - centerX) * pxPerMeter + _WReal * 0.5);
-			const float sy1f = (float)(_YReal + ((double)(ty + 1) * tileMeters - centerY) * pxPerMeter + _HReal * 0.5);
-			// Same rounding as drawTiles(): the fade must sit exactly on the
-			// pixel edges of the tile that was drawn.
-			const sint32 sx0 = (sint32)sx0f;
-			const sint32 sy0 = (sint32)sy0f;
-			const sint32 sx1 = (sint32)sx1f;
-			const sint32 sy1 = (sint32)sy1f;
-			const sint32 sw = sx1 - sx0;
-			const sint32 sh = sy1 - sy0;
-			if (sw <= 0 || sh <= 0)
-				continue;
-			if (sx0 > _XReal + _WReal || sx1 < _XReal || sy0 > _YReal + _HReal || sy1 < _YReal)
-				continue;
-
-			// Pixels keep the ramp visually constant across zooms; half a tile
-			// caps it so it never swallows the terrain at max zoom-out.
-			const float band = std::min(_BorderFadePx, 0.5f * (float)std::min(sw, sh));
-			if (band < 0.5f)
-				continue;
-
-			if (!capture.isTileStored(tx - 1, ty))
-				appendFadeStrip(quads, (float)sx0, (float)sy0, (float)sx0 + band, (float)sy1,
-					outer, inner, inner, outer);
-			if (!capture.isTileStored(tx + 1, ty))
-				appendFadeStrip(quads, (float)sx1 - band, (float)sy0, (float)sx1, (float)sy1,
-					inner, outer, outer, inner);
-			if (!capture.isTileStored(tx, ty - 1))
-				appendFadeStrip(quads, (float)sx0, (float)sy0, (float)sx1, (float)sy0 + band,
-					outer, outer, inner, inner);
-			if (!capture.isTileStored(tx, ty + 1))
-				appendFadeStrip(quads, (float)sx0, (float)sy1 - band, (float)sx1, (float)sy1,
-					inner, inner, outer, outer);
-		}
-	}
-
-	if (quads.empty())
-		return;
-
-	// To driver screen space (UI origin bottom-left), like drawPlayerMarker.
-	const float invW = 1.f / (float)screenW;
-	const float invH = 1.f / (float)screenH;
-	for (uint i = 0; i < quads.size(); ++i)
-	{
-		CQuadColorUV &q = quads[i];
-		q.V0.x *= invW; q.V0.y *= invH;
-		q.V1.x *= invW; q.V1.y *= invH;
-		q.V2.x *= invW; q.V2.y *= invH;
-		q.V3.x *= invW; q.V3.y *= invH;
-	}
-
-	// The view-renderer batch holds the tiles: flush it before the immediate
-	// driver draw, and clip with the group rect as scissor.
-	vr.flush();
-	NL3D::CScissor oldScissor = Driver->getScissor();
-	sint32 clipX, clipY, clipW, clipH;
-	vr.getClipWindow(clipX, clipY, clipW, clipH);
-	NL3D::CScissor newScissor;
-	newScissor.X = clipX / (float)screenW;
-	newScissor.Y = clipY / (float)screenH;
-	newScissor.Width = clipW / (float)screenW;
-	newScissor.Height = clipH / (float)screenH;
-	Driver->setScissor(newScissor);
-
-	Driver->drawQuads(quads, _BorderFadeMaterial);
-
-	Driver->setScissor(oldScissor);
-}
-
-// ***************************************************************************
-
-bool CGroupDynMinimap::ensureBorderFadeResources()
-{
-	if (_BorderFadeFailure || Driver == nullptr)
-		return false;
-	if (!_BorderFadeMaterial.empty() && _BorderFadeTex != nullptr)
-		return true;
-
-	if (_BorderFadeMaterial.empty())
-	{
-		_BorderFadeMaterial = Driver->createMaterial();
-		if (_BorderFadeMaterial.empty())
-		{
-			_BorderFadeFailure = true;
-			nlwarning("DYNMINI: cannot create the border fade material");
-			return false;
-		}
-		_BorderFadeMaterial.initUnlit();
-		_BorderFadeMaterial.setSrcBlend(UMaterial::srcalpha);
-		_BorderFadeMaterial.setDstBlend(UMaterial::invsrcalpha);
-		_BorderFadeMaterial.setBlend(true);
-		_BorderFadeMaterial.setZFunc(UMaterial::always);
-		_BorderFadeMaterial.setZWrite(false);
-		// Same single modulate stage as _Material. The 1x1 texture is white,
-		// so the vertex diffuse (black) and its alpha drive the ramp.
-		_BorderFadeMaterial.texEnvOpRGB(0, UMaterial::Modulate);
-		_BorderFadeMaterial.texEnvArg0RGB(0, UMaterial::Texture, UMaterial::SrcColor);
-		_BorderFadeMaterial.texEnvArg1RGB(0, UMaterial::Diffuse, UMaterial::SrcColor);
-		_BorderFadeMaterial.texEnvOpAlpha(0, UMaterial::Modulate);
-		_BorderFadeMaterial.texEnvArg0Alpha(0, UMaterial::Texture, UMaterial::SrcAlpha);
-		_BorderFadeMaterial.texEnvArg1Alpha(0, UMaterial::Diffuse, UMaterial::SrcAlpha);
-	}
-
-	if (_BorderFadeTex == nullptr)
-	{
-		_BorderFadeTex = Driver->createTextureMem(1, 1, CBitmap::RGBA);
-		if (_BorderFadeTex == nullptr)
-		{
-			_BorderFadeFailure = true;
-			nlwarning("DYNMINI: cannot create the border fade texture");
-			return false;
-		}
-		uint8 *pixels = _BorderFadeTex->getPointer();
-		pixels[0] = pixels[1] = pixels[2] = pixels[3] = 255;
-		_BorderFadeTex->touch();
-		_BorderFadeMaterial.setTexture(0, _BorderFadeTex);
-	}
-
-	return true;
-}
-
-// ***************************************************************************
-
 void CGroupDynMinimap::loadPlayerPos()
 {
 	if (_PlayerPosLoadFailure)
@@ -1134,8 +926,6 @@ void CGroupDynMinimap::draw()
 
 	drawBackground(vr);
 	drawTiles(vr, centerX, centerY, pxPerMeter);
-	// Soften the explored-data border over the terrain, under the markers.
-	drawBorderFade(vr, centerX, centerY, pxPerMeter);
 	drawPlayerMarker(vr, centerX, centerY, pxPerMeter);
 	drawEntityDots(vr, centerX, centerY, pxPerMeter);
 
@@ -1278,16 +1068,6 @@ static const char *const MapWindowDynMinimapId = "ui:interface:map:content:map_c
 static CGroupDynMinimap *getMapWindowDynMinimap()
 {
 	return dynamic_cast<CGroupDynMinimap *>(CWidgetManager::getInstance()->getElementFromId(MapWindowDynMinimapId));
-}
-
-sint32 dynMinimapBorderFade(sint32 pixels)
-{
-	CGroupDynMinimap *view = getMapWindowDynMinimap();
-	if (view == nullptr)
-		return -1;
-	if (pixels >= 0)
-		view->setBorderFade((float)pixels);
-	return (sint32)(view->getBorderFade() + 0.5f);
 }
 
 static void forwardToStockMapHandler(const char *handler, CCtrlBase *caller, const std::string &params)
