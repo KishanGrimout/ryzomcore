@@ -337,8 +337,12 @@ private:
 	std::map<TTileKey, sint64> _PendingRegen;
 
 	/// On-disk store location (lazy: depends on the shard id) and whether the
-	/// files already there have been listed.
+	/// files already there have been listed. `_StoreDirShardId` remembers which
+	/// shard the cached path was built for: a client that logs out and
+	/// connects to another shard without restarting must not keep reading (and
+	/// writing!) the previous shard's store.
 	mutable std::string _StoreDir;
+	mutable uint32 _StoreDirShardId;
 	bool _StoreScanned;
 	/// Tiles evicted from the resident set since startup (debug counter).
 	uint _EvictedCount;

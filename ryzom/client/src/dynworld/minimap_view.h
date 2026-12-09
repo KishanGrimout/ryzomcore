@@ -22,6 +22,7 @@
 
 #include "nel/misc/rgba.h"
 #include "nel/misc/types_nl.h"
+#include "nel/misc/ucstring.h"
 
 #include <string>
 #include <utility>
@@ -36,6 +37,7 @@ namespace NL3D
 namespace NLGUI
 {
 	class CViewRenderer;
+	class CCtrlButton;
 }
 
 // ***************************************************************************
@@ -63,6 +65,7 @@ public:
 	virtual bool parse(xmlNodePtr cur, CInterfaceGroup *parentGroup) NL_OVERRIDE;
 	virtual void draw() NL_OVERRIDE;
 	virtual void setActive(bool state) NL_OVERRIDE;
+	virtual void checkCoords() NL_OVERRIDE;
 	virtual bool handleEvent(const NLGUI::CEventDescriptor &event) NL_OVERRIDE;
 
 	/// Pannable map: the pointer shows the stock pan cursors while over the
@@ -78,6 +81,27 @@ public:
 	void zoomStep(float factor);
 	/// Follow the player again (same semantics as CGroupMap::centerOnPlayer).
 	void centerOnPlayer();
+
+	/// World position under \a x/\a y (screen coords), using the current view
+	/// center and zoom.
+	void screenToWorld(sint32 x, sint32 y, double &worldX, double &worldY) const;
+
+	// Landmark support (see docs/DynMinimap.md § User landmarks). The view
+	// owns the marker buttons; the store is CDynMinimapLandmarks.
+	void setRightClickWorldPos(double x, double y);
+	void getRightClickWorldPos(double &x, double &y) const;
+	void setSelectedLandmark(sint32 index) { _SelectedLandmark = index; }
+	sint32 getSelectedLandmark() const { return _SelectedLandmark; }
+	void addLandmark(double worldX, double worldY, const ucstring &title, uint8 type);
+	void updateLandmark(sint32 index, const ucstring &title, uint8 type);
+	void removeLandmark(sint32 index);
+	/// Stop following the player and center the view on landmark \a index.
+	void focusLandmark(sint32 index);
+	/// Open the stock `enter_landmark_name` dialog for a new landmark at the
+	/// last right click (or at the player when \a atPlayerPos).
+	void openCreateLandmarkDialog(bool atPlayerPos);
+	/// Open it for the selected landmark (rename).
+	void openRenameLandmarkDialog();
 
 	REFLECT_EXPORT_START(CGroupDynMinimap, CInterfaceGroup)
 	REFLECT_EXPORT_END
@@ -103,6 +127,12 @@ private:
 	/// Load the stock player-position icon (same texture file and driver setup
 	/// as CGroupMap::loadPlayerPos); lazily on first draw, once-only on failure.
 	void loadPlayerPos();
+
+	/// (Re)create one button per stored landmark, and place the existing ones
+	/// at their current world position (pan/zoom/window resize).
+	void rebuildLandmarkButtons();
+	void updateLandmarkButtons();
+	void removeLandmarkButtons();
 
 	// XML settings.
 	float _ViewMeters;		// view width in meters (zoom is this value)
@@ -137,6 +167,14 @@ private:
 	uint _LoadsThisFrame;
 	/// Explored-tile keys, refreshed each draw; used for the pan clamp.
 	std::vector<std::pair<sint32, sint32> > _StoredTiles;
+	/// Dynamic landmark marker buttons (children of this group) and the store
+	/// revision they were built from. The store bumps its revision on every
+	/// edit, so the view only rebuilds when the content changed.
+	std::vector<CCtrlButton*> _LandmarkButtons;
+	uint _LandmarkRevision;
+	sint32 _SelectedLandmark;	// index of the landmark whose menu is open
+	double _RightClickWorldX;	// world position of the last right click
+	double _RightClickWorldY;
 };
 
 #endif // DYN_MINIMAP_VIEW_H

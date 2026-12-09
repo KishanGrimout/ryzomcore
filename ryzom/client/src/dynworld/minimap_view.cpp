@@ -18,12 +18,18 @@
 #include "dynworld/minimap_view.h"
 
 #include "dynworld/minimap_capture.h"
+#include "dynworld/minimap_landmarks.h"
 
 #include "nel/3d/material.h"
 
 #include "../interface_v3/interface_manager.h"
+#include "../continent.h"
 #include "nel/gui/action_handler.h"
+#include "nel/gui/ctrl_button.h"
 #include "nel/gui/db_manager.h"
+#include "nel/gui/dbgroup_combo_box.h"
+#include "nel/gui/group_container.h"
+#include "nel/gui/group_editbox.h"
 #include "nel/gui/view_renderer.h"
 #include "nel/gui/widget_manager.h"
 #include "nel/3d/u_texture.h"
@@ -90,6 +96,24 @@ static void syncInSessionDbNode()
 NLMISC_REGISTER_OBJECT(CViewBase, CGroupDynMinimap, std::string, "dynminimap");
 
 // ***************************************************************************
+/// One landmark marker. The stock marker class is private to CGroupMap, so the
+/// dyn view creates its own minimal button (stock LM_user textures and
+/// CUserLandMark colors). Index is the landmark's slot in the store; the
+/// click handlers pass it as a param and use it to resolve the landmark.
+class CDynMinimapLandmarkButton : public CCtrlButton
+{
+public:
+	CDynMinimapLandmarkButton()
+	: CCtrlButton(CViewBase::TCtorParam())
+	, Index(-1)
+	{
+	}
+
+	sint32 Index;
+};
+
+
+// ***************************************************************************
 
 CGroupDynMinimap::CGroupDynMinimap(const TCtorParam &param)
 : CInterfaceGroup(param)
@@ -115,6 +139,10 @@ CGroupDynMinimap::CGroupDynMinimap(const TCtorParam &param)
 , _PanCenterX(0.0)
 , _PanCenterY(0.0)
 , _LoadsThisFrame(0)
+, _LandmarkRevision(0)
+, _SelectedLandmark(-1)
+, _RightClickWorldX(0.0)
+, _RightClickWorldY(0.0)
 {
 }
 
@@ -221,6 +249,288 @@ void CGroupDynMinimap::centerOnPlayer()
 {
 	_FollowPlayer = true;
 }
+
+// ***************************************************************************
+// Landmark markers and the stock landmark name dialog.
+//
+// The stock user-landmark flow (CGroupMap::addUserLandMark / the
+// user_land_mark_menu handlers) is anchored on CContinent, which does not
+// exist in a dyn session. The markers are plain child buttons driven by the
+// dyn landmark store; the name dialog is the stock `enter_landmark_name`
+// window, opened here and consumed by dynmap_validate_landmark_name.
+
+static const char *const LandmarkNameWindowId = "ui:interface:enter_landmark_name";
+static bool LandmarkDialogActive = false;
+static sint32 LandmarkDialogIndex = -1;
+static bool LandmarkDialogAtPlayer = false;
+
+static void popupLandmarkNameDialog(const ucstring &title, uint8 type)
+{
+	CGroupContainer *gc = dynamic_cast<CGroupContainer *>(
+		CWidgetManager::getInstance()->getElementFromId(LandmarkNameWindowId));
+	if (gc == nullptr)
+		return;
+
+	gc->setActive(true);
+	gc->updateCoords();
+	gc->center();
+	CWidgetManager::getInstance()->setTopWindow(gc);
+	gc->enableBlink(1);
+
+	CGroupEditBox *eb = dynamic_cast<CGroupEditBox *>(gc->getGroup("eb"));
+	if (eb == nullptr)
+		return;
+
+	CDBGroupComboBox *cb = dynamic_cast<CDBGroupComboBox *>(gc->getGroup("landmarktypes"));
+	if (cb != nullptr)
+	{
+		cb->sortText();
+		NLGUI::CDBManager::getInstance()->getDbProp("UI:TEMP:LANDMARKTYPE")->setValue8(cb->getTextPos(type));
+	}
+	eb->setInputString(title.toUtf8());
+	CWidgetManager::getInstance()->setCaptureKeyboard(eb);
+	eb->setSelectionAll();
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::screenToWorld(sint32 x, sint32 y, double &worldX, double &worldY) const
+{
+	double centerX, centerY;
+	getCenter(centerX, centerY);
+	if (_WReal <= 0 || _ViewMeters <= 0.f)
+	{
+		worldX = centerX;
+		worldY = centerY;
+		return;
+	}
+	const float pxPerMeter = (float)_WReal / _ViewMeters;
+	worldX = centerX + (double)(x - (_XReal + _WReal * 0.5f)) / pxPerMeter;
+	worldY = centerY + (double)(y - (_YReal + _HReal * 0.5f)) / pxPerMeter;
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::setRightClickWorldPos(double x, double y)
+{
+	_RightClickWorldX = x;
+	_RightClickWorldY = y;
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::getRightClickWorldPos(double &x, double &y) const
+{
+	x = _RightClickWorldX;
+	y = _RightClickWorldY;
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::addLandmark(double worldX, double worldY, const ucstring &title, uint8 type)
+{
+	CDynMinimapLandmarks &store = dynMinimapLandmarks();
+	if (!store.isLoaded())
+	{
+		const std::string &dir = dynMinimapCapture().getStoreDir();
+		if (!dir.empty())
+			store.load(dir);
+	}
+	if (store.add(worldX, worldY, title, type) < 0)
+	{
+		nlwarning("DYNMINI: cannot add a user landmark (store not ready or full)");
+		return;
+	}
+	store.save();
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::updateLandmark(sint32 index, const ucstring &title, uint8 type)
+{
+	if (!dynMinimapLandmarks().update(index, title, type))
+		return;
+	dynMinimapLandmarks().save();
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::removeLandmark(sint32 index)
+{
+	if (!dynMinimapLandmarks().remove(index))
+		return;
+	dynMinimapLandmarks().save();
+	// Stores indices shift down when one entry is erased; a pending menu on a
+	// later landmark must not point at the wrong entry while the viewer waits
+	// for the next checkCoords() rebuild.
+	if (_SelectedLandmark == index)
+		_SelectedLandmark = -1;
+	else if (_SelectedLandmark > index)
+		--_SelectedLandmark;
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::focusLandmark(sint32 index)
+{
+	const CDynMinimapLandmarks &store = dynMinimapLandmarks();
+	if (index < 0 || (size_t)index >= store.size())
+		return;
+	_FollowPlayer = false;
+	_PanCenterX = store.at((uint)index).X;
+	_PanCenterY = store.at((uint)index).Y;
+	clampPanCenter();
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::openCreateLandmarkDialog(bool atPlayerPos)
+{
+	LandmarkDialogActive = true;
+	LandmarkDialogIndex = -1;
+	LandmarkDialogAtPlayer = atPlayerPos;
+	popupLandmarkNameDialog(ucstring(), CUserLandMark::Misc);
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::openRenameLandmarkDialog()
+{
+	const CDynMinimapLandmarks &store = dynMinimapLandmarks();
+	if (_SelectedLandmark < 0 || (size_t)_SelectedLandmark >= store.size())
+		return;
+
+	LandmarkDialogActive = true;
+	LandmarkDialogIndex = _SelectedLandmark;
+	LandmarkDialogAtPlayer = false;
+	const CDynMinimapLandmarks::SLandmark &landmark = store.at((uint)_SelectedLandmark);
+	popupLandmarkNameDialog(landmark.Title, landmark.Type);
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::removeLandmarkButtons()
+{
+	for (uint i = 0; i < _LandmarkButtons.size(); ++i)
+	{
+		if (_LandmarkButtons[i] != nullptr)
+			delCtrl(_LandmarkButtons[i]);
+	}
+	_LandmarkButtons.clear();
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::rebuildLandmarkButtons()
+{
+	removeLandmarkButtons();
+
+	CDynMinimapLandmarks &store = dynMinimapLandmarks();
+	_LandmarkRevision = store.getRevision();
+	_SelectedLandmark = -1;
+
+	const uint count = store.size();
+	_LandmarkButtons.reserve(count);
+	for (uint i = 0; i < count; ++i)
+	{
+		CDynMinimapLandmarkButton *button = new CDynMinimapLandmarkButton();
+		button->Index = (sint32)i;
+		button->setId(getId() + ":dynlm" + toString(i));
+		button->setParent(this);
+		button->setTexture("LM_user.tga");
+		button->setTextureOver("LM_over.tga");
+		button->setTexturePushed("LM_user_pushed.tga");
+		button->setType(CCtrlButton::PushButton);
+		// Same colors as the stock user landmarks; a type whose color was not
+		// loaded yet (config not applied) falls back to white instead of an
+		// invisible marker.
+		NLMISC::CRGBA color(255, 255, 255, 255);
+		const uint8 type = store.at(i).Type;
+		if (type < CUserLandMark::UserLandMarkTypeCount)
+		{
+			const NLMISC::CRGBA &typeColor = CUserLandMark::_LandMarksColor[type];
+			if (typeColor.A != 0)
+				color = typeColor;
+		}
+		button->setColor(color);
+		button->setColorOver(color);
+		button->setColorPushed(color);
+		button->setModulateGlobalColorAll(false);
+		button->setDefaultContextHelp(store.at(i).Title.toUtf8());
+		button->setPosRef(Hotspot_MM);
+		button->setActionOnLeftClick("dynmap_landmark_target");
+		button->setParamsOnLeftClick("index=" + toString(i));
+		button->setActionOnRightClick("dynmap_landmark_menu");
+		button->setParamsOnRightClick("index=" + toString(i));
+		addCtrl(button);
+		_LandmarkButtons.push_back(button);
+	}
+
+	updateLandmarkButtons();
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::updateLandmarkButtons()
+{
+	if (_LandmarkButtons.empty())
+		return;
+
+	const bool show = IsInDynWorldSession && _Active && _WReal > 0 && _HReal > 0 && _ViewMeters > 0.f;
+	if (!show)
+	{
+		for (uint i = 0; i < _LandmarkButtons.size(); ++i)
+			_LandmarkButtons[i]->setActive(false);
+		return;
+	}
+
+	const CDynMinimapLandmarks &store = dynMinimapLandmarks();
+	const uint count = std::min<uint>((uint)_LandmarkButtons.size(), store.size());
+	const float pxPerMeter = (float)_WReal / _ViewMeters;
+	double centerX, centerY;
+	getCenter(centerX, centerY);
+
+	for (uint i = 0; i < count; ++i)
+	{
+		CDynMinimapLandmarkButton *button = static_cast<CDynMinimapLandmarkButton *>(_LandmarkButtons[i]);
+		const CDynMinimapLandmarks::SLandmark &landmark = store.at(i);
+		// Same world->view mapping as drawTiles()/drawPlayerMarker();
+		// setPosRef(Hotspot_MM) makes the button center on that point.
+		const float x = (float)((landmark.X - centerX) * pxPerMeter + _WReal * 0.5);
+		const float y = (float)((landmark.Y - centerY) * pxPerMeter + _HReal * 0.5);
+		const bool visible = (x >= 0.f && x <= _WReal && y >= 0.f && y <= _HReal);
+		button->setActive(visible);
+		if (!visible)
+			continue;
+		button->setX((sint32)x);
+		button->setY((sint32)y);
+		button->updateCoords();
+	}
+}
+
+// ***************************************************************************
+
+void CGroupDynMinimap::checkCoords()
+{
+	CInterfaceGroup::checkCoords();
+
+	if (!IsInDynWorldSession || !_Active)
+	{
+		if (!_LandmarkButtons.empty())
+		{
+			for (uint i = 0; i < _LandmarkButtons.size(); ++i)
+				_LandmarkButtons[i]->setActive(false);
+		}
+		return;
+	}
+
+	const CDynMinimapLandmarks &store = dynMinimapLandmarks();
+	if (store.getRevision() != _LandmarkRevision)
+		rebuildLandmarkButtons();
+	else
+		updateLandmarkButtons();
+}
+
 
 // ***************************************************************************
 
@@ -610,6 +920,11 @@ void CGroupDynMinimap::draw()
 	drawPlayerMarker(vr, centerX, centerY, pxPerMeter);
 	drawEntityDots(vr, centerX, centerY, pxPerMeter);
 
+	// Dynamic landmark buttons (see rebuildLandmarkButtons). Our override
+	// replaces CInterfaceGroup::draw() with the tile pass, so the child
+	// controls still have to be drawn explicitly.
+	CInterfaceGroup::draw();
+
 	restoreClip(oldSciX, oldSciY, oldSciW, oldSciH);
 }
 
@@ -660,6 +975,22 @@ bool CGroupDynMinimap::handleEvent(const NLGUI::CEventDescriptor &event)
 		_PanCenterX = _StartCenterX + (double)(_StartXForPanning - eventDesc.getX()) / pxPerMeter;
 		_PanCenterY = _StartCenterY + (double)(_StartYForPanning - eventDesc.getY()) / pxPerMeter;
 		_FollowPlayer = false;
+		return true;
+	}
+
+	if (eventDesc.getEventTypeExtended() == NLGUI::CEventDescriptorMouse::mouserightup)
+	{
+		if (!isIn(eventDesc.getX(), eventDesc.getY()))
+			return CInterfaceGroup::handleEvent(event);
+		// A landmark marker (or any visible child) takes the right click
+		// first: its own menu is opened by dynmap_landmark_menu.
+		if (CInterfaceGroup::handleEvent(event))
+			return true;
+		// Empty map: remember the world position under the cursor, so
+		// "create landmark" can place the marker there, then open the dyn map
+		// menu (the stock map_menu handlers all require a CGroupMap).
+		screenToWorld(eventDesc.getX(), eventDesc.getY(), _RightClickWorldX, _RightClickWorldY);
+		CAHManager::getInstance()->runActionHandler("active_menu", this, "menu=ui:interface:dyn_map_menu");
 		return true;
 	}
 
@@ -803,5 +1134,185 @@ class CAHDynMapBack : public IActionHandler
 	}
 };
 REGISTER_ACTION_HANDLER(CAHDynMapBack, "dynmap_back");
+
+// ***************************************************************************
+// Dyn user-landmark handlers.
+//
+// The stock user_land_mark_menu handlers resolve the map with
+// `dynamic_cast<CGroupMap *>(caller->getParent())`, so they are inert on the
+// dyn view (markers are children of CGroupDynMinimap). These counterparts are
+// dynworld-owned and resolve the landmark through the store instead. Callers
+// are: the marker itself for a direct click, or the launching modal of the
+// menu that was opened on it.
+
+static CDynMinimapLandmarkButton *dynLandmarkButtonFromCaller(CCtrlBase *caller)
+{
+	CDynMinimapLandmarkButton *button = dynamic_cast<CDynMinimapLandmarkButton *>(caller);
+	if (button == nullptr)
+	{
+		button = dynamic_cast<CDynMinimapLandmarkButton *>(
+			CWidgetManager::getInstance()->getCtrlLaunchingModal());
+	}
+	return button;
+}
+
+static CGroupDynMinimap *dynLandmarkViewFromCaller(CCtrlBase *caller)
+{
+	CGroupDynMinimap *view = dynamic_cast<CGroupDynMinimap *>(caller);
+	if (view == nullptr)
+		view = getMapWindowDynMinimap();
+	return view;
+}
+
+// Left click: bring the view to the landmark (stock behavior targets the
+// compass; the dyn view has no compass target, so it centers instead).
+class CAHDynLandmarkTarget : public IActionHandler
+{
+	virtual void execute(CCtrlBase *caller, const std::string & /* params */) NL_OVERRIDE
+	{
+		if (!IsInDynWorldSession)
+			return;
+		CDynMinimapLandmarkButton *button = dynLandmarkButtonFromCaller(caller);
+		if (button == nullptr)
+			return;
+		CGroupDynMinimap *view = dynamic_cast<CGroupDynMinimap *>(button->getParent());
+		if (view != nullptr)
+			view->focusLandmark(button->Index);
+	}
+};
+REGISTER_ACTION_HANDLER(CAHDynLandmarkTarget, "dynmap_landmark_target");
+
+// Right click on a marker: open the dyn landmark menu. The marker becomes the
+// launching modal, so the menu actions receive it as caller.
+class CAHDynLandmarkMenu : public IActionHandler
+{
+	virtual void execute(CCtrlBase *caller, const std::string & /* params */) NL_OVERRIDE
+	{
+		if (!IsInDynWorldSession)
+			return;
+		CDynMinimapLandmarkButton *button = dynLandmarkButtonFromCaller(caller);
+		if (button == nullptr)
+			return;
+		CAHManager::getInstance()->runActionHandler("active_menu", button,
+			"menu=ui:interface:dyn_land_mark_menu");
+	}
+};
+REGISTER_ACTION_HANDLER(CAHDynLandmarkMenu, "dynmap_landmark_menu");
+
+class CAHDynLandmarkRemove : public IActionHandler
+{
+	virtual void execute(CCtrlBase *caller, const std::string & /* params */) NL_OVERRIDE
+	{
+		if (!IsInDynWorldSession)
+			return;
+		CDynMinimapLandmarkButton *button = dynLandmarkButtonFromCaller(caller);
+		if (button == nullptr)
+			return;
+		CGroupDynMinimap *view = dynamic_cast<CGroupDynMinimap *>(button->getParent());
+		if (view != nullptr)
+			view->removeLandmark(button->Index);
+	}
+};
+REGISTER_ACTION_HANDLER(CAHDynLandmarkRemove, "dynmap_landmark_remove");
+
+class CAHDynLandmarkRename : public IActionHandler
+{
+	virtual void execute(CCtrlBase *caller, const std::string & /* params */) NL_OVERRIDE
+	{
+		if (!IsInDynWorldSession)
+			return;
+		CDynMinimapLandmarkButton *button = dynLandmarkButtonFromCaller(caller);
+		if (button == nullptr)
+			return;
+		CGroupDynMinimap *view = dynamic_cast<CGroupDynMinimap *>(button->getParent());
+		if (view == nullptr)
+			return;
+		view->setSelectedLandmark(button->Index);
+		view->openRenameLandmarkDialog();
+	}
+};
+REGISTER_ACTION_HANDLER(CAHDynLandmarkRename, "dynmap_landmark_rename");
+
+class CAHDynLandmarkCreate : public IActionHandler
+{
+	virtual void execute(CCtrlBase *caller, const std::string & /* params */) NL_OVERRIDE
+	{
+		if (!IsInDynWorldSession)
+			return;
+		CGroupDynMinimap *view = dynLandmarkViewFromCaller(caller);
+		if (view != nullptr)
+			view->openCreateLandmarkDialog(false);
+	}
+};
+REGISTER_ACTION_HANDLER(CAHDynLandmarkCreate, "dynmap_landmark_create");
+
+class CAHDynLandmarkCreateAtUserPos : public IActionHandler
+{
+	virtual void execute(CCtrlBase *caller, const std::string & /* params */) NL_OVERRIDE
+	{
+		if (!IsInDynWorldSession)
+			return;
+		CGroupDynMinimap *view = dynLandmarkViewFromCaller(caller);
+		if (view != nullptr)
+			view->openCreateLandmarkDialog(true);
+	}
+};
+REGISTER_ACTION_HANDLER(CAHDynLandmarkCreateAtUserPos, "dynmap_landmark_create_at_user_pos");
+
+// Validate the stock enter_landmark_name dialog for a dyn landmark. The proc in
+// map.xml runs this first; the stock validate_user_landmark_name that follows
+// is inert in a dyn session (its CGroupMap state is never set there).
+class CAHDynValidateLandmarkName : public IActionHandler
+{
+	virtual void execute(CCtrlBase * /* caller */, const std::string & /* params */) NL_OVERRIDE
+	{
+		if (!IsInDynWorldSession || !LandmarkDialogActive)
+			return;
+		LandmarkDialogActive = false;
+
+		CGroupContainer *gc = dynamic_cast<CGroupContainer *>(
+			CWidgetManager::getInstance()->getElementFromId(LandmarkNameWindowId));
+		CGroupDynMinimap *view = getMapWindowDynMinimap();
+		if (gc == nullptr || view == nullptr)
+			return;
+		CGroupEditBox *eb = dynamic_cast<CGroupEditBox *>(gc->getGroup("eb"));
+		if (eb == nullptr)
+			return;
+
+		gc->setActive(false);
+
+		CUserLandMark::EUserLandMarkType landmarkType = CUserLandMark::Misc;
+		CDBGroupComboBox *cb = dynamic_cast<CDBGroupComboBox *>(gc->getGroup("landmarktypes"));
+		if (cb != nullptr)
+		{
+			const sint8 typeId = cb->getTextId(
+				NLGUI::CDBManager::getInstance()->getDbProp("UI:TEMP:LANDMARKTYPE")->getValue8());
+			if (typeId >= 0 && typeId < (sint8)CUserLandMark::UserLandMarkTypeCount)
+				landmarkType = (CUserLandMark::EUserLandMarkType)typeId;
+		}
+		const ucstring title = ucstring::makeFromUtf8(eb->getInputString());
+
+		if (LandmarkDialogIndex >= 0)
+		{
+			view->updateLandmark(LandmarkDialogIndex, title, (uint8)landmarkType);
+		}
+		else if (LandmarkDialogAtPlayer)
+		{
+			CEntityCL *user = EntitiesMngr.entity(0);
+			if (user != nullptr)
+				view->addLandmark(user->pos().x, user->pos().y, title, (uint8)landmarkType);
+		}
+		else
+		{
+			double x = 0.0, y = 0.0;
+			view->getRightClickWorldPos(x, y);
+			view->addLandmark(x, y, title, (uint8)landmarkType);
+		}
+
+		LandmarkDialogIndex = -1;
+		LandmarkDialogAtPlayer = false;
+	}
+};
+REGISTER_ACTION_HANDLER(CAHDynValidateLandmarkName, "dynmap_validate_landmark_name");
 
 // ***************************************************************************

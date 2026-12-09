@@ -18,6 +18,7 @@
 #include "dynworld/minimap_capture.h"
 
 #include "dynworld/dyn_landscape.h"
+#include "dynworld/minimap_landmarks.h"
 
 #include "nel/3d/driver.h"
 #include "nel/3d/texture.h"
@@ -171,6 +172,7 @@ CDynMinimapCapture::CDynMinimapCapture()
 	, _HavePlayerTile(false)
 	, _ResidentBudget(16)
 	, _RenderDriver(nullptr)
+	, _StoreDirShardId(0)
 	, _StoreScanned(false)
 	, _EvictedCount(0)
 	, _StoreGeneration(0)
@@ -350,12 +352,16 @@ void CDynMinimapCapture::invalidateAll()
 
 const std::string& CDynMinimapCapture::getStoreDir() const
 {
-	if (_StoreDir.empty())
+	// A client that logs out and connects to another shard keeps its process:
+	// the cached path must follow the new shard id, or tiles and landmarks of
+	// the previous world would be read and written under the new one.
+	if (_StoreDir.empty() || _StoreDirShardId != ShardId)
 	{
 		// The shard id is part of the path and is only known after login: leave
 		// the path unresolved until then instead of caching ".../0/".
 		if (ShardId == 0)
 			return _StoreDir;
+		_StoreDirShardId = ShardId;
 		// Store version, tile size and density are part of the path: changing
 		// any of them starts a new store instead of reusing stale imagery.
 		_StoreDir = CPath::standardizePath(CPath::getCurrentPath())
@@ -385,6 +391,11 @@ void CDynMinimapCapture::scanStore()
 		nlwarning("DYNMINI: cannot create the tile store '%s'", dir.c_str());
 		return;
 	}
+
+	// User landmarks live next to the tiles and follow the same shard gate:
+	// they can only be loaded once ShardId (and therefore the directory) is
+	// known.
+	dynMinimapLandmarks().load(dir);
 
 	std::vector<std::string> files;
 	CPath::getPathContent(dir, false, false, true, files);
@@ -878,6 +889,11 @@ void CDynMinimapCapture::clearStore()
 		uint removed = 0;
 		for (uint i = 0; i < files.size(); ++i)
 		{
+			// User landmarks share the directory (see minimap_landmarks.h):
+			// clearing the tile cache must not erase them.
+			const std::string name = CFile::getFilename(files[i]);
+			if (name.size() < 5 || NLMISC::toLower(name.substr(name.size() - 4)) != ".png")
+				continue;
 			if (CFile::deleteFile(files[i]))
 				++removed;
 		}

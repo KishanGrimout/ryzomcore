@@ -89,6 +89,11 @@ using namespace STRING_MANAGER;
 static CGroupMap   *LastClickedMap = nullptr;
 // the landmark being renamed; a CRefPtr, so that it nulls itself when the button is deleted under the dialog
 static NLMISC::CRefPtr<CCtrlButton> LastSelectedLandMark;
+// dynworld: the dyn map view consumes enter_landmark_name itself (there is no
+// CGroupMap in a dyn session). The stock validate handler must not run there:
+// LastClickedMap/LastSelectedLandMark belong to the legacy map flow and may
+// still hold state from a previous legacy session.
+extern bool IsInDynWorldSession;
 static bool		   UseUserPositionForLandMark = false;
 static const char  *WIN_LANDMARK_NAME="ui:interface:enter_landmark_name";
 
@@ -3863,6 +3868,8 @@ class CAHValidateUserLandMarkName : public IActionHandler
 {
 	virtual void execute (CCtrlBase * /* pCaller */, const string &/* params */) NL_OVERRIDE
 	{
+		// dynworld: dyn landmarks are handled by dynmap_validate_landmark_name.
+		if (IsInDynWorldSession) return;
 		CInterfaceManager *im = CInterfaceManager::getInstance();
 		CInterfaceGroup *ig = dynamic_cast<CInterfaceGroup *>(CWidgetManager::getInstance()->getElementFromId(WIN_LANDMARK_NAME));
 		if (!ig) return;

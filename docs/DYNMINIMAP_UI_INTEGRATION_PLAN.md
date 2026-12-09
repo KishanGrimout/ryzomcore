@@ -259,6 +259,53 @@ P2 validated live 2026-12-07).
 - Landmarks track pan/zoom exactly (no drift at min/max zoom).
 - Legacy sessions: stock landmark flow untouched.
 
+**Findings (implementation pass, 2026-12-08)**
+
+- *Store:* `dynworld/minimap_landmarks.{h,cpp}` (`CDynMinimapLandmarks`,
+  singleton `dynMinimapLandmarks()`) keeps one `landmarks` file next to the
+  tiles (magic + version + count header, then `(double X, double Y, ucstring
+  Title, uint8 Type)` records, 128-entry safety cap). Writes go through a
+  temporary file + `CFile::replaceFile`, like the tile store; saves are
+  synchronous (a landmark edit is a rare user action). Loading runs from
+  `CDynMinimapCapture::scanStore()`, i.e. under the same `ShardId` gate as the
+  tiles; `load("")` returns early so an edit attempted before login is
+  refused instead of accepted-then-lost. `clearStore()` now deletes only
+  `*.png`, so clearing the tile cache keeps landmarks. The capture caches its
+  store path with the shard id it was built for (`_StoreDirShardId`), so
+  logging out and connecting to another shard without restarting the client
+  neither reads nor writes the previous shard's landmarks.
+- *View:* one `CCtrlButton` per entry, rebuilt only when the store revision
+  changes (`checkCoords`), then repositioned every frame exactly like
+  `CGroupMap::updateButtonPos` (same world→view mapping as
+  `drawTiles`/`drawPlayerMarker`, `Hotspot_MM`, local group coords).
+  Stock `LM_user.tga`/`LM_over.tga`/`LM_user_pushed.tga` textures and
+  `CUserLandMark::_LandMarksColor` (white fallback while the color DB node is
+  not applied); hidden when the view is inactive or off-screen. The group's
+  `draw()` now calls `CInterfaceGroup::draw()` after its own quads, otherwise
+  the child markers would be neither drawn nor hit-tested.
+- *Input:* right-click on the empty map records the world position under the
+  cursor and opens `dyn_map_menu`; right-click on a marker opens
+  `dyn_land_mark_menu` with the marker as the menu's launching modal. Left
+  click centers the view on the marker (the stock handler targets the
+  compass, which has no dyn counterpart).
+- *Dialogs/menus:* the stock modal-free `enter_landmark_name` container is
+  reused verbatim. Its `validate_user_landmark_name` proc gained one
+  `dynmap_validate_landmark_name` action before the stock handler: it is a
+  no-op unless the dyn view opened the dialog (static flag). The stock
+  `CAHValidateUserLandMarkName` also got a one-line `IsInDynWorldSession`
+  early-out: it resolves the target through the file-static
+  `LastClickedMap`/`LastSelectedLandMark`, which belong to the legacy map flow
+  and can survive a legacy session in the same process, so "never set in a dyn
+  session" is not a safe assumption. Marker actions cannot reuse the stock
+  `user_land_mark_menu` handlers (all resolve the map through `CGroupMap`);
+  the two dyn menus in `map.xml` call `dynmap_landmark_*` counterparts. Shared
+  edits: the two dyn-only menu groups, the one proc action and the one
+  handler guard (dyn-gated, strippable with the rest of this plan).
+- *Build:* Release `ryzom_client` compiles and links.
+- *Pending live validation:* create/rename(type)/delete, restart persistence,
+  other-shard absence, marker alignment at min/max zoom, legacy stock
+  landmark flow unchanged.
+
 ### P4 — consolidation
 
 - Update `docs/DynMinimap.md` (§ Map view: window integration, button
@@ -305,5 +352,5 @@ P2 validated live 2026-12-07).
 | P0 | code done, live validation pending | floating overlay removed; window sibling + XML gating + `dynmap_sync` in place; compile OK; first live pass fine except the 0x0-button anchor bug (fixed 2026-12-07, re-validation pending) |
 | P1 | code done, live validation pending | `zoomStep`/`centerOnPlayer` + `dynmap_*` dispatchers with stock fallback; buttons repointed; compile OK |
 | P2 | done 2026-12-07 | static pass (budget math, header views, save/restore) + live pass (resize/zoom/pan/buttons/tracking OK, `dyn_minimap state` at 2 zoom levels); pan-cursor & player-icon follow-up implemented, live validation of those two pending |
-| P3 | pending | landmark store + view controls |
+| P3 | code done, live validation pending | landmark store (`minimap_landmarks.*`, per-shard, loaded from the tile-store scan) + marker buttons + dyn menus/handlers reusing `enter_landmark_name`; compile OK |
 | P4 | pending | consolidate into `docs/DynMinimap.md` once validated |

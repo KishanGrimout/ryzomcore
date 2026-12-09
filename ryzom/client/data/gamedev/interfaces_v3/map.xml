@@ -47,6 +47,24 @@
 	<action id="center" name="uiMenuCenter" handler="map_center" params="map=ui:interface:map:content:map_content:actual_map"/>
 </group>
 
+<!-- dynworld: menus of the dyn minimap (see docs/DynMinimap.md). The stock
+     map_menu/user_land_mark_menu handlers resolve the map through CGroupMap,
+     which does not exist in a dyn session; these menus call the small
+     dynworld-owned dynmap_landmark_* handlers instead. Reachable only while
+     the dyn view is displayed. -->
+<group type="menu" id="dyn_land_mark_menu" extends="base_menu">
+	<action id="target" name="uiTargetLM" handler="dynmap_landmark_target" params=""/>
+	<action id="remove" name="uiRemove" handler="dynmap_landmark_remove" params=""/>
+	<action id="rename" name="uiRename" handler="dynmap_landmark_rename" params=""/>
+</group>
+
+<group type="menu" id="dyn_map_menu" extends="base_menu">
+	<action id="create" name="uiCreateUserLM" handler="dynmap_landmark_create" params=""/>
+	<action id="create_at_user_pos" name="uiCreateUserLMAtUserPos" handler="dynmap_landmark_create_at_user_pos" params=""/>
+	<separator/>
+	<action id="center" name="uiMenuCenter" handler="dynmap_center" params=""/>
+</group>
+
 
 <variable entry="UI:VARIABLES:CDB_INIT_IN_PROGRESS"	type="bool"   value="1" />
 
@@ -58,6 +76,9 @@
 
 <proc id="validate_user_landmark_name">
 	<action handler="set" params="target_property=ui:interface:create_new_party_chat:active|value=0"/>
+	<!-- dynworld: consume the dialog when the dyn view opened it; a no-op in a
+	     legacy session, where the stock handler below runs unchanged. -->
+	<action handler="dynmap_validate_landmark_name" params=""/>
 	<action handler="validate_user_landmark_name" params=""/>
 </proc>
 
