@@ -88,20 +88,22 @@ validation pending).
 - **D7 — the fade belongs to the terrain content at the explored boundary
   (fog of war), not to the tile rectangle.** User decision (2026-12-09,
   after the first implementation painted black strips over the tiles'
-  already-dark edge pixels): the *colored terrain* must darken toward the
+  already-dark edge pixels): the *colored terrain* must fade into the
   background where exploration stops, and around holes, so the map melts into
   the unknown instead of showing a black frame or hard rectangular edges.
   The viewport frame keeps its current treatment.
-- **D8 — the fade is baked into the display textures, never into the store.**
-  `CDynMinimapCapture::makeViewTexture()` is the single path that produces
-  every map-view texture (fresh capture and disk load), so it feathers the
-  downscaled copy it uploads while the queued PNG keeps its raw pixels. The
-  feather is a per-tile distance field (1-2-1 chamfer) to the nearest void
-  pixel: the capture background colour marks "no terrain", and a tile side
-  whose neighbour is missing (or holds no terrain) is void beyond the edge,
-  so tile-aligned exploration borders fade too. Stored neighbour views are
-  dropped when a new tile is captured, so a shared edge re-feathers without a
-  seam.
+- **D8 — the fade is a per-pixel alpha feather baked into the display
+  textures, never into the store.** `CDynMinimapCapture::makeViewTexture()`
+  is the single path that produces every map-view texture (fresh capture and
+  disk load), so it feathers the downscaled copy it uploads while the queued
+  PNG keeps its raw pixels. The distance field is built over the tile plus a
+  one-tile border from the 3x3 neighbours' coarse content masks (2 m cells),
+  so the ramp continues across tile edges and through full-coverage interior
+  tiles (user feedback 2026-12-09: the first per-tile field reset at every
+  tile border and read as squares). A smoothstep ramp, bilinear sampling and
+  a small distance blur keep it soft. Void is transparent, so stored but
+  unexplored areas never show as tile-colored rectangles. Default width is
+  256 m (one tile), selected by the user.
 
 ## Footprint
 
@@ -330,50 +332,59 @@ validation pending).
 ### P3b — explored-border fog of war
 
 Goal: where the stored terrain ends (edge of the explored area, or a hole
-inside it), darken the *terrain pixels* toward the map background over a
-configurable width, so the colored content melts into the unknown. Void
-pixels are left alone (v1 painted black over them and read as a blocky
-frame), stored images are never modified, and all markers stay untouched.
+inside it), alpha-fade the *terrain content* into the map background over a
+configurable width, so the colored map melts into the unknown. Void becomes
+transparent (legacy blank captures and unexplored parts of stored tiles must
+not show as background-colored rectangles), stored images are never modified,
+and all markers stay untouched. The ramp is a property of the explored
+content boundary, not of each tile rectangle, so it continues across tile
+edges and through full-coverage interior tiles.
 
-1. Configuration: `CGroupDynMinimap` XML attribute `border_fade`, now in
-   meters (default 24, `0` disables, capped to half a tile). The parse step
-   forwards it to `CDynMinimapCapture::setViewFadeMeters()`; the capture side
-   owns the feather because it owns the display textures.
-2. `fadeViewBorder(view, storedSides, fadeMeters)` in `minimap_capture.cpp`,
-   called by `makeViewTexture()` after the 512→256 resample (the store write
-   is queued from the untouched source bitmap):
-   - build a distance field to the nearest void pixel with a two-pass 1-2-1
-     chamfer; void = exact capture background (`MinimapBackgroundPixel`) or,
-     on a side whose neighbour is not stored, everything beyond the tile
-     edge (one-pixel padded border carries the side state);
-   - blend each content pixel toward the background colour by
-     `min(1, distance / fadePx)` where `fadePx` follows the view density
-     (256 px = 256 m); background pixels have distance 0 and stay unchanged;
-   - sides come from `storedNeighborSides()`: `isTileStored()` plus a
-     `STile::HasContent` test so legacy blank captures (a stored image that is
-     pure background) count as void instead of blocking the fade.
-3. Neighbour invalidation: after a capture stores content, the four
+1. Configuration: `CGroupDynMinimap` XML attribute `border_fade` in meters
+   (default 256 = one tile, `0` = hard edge, capped to one tile). The parse
+   step forwards it to `CDynMinimapCapture::setViewFadeMeters()`; the capture
+   side owns the feather because it owns the display textures.
+2. Coarse content mask per tile: `STile::Coverage`, one byte per 2 m cell
+   (128² per tile, built from the stored 512² image; a cell is content when
+   any of its 4x4 pixels is not the capture background). Kept across texture
+   eviction because neighbours need it; built lazily (decoded once) for
+   tiles adopted from a previous session.
+3. `fadeViewBorder(view, key)` in `minimap_capture.cpp`, called by
+   `makeViewTexture()` after the 512→256 resample (the store write is queued
+   from the untouched source bitmap):
+   - build a union coverage grid over the 3x3 neighbourhood (tile + a
+     one-tile pad, up to 384² cells; absent tiles and unreadable images are
+     void), so full-coverage interior tiles and missing-neighbour borders
+     both fade from the same field;
+   - two-pass 1-2-1 chamfer distance to the nearest void cell, then two
+     separable 1-2-1 blur passes (void restored to zero) to remove the
+     chamfer's directional ridges;
+   - per view pixel, void cells get alpha 0; content gets
+     `alpha = 255 * smoothstep(d / border_fade)` with bilinear distance
+     sampling, so the ramp starts and ends softly and is continuous across
+     tile edges.
+4. Neighbour invalidation: after a capture stores content, the four
    neighbours' view textures are dropped, so their edge re-feathers against
-   the now-stored tile on the next map draw (no seam, no stale hard edge);
-   `ensureTileLoaded()` reloads them from disk.
-4. Debug/tuning: `dyn_minimap state` prints the width in meters;
+   the now-stored coverage on the next map draw; `ensureTileLoaded()`
+   reloads them from disk.
+5. Debug/tuning: `dyn_minimap state` prints the width in meters;
    `dyn_minimap border <m>` sets it live (`0` off). Changing it flushes
    pending store writes, then drops the resident view textures so the whole
    map re-feathers immediately.
 
 **Acceptance**
 
-- Exploring fresh terrain shows the colored content fading into the
-  background over the configured width, including borders that follow tile
-  edges; no black frame over already-dark pixels and no hard rectangular
-  edges. Interior content, the player marker, entity dots and landmarks are
-  unaffected.
-- Adjacent tiles join into a continuous ramp (no seams across shared edges);
-  holes inside explored terrain get the same softening.
+- Exploring fresh terrain shows a continuous fog-of-war ramp of the
+  configured width around the explored content, including tile-aligned outer
+  borders and hole borders; no black frame over already-dark pixels, no hard
+  rectangular steps, no tile-colored void rectangles. Interior content, the
+  player marker, entity dots and landmarks are unaffected.
+- The ramp continues across shared tile edges and through full-coverage
+  tiles (no restart at each tile boundary).
 - The stored PNGs stay byte-identical after a display-only change (feather
   width, eviction/reload); re-feathering needs no re-capture.
-- `border_fade="0"` reproduces the raw store rendering; legacy sessions stay
-  inert (existing early return).
+- `border_fade="0"` gives a hard content edge (void still transparent);
+  legacy sessions stay inert (existing early return).
 - Global interface transparency (`getGlobalColorForContent().A`) still dims
   the whole map.
 
@@ -402,13 +413,14 @@ frame), stored images are never modified, and all markers stay untouched.
   relies on `MinimapBackgroundPixel`; terrain pixels must never match it.
   Changing the clear colour requires updating that constant, or the feather
   loses its notion of void.
-- **Neighbour state and cached views (P3b):** a stored neighbour suppresses
-  the fade on the shared edge, so a newly stored tile must drop the four
-  neighbours' display textures; otherwise their already-feathered edge keeps
-  a stale hard line until LRU eviction. `storedNeighborSides()` treats
-  stored-but-terrainless (legacy blank) images as void; adopted tiles are
-  decoded once on demand and cached in `STile::HasContent` to tell the two
-  apart.
+- **Neighbour coverage and cached views (P3b):** the ramp is built from the
+  3x3 neighbourhood's coverage masks, so a tile that becomes stored must drop
+  the four neighbours' display textures; otherwise their already-feathered
+  edge keeps a stale hard line until LRU eviction. `STile::Coverage` is kept
+  when the display texture is evicted (16 KiB per tile) because neighbours
+  need it; tiles adopted from a previous session build it lazily by decoding
+  the stored PNG once. A tile whose neighbour is not in `_Tiles` yet (outside
+  the loaded set) counts as void for that view build.
 - **Display-only feather (P3b):** `makeViewTexture()` feathers a deep copy of
   the bitmap (CBitmap assignment deep-copies); the store write is queued from
   the untouched source. `setViewFadeMeters()` flushes pending writes before
@@ -440,5 +452,5 @@ frame), stored images are never modified, and all markers stay untouched.
 | P1 | code done, live validation pending | `zoomStep`/`centerOnPlayer` + `dynmap_*` dispatchers with stock fallback; buttons repointed; compile OK |
 | P2 | done 2026-12-07 | static pass (budget math, header views, save/restore) + live pass (resize/zoom/pan/buttons/tracking OK, `dyn_minimap state` at 2 zoom levels); pan-cursor & player-icon follow-up implemented, live validation of those two pending |
 | P3 | live-validated 2026-12-09 (partial) | landmark store (`minimap_landmarks.*`, per-shard, loaded from the tile-store scan) + marker buttons + dyn menus/handlers reusing `enter_landmark_name`; create/rename/type/remove, left-click centering, pan/zoom tracking and restart persistence pass; other-shard absence and the legacy flow still untested (no second shard / legacy session available) |
-| P3b | code done, live validation pending (reworked 2026-12-09) | fog-of-war content feather baked into `makeViewTexture()` (distance to void = background + missing/terrainless neighbours), neighbor view invalidation on capture; `border_fade` in meters (default 24) + live `dyn_minimap border <m>`; store PNGs untouched; compile OK |
+| P3b | code done, live validation pending (reworked 2026-12-09) | fog-of-war alpha feather baked into `makeViewTexture()`: 128²/2 m coverage mask per tile, 3x3 union distance field (missing/incomplete neighbours and background = void), chamfer + blur + smoothstep, bilinear sampling; void transparent; neighbour views invalidated on capture; `border_fade` in meters (default 256 = one tile) + live `dyn_minimap border <m>`; store PNGs untouched; compile OK |
 | P4 | pending | consolidate into `docs/DynMinimap.md` once validated |

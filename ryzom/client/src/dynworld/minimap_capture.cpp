@@ -68,16 +68,6 @@ const uint8 CDynMinimapCapture::LodTagBase = 16;
 // cap. The debug dumps (montage, tile) still read the full-resolution PNGs.
 static const uint ViewTilePixels = 256;
 
-// Sides of a tile, as a bitmask (see CDynMinimapCapture::storedNeighborSides).
-// The names are world directions; in the upright tile image north is row 0.
-enum
-{
-	SideWest = 1,
-	SideEast = 2,
-	SideSouth = 4,
-	SideNorth = 8
-};
-
 // Debug dumps written next to the client executable (its working directory).
 // The writer follows the extension, so both formats are one argument away.
 static const char *MinimapCaptureTgaFile = "minimap_capture.tga";
@@ -182,7 +172,7 @@ CDynMinimapCapture::CDynMinimapCapture()
 	, _PlayerTile(0, 0)
 	, _HavePlayerTile(false)
 	, _ResidentBudget(16)
-	, _ViewFadeMeters(24)
+	, _ViewFadeMeters(256)
 	, _RenderDriver(nullptr)
 	, _StoreDirShardId(0)
 	, _StoreScanned(false)
@@ -488,21 +478,6 @@ static bool hasMinimapBackgroundPixel(const CBitmap& bitmap)
 	return false;
 }
 
-/// The opposite scan: does the image hold any terrain at all? A legacy blank
-/// capture (nothing rendered inside the tile) is pure background and must not
-/// stop the fog-of-war feather of the content next to it.
-static bool hasMinimapContentPixel(const CBitmap& bitmap)
-{
-	const uint8 *px = bitmap.getPixels().getPtr();
-	const uint count = bitmap.getWidth() * bitmap.getHeight();
-	for (uint i = 0; i < count; ++i, px += 4)
-	{
-		if (!isMinimapBackgroundPixel(px))
-			return true;
-	}
-	return false;
-}
-
 /// A store-loaded image texture: plain RGBA CTextureMem, clamp/linear. Used
 /// both by ensureTileLoaded and by captures that must replace their render
 /// target with a composited image.
@@ -520,83 +495,185 @@ static ITexture* makeStoreImageTexture(IDriver& driver, const CBitmap& bitmap)
 	return tex;
 }
 
-/// Fog of war: darken the explored content near the unexplored void so the
-/// map melts into its background instead of ending on a crisp edge. The void
-/// is the capture background colour (see MinimapBackgroundPixel) plus, on
-/// every tile side whose neighbour is not stored, everything beyond that
-/// edge. That second part is what lets a tile-aligned capture border fade:
-/// the content inside the tile reaches its edge, and the missing neighbour
-/// makes the edge itself void.
-///
-/// This only ever sees the downscaled display copy: the stored image keeps
-/// its raw content, and void pixels are left at their background colour (the
-/// old tile-edge stripe painted those too, which looked like a black frame).
-///
-/// \a storedSides is the Side* bitmask of the neighbours holding content.
-static void fadeViewBorder(CBitmap& view, uint8 storedSides, float fadeMeters)
+// Coarse content mask per tile: one cell per 2 m (the store resolution is
+// 2 px/m, so one cell is 4x4 source pixels). 16 KiB per tile, kept even when
+// the display texture is evicted because neighbours need it to feather.
+static const uint CoverageCells = 128;
+static const float CoverageCellMeters =
+	CDynMinimapCapture::TileMeters / (float)CoverageCells;
+
+/// Fill \a coverage (CoverageCells²) from a full-size store image: a cell is
+/// content when any of its 4x4 pixels is not the capture background. A
+/// cropped read-back (window smaller than a tile) has no usable mask, so the
+/// whole tile is marked content and never grows a spurious fog edge.
+static void buildCoverage(const CBitmap& image, std::vector<uint8>& coverage)
 {
-	if (fadeMeters <= 0.f || view.getWidth() == 0 || view.getHeight() == 0)
+	coverage.assign(CoverageCells * CoverageCells, 0);
+	const uint size = CDynMinimapCapture::TilePixels;
+	if (image.getWidth() != size || image.getHeight() != size)
+	{
+		std::fill(coverage.begin(), coverage.end(), (uint8)1);
 		return;
+	}
+	const uint block = size / CoverageCells;
+	const uint8 *px = image.getPixels().getPtr();
+	for (uint cy = 0; cy < CoverageCells; ++cy)
+	{
+		for (uint cx = 0; cx < CoverageCells; ++cx)
+		{
+			bool content = false;
+			for (uint y = 0; y < block && !content; ++y)
+			{
+				const uint8 *row = px + (((cy * block + y) * size) + cx * block) * 4;
+				for (uint x = 0; x < block; ++x, row += 4)
+				{
+					if (!isMinimapBackgroundPixel(row))
+					{
+						content = true;
+						break;
+					}
+				}
+			}
+			coverage[cy * CoverageCells + cx] = content ? 1 : 0;
+		}
+	}
+}
 
-	// Interior tiles (all neighbours stored, no void inside) have nothing to
-	// feather: skip the distance field, which is most of the explored map.
-	const uint8 allSides = SideWest | SideEast | SideSouth | SideNorth;
-	if ((storedSides & allSides) == allSides && !hasMinimapBackgroundPixel(view))
-		return;
+/// Bilinear sample of a distance grid, edge-clamped.
+static float sampleDistance(const std::vector<float>& dist, uint pw, uint ph,
+	float x, float y)
+{
+	const float maxX = (float)pw - 1.f;
+	const float maxY = (float)ph - 1.f;
+	if (x < 0.f) x = 0.f;
+	if (y < 0.f) y = 0.f;
+	if (x > maxX) x = maxX;
+	if (y > maxY) y = maxY;
+	const uint x0 = (uint)x;
+	const uint y0 = (uint)y;
+	const uint x1 = std::min(x0 + 1, pw - 1);
+	const uint y1 = std::min(y0 + 1, ph - 1);
+	const float fx = x - (float)x0;
+	const float fy = y - (float)y0;
+	const float a = dist[y0 * pw + x0] * (1.f - fx) + dist[y0 * pw + x1] * fx;
+	const float b = dist[y1 * pw + x0] * (1.f - fx) + dist[y1 * pw + x1] * fx;
+	return a * (1.f - fy) + b * fy;
+}
 
+/// The display texture of a tile: makeStoreImageTexture downscaled to the
+/// resolution the map view can actually show (see ViewTilePixels). Every
+/// resident texture is created this way, so the resident set stays small: a
+/// 512² render target (colour + depth) only lives for the duration of a
+/// capture pass, and a wide viewport full of captured tiles cannot blow past
+/// the memory cap.
+NL3D::ITexture* CDynMinimapCapture::makeViewTexture(IDriver& driver,
+	const CBitmap& bitmap, TTileKey key)
+{
+	CBitmap view = bitmap;
+	if (view.getWidth() != ViewTilePixels || view.getHeight() != ViewTilePixels)
+		view.resample((sint32)ViewTilePixels, (sint32)ViewTilePixels);
+	// The fog and the void transparency live only in this display copy: the
+	// store write is queued from `bitmap`, so the PNG keeps its raw content.
+	fadeViewBorder(view, key);
+	return makeStoreImageTexture(driver, view);
+}
+
+const std::vector<uint8>* CDynMinimapCapture::tileCoverage(TTileKey key)
+{
+	std::map<TTileKey, STile>::iterator it = _Tiles.find(key);
+	if (it == _Tiles.end() || !it->second.Captured || it->second.Blank)
+		return nullptr;
+	if (it->second.Coverage.empty())
+	{
+		CBitmap bitmap;
+		if (!loadTileBitmap(key, bitmap))
+			return nullptr;	// still being written, or unreadable
+		buildCoverage(bitmap, it->second.Coverage);
+	}
+	return &it->second.Coverage;
+}
+
+void CDynMinimapCapture::fadeViewBorder(CBitmap& view, TTileKey key)
+{
 	const uint width = view.getWidth();
 	const uint height = view.getHeight();
-	// View tiles are ViewTilePixels for TileMeters, so the fade width in
-	// pixels follows from the same density as the world scale.
-	const float fadePx = std::max(1.f,
-		fadeMeters * (float)width / CDynMinimapCapture::TileMeters);
+	if (width == 0 || height == 0)
+		return;
 
-	// Padded distance grid: the one-pixel border carries the neighbour state
-	// so the chamfer pass propagates it into the tile. 0 = void,
-	// Inf = content; after the two passes every content pixel holds its
-	// distance (in pixels, 1-2-1 chamfer) to the nearest void pixel.
-	static const float DistanceVoid = 0.f;
-	const float DistanceInf = 1e9f;
-	const uint pw = width + 2;
-	const uint ph = height + 2;
-	std::vector<float> dist(pw * ph, DistanceInf);
-
-	const bool westVoid = (storedSides & SideWest) == 0;
-	const bool eastVoid = (storedSides & SideEast) == 0;
-	const bool southVoid = (storedSides & SideSouth) == 0;
-	const bool northVoid = (storedSides & SideNorth) == 0;
-	for (uint y = 0; y < ph; ++y)
+	const std::vector<uint8> *own = tileCoverage(key);
+	std::vector<uint8> ownFallback;
+	if (own == nullptr)
 	{
-		if (westVoid) dist[y * pw] = DistanceVoid;
-		if (eastVoid) dist[y * pw + pw - 1] = DistanceVoid;
-	}
-	for (uint x = 0; x < pw; ++x)
-	{
-		// The upright image has north in the first row and south in the last.
-		if (northVoid) dist[x] = DistanceVoid;
-		if (southVoid) dist[(ph - 1) * pw + x] = DistanceVoid;
-	}
-	if (westVoid || northVoid) dist[0] = DistanceVoid;
-	if (eastVoid || northVoid) dist[pw - 1] = DistanceVoid;
-	if (westVoid || southVoid) dist[(ph - 1) * pw] = DistanceVoid;
-	if (eastVoid || southVoid) dist[(ph - 1) * pw + pw - 1] = DistanceVoid;
-
-	const uint8 *src = view.getPixels().getPtr();
-	for (uint y = 0; y < height; ++y)
-	{
-		const uint8 *row = src + y * width * 4;
-		float *drow = &dist[(y + 1) * pw + 1];
-		for (uint x = 0; x < width; ++x, row += 4)
-			drow[x] = isMinimapBackgroundPixel(row) ? DistanceVoid : DistanceInf;
+		// Should not happen (the caller built the mask), but never draw a
+		// tile with spurious transparency.
+		ownFallback.assign(CoverageCells * CoverageCells, 1);
+		own = &ownFallback;
 	}
 
+	uint8 *pixels = view.getPixels().getPtr();
+
+	// Hard content edge (debug): void becomes transparent, no ramp.
+	if (_ViewFadeMeters == 0)
+	{
+		for (uint y = 0; y < height; ++y)
+		{
+			uint8 *row = pixels + y * width * 4;
+			const uint cy = std::min(CoverageCells - 1, y * CoverageCells / height);
+			for (uint x = 0; x < width; ++x, row += 4)
+			{
+				const uint cx = std::min(CoverageCells - 1, x * CoverageCells / width);
+				row[3] = (*own)[cy * CoverageCells + cx] ? 255 : 0;
+			}
+		}
+		return;
+	}
+
+	// Distance field over the tile plus one tile on every side. The grid
+	// starts as void, so a missing neighbour (unexplored area) is naturally
+	// beyond the edge; a stored neighbour contributes its content mask, which
+	// makes the ramp continue across the shared edge instead of restarting on
+	// the tile rectangle.
+	const uint fadeCells = std::min(CoverageCells,
+		(uint)std::ceil((float)_ViewFadeMeters / CoverageCellMeters));
+	const uint pad = fadeCells;
+	const uint pw = CoverageCells + 2 * pad;
+	const uint ph = pw;
+	std::vector<uint8> coverage(pw * ph, 0);
+	for (sint32 dy = -1; dy <= 1; ++dy)
+	{
+		for (sint32 dx = -1; dx <= 1; ++dx)
+		{
+			const std::vector<uint8> *cov =
+				tileCoverage(TTileKey(key.first + dx, key.second + dy));
+			if (cov == nullptr)
+				continue;
+			const sint32 dstX = (sint32)pad + dx * (sint32)CoverageCells;
+			const sint32 dstY = (sint32)pad + dy * (sint32)CoverageCells;
+			const sint32 sx0 = std::max<sint32>(0, -dstX);
+			const sint32 sy0 = std::max<sint32>(0, -dstY);
+			const sint32 sx1 = std::min<sint32>((sint32)CoverageCells, (sint32)pw - dstX);
+			const sint32 sy1 = std::min<sint32>((sint32)CoverageCells, (sint32)ph - dstY);
+			for (sint32 sy = sy0; sy < sy1; ++sy)
+			{
+				for (sint32 sx = sx0; sx < sx1; ++sx)
+					coverage[(dstY + sy) * pw + (dstX + sx)] =
+						(*cov)[sy * CoverageCells + sx];
+			}
+		}
+	}
+
+	// Distance to the nearest void cell (1-2-1 chamfer, distance in cells).
+	const float Inf = 1e9f;
+	std::vector<float> dist(pw * ph);
+	for (uint i = 0; i < dist.size(); ++i)
+		dist[i] = coverage[i] ? Inf : 0.f;
 	const float diag = 1.41421356f;
 	for (uint y = 0; y < ph; ++y)
 	{
 		for (uint x = 0; x < pw; ++x)
 		{
 			float &d = dist[y * pw + x];
-			if (d == DistanceVoid)
+			if (d == 0.f)
 				continue;
 			if (x > 0) d = std::min(d, dist[y * pw + x - 1] + 1.f);
 			if (y > 0)
@@ -613,7 +690,7 @@ static void fadeViewBorder(CBitmap& view, uint8 storedSides, float fadeMeters)
 		for (sint32 x = (sint32)pw - 1; x >= 0; --x)
 		{
 			float &d = dist[(uint)y * pw + (uint)x];
-			if (d == DistanceVoid)
+			if (d == 0.f)
 				continue;
 			if (x + 1 < (sint32)pw) d = std::min(d, dist[(uint)y * pw + (uint)x + 1] + 1.f);
 			if (y + 1 < (sint32)ph)
@@ -625,45 +702,65 @@ static void fadeViewBorder(CBitmap& view, uint8 storedSides, float fadeMeters)
 			}
 		}
 	}
-
-	uint8 *dst = view.getPixels().getPtr();
-	for (uint y = 0; y < height; ++y)
+	// Soften the chamfer's directional ridges (two separable 1-2-1 passes),
+	// then restore the void cells to zero so the blur cannot leak alpha into
+	// the unexplored area.
+	std::vector<float> tmp(dist.size());
+	for (uint pass = 0; pass < 2; ++pass)
 	{
-		uint8 *row = dst + y * width * 4;
-		const float *drow = &dist[(y + 1) * pw + 1];
-		for (uint x = 0; x < width; ++x, row += 4)
+		for (uint y = 0; y < ph; ++y)
 		{
-			const float f = std::min(1.f, drow[x] / fadePx);
-			if (f >= 1.f)
-				continue;
-			// Move the content colour toward the capture background. The
-			// background pixels themselves (f = 0) come out unchanged.
-			for (uint c = 0; c < 3; ++c)
+			for (uint x = 0; x < pw; ++x)
 			{
-				const float bg = (float)MinimapBackgroundPixel[c];
-				const float mixed = bg + ((float)row[c] - bg) * f;
-				row[c] = (uint8)std::min(255.f, std::max(0.f, mixed + 0.5f));
+				const float l = dist[y * pw + (x > 0 ? x - 1 : 0)];
+				const float r = dist[y * pw + (x + 1 < pw ? x + 1 : pw - 1)];
+				tmp[y * pw + x] = (l + 2.f * dist[y * pw + x] + r) * 0.25f;
 			}
 		}
+		for (uint y = 0; y < ph; ++y)
+		{
+			const uint up = (y > 0 ? y - 1 : 0) * pw;
+			const uint down = (y + 1 < ph ? y + 1 : ph - 1) * pw;
+			for (uint x = 0; x < pw; ++x)
+				dist[y * pw + x] = (tmp[up + x] + 2.f * tmp[y * pw + x] + tmp[down + x]) * 0.25f;
+		}
 	}
-}
+	for (uint i = 0; i < dist.size(); ++i)
+	{
+		if (!coverage[i])
+			dist[i] = 0.f;
+	}
 
-/// The display texture of a tile: makeStoreImageTexture downscaled to the
-/// resolution the map view can actually show (see ViewTilePixels). Every
-/// resident texture is created this way, so the resident set stays small: a
-/// 512² render target (colour + depth) only lives for the duration of a
-/// capture pass, and a wide viewport full of captured tiles cannot blow past
-/// the memory cap.
-static ITexture* makeViewTexture(IDriver& driver, const CBitmap& bitmap,
-	uint8 storedSides, uint fadeMeters)
-{
-	CBitmap view = bitmap;
-	if (view.getWidth() != ViewTilePixels || view.getHeight() != ViewTilePixels)
-		view.resample((sint32)ViewTilePixels, (sint32)ViewTilePixels);
-	// The feather lives only in this display copy: the store write is queued
-	// from `bitmap`, so the PNG keeps its raw (unfaded) content.
-	fadeViewBorder(view, storedSides, (float)fadeMeters);
-	return makeStoreImageTexture(driver, view);
+	// Alpha-feather the content. Void pixels are forced transparent from the
+	// tile's own mask; content fades over _ViewFadeMeters with a smoothstep so
+	// the ramp starts and ends softly. Sampling the shared distance field
+	// bilinearly keeps the ramp continuous across tile edges.
+	const float fadeMeters = (float)_ViewFadeMeters;
+	const float viewCells = (float)CoverageCells / (float)width;
+	for (uint y = 0; y < height; ++y)
+	{
+		uint8 *row = pixels + y * width * 4;
+		const uint cy = std::min(CoverageCells - 1, y * CoverageCells / height);
+		// View pixel centers sit half a view pixel inside the cell scale; the
+		// distance grid stores its values at cell centers (index + 0.5).
+		const float sampleY = (float)y * viewCells - 0.25f + (float)pad;
+		for (uint x = 0; x < width; ++x, row += 4)
+		{
+			const uint cx = std::min(CoverageCells - 1, x * CoverageCells / width);
+			if ((*own)[cy * CoverageCells + cx] == 0)
+			{
+				row[3] = 0;
+				continue;
+			}
+			const float sampleX = (float)x * viewCells - 0.25f + (float)pad;
+			const float dMeters = sampleDistance(dist, pw, ph, sampleX, sampleY)
+				* CoverageCellMeters;
+			float t = dMeters / fadeMeters;
+			if (t > 1.f) t = 1.f;
+			const float f = t * t * (3.f - 2.f * t);
+			row[3] = (uint8)(255.f * f + 0.5f);
+		}
+	}
 }
 
 bool CDynMinimapCapture::takePassLod(CBitmap& image, std::vector<uint8>& passLod) const
@@ -1118,33 +1215,6 @@ bool CDynMinimapCapture::isTileRenderTarget(sint32 tx, sint32 ty) const
 	return it != _Tiles.end() && it->second.RenderTarget;
 }
 
-bool CDynMinimapCapture::tileHasContent(TTileKey key)
-{
-	std::map<TTileKey, STile>::iterator it = _Tiles.find(key);
-	if (it == _Tiles.end() || !it->second.Captured || it->second.Blank)
-		return false;
-	if (it->second.HasContent >= 0)
-		return it->second.HasContent != 0;
-
-	// Adopted from a previous session: decode once and cache. The map view
-	// loads the visible tiles anyway, so this only adds the ring of
-	// neighbours around the viewport.
-	CBitmap bitmap;
-	const bool content = loadTileBitmap(key, bitmap) && hasMinimapContentPixel(bitmap);
-	it->second.HasContent = content ? 1 : 0;
-	return content;
-}
-
-uint8 CDynMinimapCapture::storedNeighborSides(TTileKey key)
-{
-	uint8 sides = 0;
-	if (tileHasContent(TTileKey(key.first - 1, key.second))) sides |= SideWest;
-	if (tileHasContent(TTileKey(key.first + 1, key.second))) sides |= SideEast;
-	if (tileHasContent(TTileKey(key.first, key.second - 1))) sides |= SideSouth;
-	if (tileHasContent(TTileKey(key.first, key.second + 1))) sides |= SideNorth;
-	return sides;
-}
-
 void CDynMinimapCapture::invalidateNeighborViews(TTileKey key)
 {
 	static const sint32 ox[4] = { -1, 1, 0, 0 };
@@ -1165,9 +1235,9 @@ void CDynMinimapCapture::invalidateNeighborViews(TTileKey key)
 
 void CDynMinimapCapture::setViewFadeMeters(uint meters)
 {
-	// Half a tile is already an extremely soft edge; cap there so a malformed
-	// XML attribute cannot wash the whole map out.
-	const uint maxFade = (uint)(CDynMinimapCapture::TileMeters * 0.5f);
+	// One tile is the widest ramp the coverage field can measure (2 m cells,
+	// a one-tile pad); a malformed XML attribute must not wash the map out.
+	const uint maxFade = (uint)CDynMinimapCapture::TileMeters;
 	meters = std::min(meters, maxFade);
 	if (meters == _ViewFadeMeters)
 		return;
@@ -1212,13 +1282,15 @@ NL3D::ITexture* CDynMinimapCapture::ensureTileLoaded(IDriver& driver, sint32 tx,
 	CBitmap bitmap;
 	if (!loadTileBitmap(it->first, bitmap))
 		return nullptr;
-	it->second.HasContent = hasMinimapContentPixel(bitmap) ? 1 : 0;
+	// A neighbour may have already built this tile's coverage to feather its
+	// own edge: keep it instead of rescanning the image.
+	if (it->second.Coverage.empty())
+		buildCoverage(bitmap, it->second.Coverage);
 
 	// Downscale for display (see makeViewTexture): the view never needs more
 	// than its own pixel size, and the smaller texture lets many more tiles
 	// stay resident at a wide zoom.
-	it->second.Texture = makeViewTexture(driver, bitmap,
-		storedNeighborSides(it->first), _ViewFadeMeters);
+	it->second.Texture = makeViewTexture(driver, bitmap, it->first);
 	it->second.RenderTarget = false;
 	it->second.LastUse = CTime::getLocalTime();
 	trimResidentTiles();
@@ -1696,9 +1768,9 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 			if (!composed || composedChanged)
 				queueTileWrite(key, image);
 
-			// The feather of the neighbouring tiles treats this tile as void
-			// when the image holds no terrain at all (see storedNeighborSides).
-			tile.HasContent = hasMinimapContentPixel(image) ? 1 : 0;
+			// Refresh the content mask the fog-of-war feather reads (own and
+			// neighbours' view textures).
+			buildCoverage(image, tile.Coverage);
 		}
 		if (haveImage && !dumpFileName.empty())
 			writeBitmapToFile(image, dumpFileName);
@@ -1753,8 +1825,7 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 		// and a later re-capture recreates the RT on demand.
 		if (haveImage)
 		{
-			tile.Texture = makeViewTexture(driver, image,
-				storedNeighborSides(key), _ViewFadeMeters);
+			tile.Texture = makeViewTexture(driver, image, key);
 			tile.RenderTarget = false;
 		}
 	}
