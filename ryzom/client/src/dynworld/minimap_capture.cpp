@@ -19,6 +19,7 @@
 
 #include "dynworld/dyn_landscape.h"
 #include "dynworld/minimap_landmarks.h"
+#include "dynworld/minimap_view.h"
 
 #include "nel/3d/driver.h"
 #include "nel/3d/texture.h"
@@ -1734,7 +1735,7 @@ CDynMinimapCapture& dynMinimapCapture()
 // translation unit, following the other dyn_* probe commands.
 NLMISC_COMMAND(dyn_minimap, "Capture/query the dyn terrain map tile store",
 	"[state | capture | png [<file>] | tga [<file>] | tile <tx> <ty> [<file>] | "
-	"montage [<file>] | reveal <radius> | auto [on|off] | debounce <ms> | clear]")
+	"montage [<file>] | reveal <radius> | auto [on|off] | debounce <ms> | border <px> | clear]")
 {
 	CDynMinimapCapture &capture = dynMinimapCapture();
 
@@ -1784,6 +1785,29 @@ NLMISC_COMMAND(dyn_minimap, "Capture/query the dyn terrain map tile store",
 		}
 		capture.setRevealRadius(radius);
 		nlinfo("DYNMINI: reveal radius set to %u tiles", capture.getRevealRadius());
+		return true;
+	}
+
+	if (sub == "border")
+	{
+		const sint32 current = dynMinimapBorderFade(-1);
+		if (current < 0)
+		{
+			nlinfo("DYNMINI: the map window view is not created");
+			return true;
+		}
+		if (args.size() < 2)
+		{
+			nlinfo("DYNMINI: border fade is %d px (usage: dyn_minimap border <px>, 0 disables)", current);
+			return true;
+		}
+		sint32 pixels = 0;
+		if (!fromString(args[1], pixels))
+		{
+			nlinfo("DYNMINI: usage: dyn_minimap border <px> (current %d)", current);
+			return true;
+		}
+		nlinfo("DYNMINI: border fade set to %d px", dynMinimapBorderFade(std::max(0, pixels)));
 		return true;
 	}
 
@@ -1859,10 +1883,11 @@ NLMISC_COMMAND(dyn_minimap, "Capture/query the dyn terrain map tile store",
 			capture.getLastMeshCount(), capture.getLastCaptureMs(),
 			center.x, center.y, center.z, capture.getTexture());
 		nlinfo("DYNMINI: store: %s", capture.getStoreDir().empty() ? "(not resolved yet)" : capture.getStoreDir().c_str());
+		nlinfo("DYNMINI: view: border fade %d px", dynMinimapBorderFade(-1));
 		return true;
 	}
 
 	nlinfo("DYNMINI: usage: dyn_minimap [state | capture | png [<file>] | tga [<file>] | "
-		"tile <tx> <ty> [<file>] | montage [<file>] | reveal <radius> | auto [on|off] | debounce <ms> | clear]");
+		"tile <tx> <ty> [<file>] | montage [<file>] | reveal <radius> | auto [on|off] | debounce <ms> | border <px> | clear]");
 	return true;
 }
