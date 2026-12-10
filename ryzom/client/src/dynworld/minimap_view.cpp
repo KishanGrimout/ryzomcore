@@ -178,15 +178,6 @@ bool CGroupDynMinimap::parse(xmlNodePtr cur, CInterfaceGroup *parentGroup)
 	if (prop) fromString((const char*)prop, _MaxViewMeters);
 	prop = (char*) xmlGetProp(cur, (xmlChar*)"clamp_margin");
 	if (prop) fromString((const char*)prop, _ClampMarginMeters);
-	// The fade is baked into the display bitmap by the capture side (the
-	// store keeps its raw images), so the setting lives there.
-	prop = (char*) xmlGetProp(cur, (xmlChar*)"border_fade");
-	if (prop)
-	{
-		sint32 meters = 0;
-		fromString((const char*)prop, meters);
-		dynMinimapCapture().setViewFadeMeters((uint)std::max(0, meters));
-	}
 	prop = (char*) xmlGetProp(cur, (xmlChar*)"follow");
 	if (prop) _FollowByDefault = strcmp((const char*)prop, "false") != 0 && strcmp((const char*)prop, "0") != 0;
 	prop = (char*) xmlGetProp(cur, (xmlChar*)"browsable");

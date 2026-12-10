@@ -3,9 +3,8 @@
 Goal: show the dyn minimap viewport (`CGroupDynMinimap`) **inside the stock MAP
 window** (`ui:interface:map`) instead of the current always-on floating
 overlay, hide the blank stock continent map in dynworld sessions, make the
-window's stock buttons work on the dyn view, support **user landmarks** on
-the dyn map, and give the explored terrain a **soft black falloff at its
-border**. Legacy (non-dynworld) sessions keep the stock map window
+window's stock buttons work on the dyn view, and support **user landmarks** on
+the dyn map. Legacy (non-dynworld) sessions keep the stock map window
 pixel-identical to today.
 
 Knowledge lives in [`docs/DynMinimap.md`](DynMinimap.md) (tile geometry,
@@ -14,10 +13,11 @@ phases and progress. Client runtime/validation environment:
 [`docs/DynClientRuntime.md`](DynClientRuntime.md),
 [`docs/TestEnvironmentNotes.md`](TestEnvironmentNotes.md).
 
-Status: **in progress** (started 2026-12-06; P0/P1 implemented 2026-12-07;
-P2 validated live 2026-12-07; P3 validated live except the other-shard and legacy
-checks 2026-12-09; P3b reworked to a fog-of-war content feather 2026-12-09, live
-validation pending).
+Status: **closed** (started 2026-12-06; P0/P1 implemented 2026-12-07; P2
+validated live 2026-12-07; P3 validated live except the other-shard and legacy
+checks 2026-12-09; P3b fog-of-war border attempted three times and reverted
+2026-12-10, deferred to GitHub issue #24; P4 consolidated into
+`docs/DynMinimap.md` 2026-12-10).
 
 ## Current state (facts)
 
@@ -85,25 +85,6 @@ validation pending).
 - **D6 — `respawn_map` stays stock.** Death/respawn is not exercised in dyn
   sessions yet; its `actual_map` copy is untouched (it stays blank there, as
   today).
-- **D7 — the fade belongs to the terrain content at the explored boundary
-  (fog of war), not to the tile rectangle.** User decision (2026-12-09,
-  after the first implementation painted black strips over the tiles'
-  already-dark edge pixels): the *colored terrain* must fade into the
-  background where exploration stops, and around holes, so the map melts into
-  the unknown instead of showing a black frame or hard rectangular edges.
-  The viewport frame keeps its current treatment.
-- **D8 — the fade is a per-pixel alpha feather baked into the display
-  textures, never into the store.** `CDynMinimapCapture::makeViewTexture()`
-  is the single path that produces every map-view texture (fresh capture and
-  disk load), so it feathers the downscaled copy it uploads while the queued
-  PNG keeps its raw pixels. The distance field is built over the tile plus a
-  one-tile border from the 3x3 neighbours' coarse content masks (2 m cells),
-  so the ramp continues across tile edges and through full-coverage interior
-  tiles (user feedback 2026-12-09: the first per-tile field reset at every
-  tile border and read as squares). A smoothstep ramp, bilinear sampling and
-  a small distance blur keep it soft. Void is transparent, so stored but
-  unexplored areas never show as tile-colored rectangles. Default width is
-  256 m (one tile), selected by the user.
 
 ## Footprint
 
@@ -329,71 +310,41 @@ validation pending).
   Other-shard absence and the legacy stock flow could not be exercised (no
   second shard / no legacy session available), so those two remain open.
 
-### P3b — explored-border fog of war
+### P3b — explored-border fog of war — reverted 2026-12-10
 
-Goal: where the stored terrain ends (edge of the explored area, or a hole
-inside it), alpha-fade the *terrain content* into the map background over a
-configurable width, so the colored map melts into the unknown. Void becomes
-transparent (legacy blank captures and unexplored parts of stored tiles must
-not show as background-colored rectangles), stored images are never modified,
-and all markers stay untouched. The ramp is a property of the explored
-content boundary, not of each tile rectangle, so it continues across tile
-edges and through full-coverage interior tiles.
+The dyn view shows raw store tiles, so the explored area ends on hard captured
+edges. The desired treatment (user decision, 2026-12-09) is a fog-of-war fade
+of the *terrain content* into the background at the explored boundary and
+around holes, following the content boundary across tile edges, with the store
+PNGs untouched and markers unaffected.
 
-1. Configuration: `CGroupDynMinimap` XML attribute `border_fade` in meters
-   (default 256 = one tile, `0` = hard edge, capped to one tile). The parse
-   step forwards it to `CDynMinimapCapture::setViewFadeMeters()`; the capture
-   side owns the feather because it owns the display textures.
-2. Coarse content mask per tile: `STile::Coverage`, one byte per 2 m cell
-   (128² per tile, built from the stored 512² image; a cell is content when
-   any of its 4x4 pixels is not the capture background). Kept across texture
-   eviction because neighbours need it; built lazily (decoded once) for
-   tiles adopted from a previous session.
-3. `fadeViewBorder(view, key)` in `minimap_capture.cpp`, called by
-   `makeViewTexture()` after the 512→256 resample (the store write is queued
-   from the untouched source bitmap):
-   - build a union coverage grid over the 3x3 neighbourhood (tile + a
-     one-tile pad, up to 384² cells; absent tiles and unreadable images are
-     void), so full-coverage interior tiles and missing-neighbour borders
-     both fade from the same field;
-   - two-pass 1-2-1 chamfer distance to the nearest void cell, then two
-     separable 1-2-1 blur passes (void restored to zero) to remove the
-     chamfer's directional ridges;
-   - per view pixel, void cells get alpha 0; content gets
-     `alpha = 255 * smoothstep(d / border_fade)` with bilinear distance
-     sampling, so the ramp starts and ends softly and is continuous across
-     tile edges.
-4. Neighbour invalidation: after a capture stores content, the four
-   neighbours' view textures are dropped, so their edge re-feathers against
-   the now-stored coverage on the next map draw; `ensureTileLoaded()`
-   reloads them from disk.
-5. Debug/tuning: `dyn_minimap state` prints the width in meters;
-   `dyn_minimap border <m>` sets it live (`0` off). Changing it flushes
-   pending store writes, then drops the resident view textures so the whole
-   map re-feathers immediately.
+Three implementations were attempted and all were rejected visually:
 
-**Acceptance**
+1. per-tile black strips in the view (darkened already-dark edge pixels, read
+   as a black frame);
+2. a colour blend toward the capture background with a per-tile distance
+   field (the ramp stopped at tile edges and restarted in the next tile, so
+   interior full-coverage tiles went flat — squares);
+3. coarse coverage masks, a 3x3-neighbour distance field and an alpha feather
+   (an offline render over the real store looked vertically mirrored and had
+   no left-to-right fade).
 
-- Exploring fresh terrain shows a continuous fog-of-war ramp of the
-  configured width around the explored content, including tile-aligned outer
-  borders and hole borders; no black frame over already-dark pixels, no hard
-  rectangular steps, no tile-colored void rectangles. Interior content, the
-  player marker, entity dots and landmarks are unaffected.
-- The ramp continues across shared tile edges and through full-coverage
-  tiles (no restart at each tile boundary).
-- The stored PNGs stay byte-identical after a display-only change (feather
-  width, eviction/reload); re-feathering needs no re-capture.
-- `border_fade="0"` gives a hard content edge (void still transparent);
-  legacy sessions stay inert (existing early return).
-- Global interface transparency (`getGlobalColorForContent().A`) still dims
-  the whole map.
+The code, the `border_fade` attribute and the capture-side display-texture
+rework were reverted (`826f3e818`, `03d7d0d07`, `84a354b54`); the map view is
+back to raw store images. The feature is deferred to **GitHub issue #24**,
+which carries the acceptance criteria, the three attempts, the suspected
+orientation/scale causes and the next-step hints.
 
 ### P4 — consolidation
 
-- Update `docs/DynMinimap.md` (§ Map view: window integration, button
-  dispatch, DB node, landmarks; § Debug commands unchanged) and the roadmap
-  status; strip this plan's `§` references from the tree once merged and
-  validated (per `AGENTS.md` rules).
+- Consolidated the UI integration knowledge into `docs/DynMinimap.md` § Map
+  view: window placement, DB-node gating, button dispatchers and stock
+  fallback, pan cursor/player marker, user-landmark store/input/menus, and the
+  UI pitfalls (0x0 anchors, zoom-derived resident budget). The reverted
+  fog-of-war border is recorded there as deferred (issue #24) so the system doc
+  does not describe code that is not in the tree.
+- Plan closed 2026-12-10; no phase or plan `§` references remain in code or
+  system docs.
 
 ## Risks / pitfalls
 
@@ -409,23 +360,6 @@ edges and through full-coverage interior tiles.
   "wait for `ShardId`/`scanStore`" discipline as captures
   (`docs/DynMinimap.md` § Capture pipeline) — nothing reads the store
   directory before the scan.
-- **The fade marker is the capture clear colour (P3b):** the distance field
-  relies on `MinimapBackgroundPixel`; terrain pixels must never match it.
-  Changing the clear colour requires updating that constant, or the feather
-  loses its notion of void.
-- **Neighbour coverage and cached views (P3b):** the ramp is built from the
-  3x3 neighbourhood's coverage masks, so a tile that becomes stored must drop
-  the four neighbours' display textures; otherwise their already-feathered
-  edge keeps a stale hard line until LRU eviction. `STile::Coverage` is kept
-  when the display texture is evicted (16 KiB per tile) because neighbours
-  need it; tiles adopted from a previous session build it lazily by decoding
-  the stored PNG once. A tile whose neighbour is not in `_Tiles` yet (outside
-  the loaded set) counts as void for that view build.
-- **Display-only feather (P3b):** `makeViewTexture()` feathers a deep copy of
-  the bitmap (CBitmap assignment deep-copies); the store write is queued from
-  the untouched source. `setViewFadeMeters()` flushes pending writes before
-  dropping resident views so a just-captured tile cannot be lost by a reload
-  that races its PNG write.
 - **Two map windows:** `respawn_map` also contains an `actual_map`; links
   added in P0 must target the `map` window's ids explicitly, not a shared
   template (D6).
@@ -448,9 +382,9 @@ edges and through full-coverage interior tiles.
 
 | Phase | Status | Notes |
 |---|---|---|
-| P0 | code done, live validation pending | floating overlay removed; window sibling + XML gating + `dynmap_sync` in place; compile OK; first live pass fine except the 0x0-button anchor bug (fixed 2026-12-07, re-validation pending) |
-| P1 | code done, live validation pending | `zoomStep`/`centerOnPlayer` + `dynmap_*` dispatchers with stock fallback; buttons repointed; compile OK |
-| P2 | done 2026-12-07 | static pass (budget math, header views, save/restore) + live pass (resize/zoom/pan/buttons/tracking OK, `dyn_minimap state` at 2 zoom levels); pan-cursor & player-icon follow-up implemented, live validation of those two pending |
-| P3 | live-validated 2026-12-09 (partial) | landmark store (`minimap_landmarks.*`, per-shard, loaded from the tile-store scan) + marker buttons + dyn menus/handlers reusing `enter_landmark_name`; create/rename/type/remove, left-click centering, pan/zoom tracking and restart persistence pass; other-shard absence and the legacy flow still untested (no second shard / legacy session available) |
-| P3b | code done, live validation pending (reworked 2026-12-09) | fog-of-war alpha feather baked into `makeViewTexture()`: 128²/2 m coverage mask per tile, 3x3 union distance field (missing/incomplete neighbours and background = void), chamfer + blur + smoothstep, bilinear sampling; void transparent; neighbour views invalidated on capture; `border_fade` in meters (default 256 = one tile) + live `dyn_minimap border <m>`; store PNGs untouched; compile OK |
-| P4 | pending | consolidate into `docs/DynMinimap.md` once validated |
+| P0 | done 2026-12-07 | floating overlay removed; window sibling + XML gating + `dynmap_sync`; the 0x0-button anchor bug found in the first live pass was fixed and re-validated through the P2 pass |
+| P1 | done 2026-12-07 | `zoomStep`/`centerOnPlayer` + `dynmap_*` dispatchers with stock fallback; buttons repointed and exercised live (dyn pass in P2; legacy fallback not separately exercised) |
+| P2 | done 2026-12-07 | static pass (budget math, header views, save/restore) + live pass (resize/zoom/pan/buttons/tracking OK, `dyn_minimap state` at 2 zoom levels); pan-cursor & player-icon follow-up live validation not separately recorded |
+| P3 | live-validated 2026-12-09 (partial) | landmark store (`minimap_landmarks.*`, per-shard, loaded from the tile-store scan) + marker buttons + dyn menus/handlers reusing `enter_landmark_name`; create/rename/type/remove, left-click centering, pan/zoom tracking and restart persistence pass; other-shard absence and the legacy flow untested (no second shard / legacy session available) |
+| P3b | reverted 2026-12-10, deferred | explored-border fog of war: three attempts rejected (black frame, per-tile squares, mirrored/one-axis preview); code + `border_fade` reverted, store/viewer back to raw images; tracked as GitHub issue #24 |
+| P4 | done 2026-12-10 | UI integration consolidated into `docs/DynMinimap.md` § Map view; plan closed |

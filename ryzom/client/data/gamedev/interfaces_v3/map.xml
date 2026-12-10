@@ -437,7 +437,7 @@
 			<group id="dyn_minimap" type="dynminimap" sizeref="wh" w="-4" h="-4" posparent="back" posref="TL TL" x="2" y="-2" render_layer="2"
 				active="true" movable="false" resizer="false"
 				view_meters="768" min_view_meters="256" max_view_meters="4096"
-				follow="true" browsable="true" clamp_margin="0" border_fade="256"
+				follow="true" browsable="true" clamp_margin="0"
 				bg_color="20 24 28 200" player_color="255 255 255 255"
 			/>
 			<!-- border around the map -->

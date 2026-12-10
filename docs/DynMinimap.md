@@ -1,11 +1,12 @@
 # DynMinimap
 
-In-game minimap for dynworld sessions: an orthographic top-down render of the
-dyn terrain meshes into world-anchored tiles, persisted on disk and shown in a
-north-up rectangular UI viewport. Everything lives in dynworld-owned files
-(`ryzom/client/src/dynworld/minimap_capture.*`, `minimap_view.*`,
-`dyn_landscape.*` helpers) plus one strippable registration line in shared code
-(see § Footprint).
+In-game map for dynworld sessions: an orthographic top-down render of the dyn
+terrain meshes into world-anchored tiles, persisted on disk and shown in a
+north-up rectangular UI viewport. The view replaces the stock MAP window
+surface in dyn sessions and adds user landmarks. Everything lives in
+dynworld-owned files (`ryzom/client/src/dynworld/minimap_capture.*`,
+`minimap_view.*`, `minimap_landmarks.*`, `dyn_landscape.*` helpers) plus a
+small, strippable set of shared hooks (see § Footprint).
 
 ## Tile geometry
 
@@ -166,27 +167,125 @@ spawn, see Pitfalls). The gate also covers the `invalidateAll()` reset done by
 - Why 256² is enough for the view: at the closest zoom (256 m) the viewport
   spans exactly one tile, so the display stretches one 256² source (1 px/m)
   over the whole map-frame width. The original fixed 200×200 overlay
-  oversampled (200 px per tile < 256). Since the P0 window integration the
-  map frame is the resizable MAP window body (256..16384 logical px ×
-  interface scale), so at the closest zoom a maximized window softly
-  undersamples the 256² source (e.g. ~7.5× for a 1920 px frame at scale 1.0;
-  the factor steps as `window_width / 256` while resizing). Accepted trade
-  for fitting a full 17×17 viewport in memory; raise `ViewTilePixels` (and
-  the resident cap accordingly) only if high-DPI crispness at max zoom-in
-  becomes a requirement.
+  oversampled (200 px per tile < 256). The map frame is the resizable MAP
+  window body (256..16384 logical px × interface scale), so at the closest
+  zoom a maximized window softly undersamples the 256² source (e.g. ~7.5× for
+  a 1920 px frame at scale 1.0; the factor steps as `window_width / 256` while
+  resizing). Accepted trade for fitting a full 17×17 viewport in memory; raise
+  `ViewTilePixels` (and the resident cap accordingly) only if high-DPI
+  crispness at max zoom-in becomes a requirement.
 
 ## Map view (`CGroupDynMinimap`, XML type `"dynminimap"`)
 
-- Registered in `register_interface_elements.cpp`; group configured in
-  `gamedev/interfaces_v3/map.xml` (`view_meters`/`follow`/`browsable`/...).
+### Window placement and session gating
+
+- Registered in `register_interface_elements.cpp`; the XML group lives inside
+  `map:content:map_content` as a sibling of `actual_map` (`sizeref="wh"` with
+  the stock 2 px inset), so the dyn view fills the resizable MAP window body.
+  There is no floating overlay: the window is the only surface.
+- The group is always `active="true"` and self-gates `draw()`/`handleEvent()`
+  on `IsInDynWorldSession`; this is deliberate. An inactive group does not
+  draw, and `draw()` is what publishes/syncs the gating flag. The stock
+  `actual_map`, `map_back`, `lm_search_btn` and the `lm_search` panel are the
+  elements bound to `LOCAL:DYNWORLD:IN_SESSION` (the search panel also needs
+  `UI:VARIABLES:ISACTIVE:MAP_SEARCH`), so legacy sessions keep the stock map
+  and dyn sessions hide it. `respawn_map` is untouched.
+- Flag maintenance: `draw()` writes `LOCAL:DYNWORLD:IN_SESSION` before its own
+  session early-out; `setActive()` writes it too (logout resets it while the
+  node can still be observed). Because `draw()` does not run while the window
+  is closed, the `map_proc_active` proc runs a `dynmap_sync` action step on
+  (re)activation to resync the node.
+
+### Navigation and buttons
+
 - Viewport on the accumulating store: draws visible explored tiles at their
   world position (V-flip for render-target textures only), player marker,
-  entity dots; follows the player until panned, wheel zoom is cursor-anchored
-  when not following. Gated on `IsInDynWorldSession`.
-- Calls `touchTile` for every drawn tile (LRU) and sizes the resident budget to
-  the viewport while displayed (see Tile store); throttled to 2 disk loads per
-  frame, so a freshly zoomed-out view fills in progressively and then stays
-  stable.
+  entity dots. `_ViewMeters` is the zoom (default 768 m, clamped to
+  256..4096); it follows the player until the first pan, wheel zoom is
+  cursor-anchored when not following, and panning is clamped to the
+  explored-tile bounding box.
+- Tile drawing calls `touchTile` for every drawn tile (LRU) and sizes the
+  resident budget to the viewport while displayed (see § Tile store);
+  loads are throttled to 2 disk tiles per frame, so a freshly zoomed-out view
+  fills in progressively and then stays stable.
+- Header buttons are repointed to dynworld handlers registered in
+  `minimap_view.cpp`: `dynmap_zoom_in` (×1.3), `dynmap_zoom_out` (÷1.3),
+  `dynmap_center` (re-enable follow), `dynmap_back` (no-op in dyn mode). In a
+  non-dyn session they forward to the stock handler through
+  `CAHManager::runActionHandler` with the caller's params, so legacy behavior
+  needs no duplicated XML.
+- Pan cursor: `CInterfaceGroup::isPanningMap(bool&)` (stock-safe virtual,
+  default false) is overridden by the dyn group; `CViewPointerRyzom::drawPan`
+  consults it and draws `curs_pan.tga` / `curs_can_pan.tga` for any group
+  answering true. Shared residual, strippable (see § Footprint).
+- Header `time` / `weather` views live in `map_content` outside the gated
+  subtree and keep updating in dyn sessions.
+
+### Player marker
+
+- `drawPlayerMarker` lazily loads the optional `player_pos_tex` attribute
+  (default `player_pos.tga`, the stock MAP window asset) and draws a
+  heading-rotated quad (scissor state saved/restored); if the texture fails it
+  falls back to the older circle marker.
+
+### User landmarks
+
+- Store: `CDynMinimapLandmarks` (`dynworld/minimap_landmarks.*`, singleton
+  `dynMinimapLandmarks()`) keeps one `landmarks` file next to the tile PNGs in
+  the per-shard store directory (`.../512px_256m/<shardId>/landmarks`).
+  Format: magic + version + count header, then `(double X, double Y, ucstring
+  Title, uint8 Type)` records, capped at 128. Writes use a temp file + replace
+  and are synchronous (a landmark edit is a rare user action). Loading runs
+  from `CDynMinimapCapture::scanStore()`, under the same `ShardId` gate as the
+  tiles; `load("")` refuses edits attempted before login. `clearStore()`
+  deletes only `*.png`, so clearing tiles keeps landmarks. The capture caches
+  the store directory with its shard id (`_StoreDirShardId`), so switching
+  shard without restarting neither reads nor writes the previous shard's
+  landmarks.
+- Markers: one `CCtrlButton` per entry, rebuilt only when the store revision
+  changes, then repositioned every frame with the same world→view mapping as
+  `drawTiles`/`drawPlayerMarker` (`Hotspot_MM`, local group coords). Stock
+  `LM_user.tga` family and `CUserLandMark` colors (white fallback while the
+  color DB node is not applied); hidden when the view is inactive or the
+  marker is off-screen. The group's `draw()` must call
+  `CInterfaceGroup::draw()` after its own quads, otherwise the children are
+  neither drawn nor hit-tested.
+- Input: right-click on the empty map records the world position under the
+  cursor and opens `dyn_map_menu`; right-click on a marker opens
+  `dyn_land_mark_menu` with the marker as the launching modal; left-click
+  centers the view on the marker. Both menus are dyn-only groups in `map.xml`
+  whose actions call `dynmap_landmark_*` handlers (the stock handlers resolve
+  the map through `CGroupMap`, unusable here).
+- Rename: the stock modal-free `enter_landmark_name` container is reused. Its
+  `validate_user_landmark_name` proc gained a `dynmap_validate_landmark_name`
+  step before the stock handler (no-op unless the dyn view opened the dialog,
+  tracked by a static flag). The stock handler in `group_map.cpp` has an
+  `IsInDynWorldSession` early-out because its file-static
+  `LastClickedMap`/`LastSelectedLandMark` can survive a legacy session in the
+  same process.
+- Live validation (2026-12-09): create, rename/type/remove, left-click
+  centering, pan/zoom tracking and restart persistence on the same shard pass.
+  Other-shard absence and the legacy stock flow could not be exercised in the
+  test environment (no second shard / no legacy session).
+
+### UI integration pitfalls
+
+- **Never-drawn controls have a 0x0 size.** Nel loads interface textures
+  lazily on first draw; `CCtrlButton::updateCoords` takes `_W`/`_H` from
+  `CViewRenderer::getTextureSizeFromId`, which is 0 until the texture has been
+  drawn once. Dyn gating hides `map_back` and `lm_search_btn`, so anything
+  anchored to them shifts (`zoom_in` pulled the button chain 16 px left; the
+  `time` view rode up with its top half clipped). Anchors were fixed in XML:
+  `zoom_in` on `map_content` and `time` on `center`, with offsets that keep the
+  legacy position identical. Rule: active elements must posparent only on
+  controls drawn in every session state.
+- **The resident budget is zoom-derived, not window-derived.**
+  `visibleTileRange` depends only on `_ViewMeters`, so resizing changes
+  `pxPerMeter` but not the budget. Worst case at the 4096 m view is 17×17 =
+  289 cells → budget 305, under the 512 cap.
+- **Window save/restore does not persist zoom.** `CGroupDynMinimap` does not
+  override `wantSerialConfig()`, so the group is not written to the interface
+  save stream; restoring re-parses `map.xml` and `_ViewMeters` is session-local.
 
 ## Debug commands (`dyn_minimap`)
 
@@ -200,6 +299,22 @@ spawn, see Pitfalls). The gate also covers the `invalidateAll()` reset done by
   axis, the tiles are downsampled by a power of two (never dropped; the log
   line reports `scale 1/N`).
 - `reveal <radius>` / `auto [on|off]` / `debounce <ms>` / `clear`.
+
+## Deferred
+
+- **Explored-border fog of war (GitHub issue #24).** The view draws the raw
+  store images, so the explored area ends on hard captured edges. The desired
+  treatment is a fade of the terrain content into the background at the content
+  boundary (including holes), continuous across tile edges, with the store PNGs
+  untouched and markers unaffected. Three implementations were attempted and
+  all were rejected visually on 2026-12-09/10: per-tile black strips (looked
+  like a black frame), a per-tile colour distance field (the ramp restarted at
+  tile edges — squares), and a 3×3-neighbour coverage/alpha feather (an offline
+  render over the real store looked vertically mirrored and had no
+  left-to-right fade). The code and all related attributes were reverted; the
+  issue holds the acceptance criteria, attempt log and next-step hints
+  (orientation probes, one shared row-0=north convention, avoiding PNG decodes
+  on the render thread for off-screen neighbours).
 
 ## Pitfalls & lessons (validated 2026-12-05)
 
@@ -284,14 +399,17 @@ spawn, see Pitfalls). The gate also covers the `invalidateAll()` reset done by
 | `MaxCaptureDeferMs` | 10 000 | transition-gate cap per tile |
 | `_RevealRadius` | 1 | tiles around the player probed for reveal |
 | `_ResidentBudget` | 16 (view: visible cells + 16, floor 64) | LRU in-memory tile textures (cap 512; store images loaded at 256²) |
+| `view_meters` (XML) | 768 m (min 256, max 4096) | map view width / zoom level |
+| `bg_color` (XML) | 20 24 28 200 | panel fill behind the tiles |
+| `player_pos_tex` (XML) | `player_pos.tga` | player marker texture (stock asset) |
 
 ## Open points
 
 - **Live check pending for the per-cell lod rule (2026-12-06):** walk away from
   a fine-captured tile and confirm the re-capture logs `composite ... kept
   finer N` (and, on maskless tiles, `coarser pass ... stored content kept`) and
-  that the tile keeps its detail in the map/montage. The montage downsample was
-  validated 2026-12-06 (see the plan history).
+  that the tile keeps its detail in the map/montage. The montage downsample
+  was validated 2026-12-06.
 - PNG decode on load still runs on the render thread (tiles the view asks for,
   throttled to 2 per frame); if browsing hitches, move the decode to a worker.
 - A stored tile whose fine lods were never resident (first visit made from the
@@ -302,7 +420,21 @@ spawn, see Pitfalls). The gate also covers the `invalidateAll()` reset done by
 
 ## Footprint
 
-Dynworld-owned files only, except one strippable line pair in shared code:
-`ryzom/client/src/interface_v3/register_interface_elements.cpp` (include +
-`REGISTER_REFLECTABLE_CLASS` for `CGroupDynMinimap`) — the stock registration
-table has no dynworld extension point.
+Dynworld-owned files only, except these strippable residuals in shared code:
+
+- `ryzom/client/src/interface_v3/register_interface_elements.cpp` — include +
+  `REGISTER_REFLECTABLE_CLASS` for `CGroupDynMinimap` (the stock registration
+  table has no dynworld extension point).
+- `nel/include/nel/gui/interface_group.h` — `virtual bool isPanningMap(bool&)
+  const` with a no-op default, consulted by
+  `CViewPointerRyzom::drawPan` in
+  `ryzom/client/src/interface_v3/view_pointer_ryzom.cpp` (the stock
+  `CGroupMap` path above it is unchanged). Remove both together if the dyn view
+  moves off the shared pointer.
+- `ryzom/client/src/interface_v3/group_map.cpp` — one `IsInDynWorldSession`
+  early-out in the stock `validate_user_landmark_name` handler, so a
+  dyn-session dialog cannot be resolved through the stale legacy
+  `LastClickedMap`/`LastSelectedLandMark` statics. Dyn-gated; strippable with
+  the landmark feature.
+- Data only: `ryzom/client/data/gamedev/interfaces_v3/map.xml` (dyn group,
+  session links, dyn menus, proc steps).
