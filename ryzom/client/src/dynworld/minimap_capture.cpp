@@ -18,7 +18,11 @@
 #include "dynworld/minimap_capture.h"
 
 #include "dynworld/dyn_landscape.h"
+#include "dynworld/dyn_continent.h"
+#include "dynworld/map_client.h"
 #include "dynworld/minimap_landmarks.h"
+
+#include "game_share/dynworld/dyn_water_defs.h"
 
 #include "nel/3d/driver.h"
 #include "nel/3d/texture.h"
@@ -46,6 +50,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <vector>
 
 using namespace NLMISC;
@@ -474,6 +479,199 @@ static bool hasMinimapBackgroundPixel(const CBitmap& bitmap)
 			return true;
 	}
 	return false;
+}
+
+// --- water post-pass (docs/DynWater.md) -------------------------------------
+//
+// The ocean is a CWaterShape plane, not a terrain mesh, so the ortho pass
+// alone shows the bare lakebed. After the read-back, the pixels whose terrain
+// column is under the water plane are tinted with a depth-shaded water
+// colour. The decision is purely geometric (surface below the plane), which
+// is exactly where the rendered ocean plane covers the terrain, so the map
+// coastline matches the 3D one.
+
+// Map colours, shallow shore to deep basin, and the depth (m) at which the
+// gradient reaches the deep colour.
+static const CRGBA MinimapShallowWater(64, 110, 156, 255);
+static const CRGBA MinimapDeepWater(18, 42, 76, 255);
+static const float MinimapWaterDeepMeters = 14.f;
+
+// Bounded column walk, same bound as the collision ground search.
+static const sint32 MaxWaterColumnSearchVoxels = 2 * TLoadingSector::SideSizeInVoxels;
+
+/// Iso crossing of the single vertical sample column at voxel (colX, colY),
+/// searched from world z \a fromZ with the same climb/descend + interpolation
+/// as CMapBase::getGroundHeight's per-column walk, but without the 4-column
+/// lateral blend: the tint samples a grid of columns and bilinearly blends
+/// them itself, and the per-column staircase is invisible at the 2 px/m tile
+/// resolution. Returns the world z (the caller queries world coordinates, no
+/// sector frame), false when the column has no ground within the bound.
+static bool getGroundColumnWorldZ(CMapClient *map, sint32 colX, sint32 colY, float fromZ, float &outZ)
+{
+	auto densityAt = [&](sint32 z)
+	{
+		return CMapBase::getGroundFieldDensity(map->getVoxelAt(TVoxelPos(colX, colY, z)));
+	};
+
+	sint32 solidZ = (sint32)floor(fromZ * TLoadingSector::InvVoxelSize);
+	float density = densityAt(solidZ);
+	if (density >= CMapBase::IsoThreshold)
+	{
+		sint32 steps = 0;
+		while (density >= CMapBase::IsoThreshold)
+		{
+			++solidZ;
+			if (++steps > MaxWaterColumnSearchVoxels)
+				return false; // fully solid column without an air top in bound
+			density = densityAt(solidZ);
+		}
+		--solidZ;
+	}
+	else
+	{
+		sint32 steps = 0;
+		while (true)
+		{
+			--solidZ;
+			if (++steps > MaxWaterColumnSearchVoxels)
+				return false; // no ground within the search bound
+			density = densityAt(solidZ);
+			if (density >= CMapBase::IsoThreshold)
+				break;
+		}
+	}
+
+	const float below = densityAt(solidZ);
+	const float above = densityAt(solidZ + 1);
+	const float t = (CMapBase::IsoThreshold - below) / (above - below);
+	outZ = (float(solidZ) + t) * TLoadingSector::VoxelSize;
+	return true;
+}
+
+/// Tint the captured tile where the terrain column is under water. Only
+/// pixels the pass actually rendered (non-background) are considered, so the
+/// column queries stay inside the chunks the pass already touched and
+/// unmeshed holes keep their store composite. The per-pixel decision
+/// bilinearly blends the surface heights of the surrounding 2 m cells, so the
+/// coastline follows the rendered mesh smoothly. Water pixels are tagged as
+/// lod 0 (finest) in the pass lod array: water is lod-independent content, so
+/// it always wins the composite over a stored lakebed pixel and never
+/// triggers the downgrade path.
+static void applyWaterTint(const CVector &center, CBitmap &image, std::vector<uint8> &passLod)
+{
+	CMapClient *map = CDynContinent::MAP;
+	if (map == NULL)
+		return;
+	const uint width = image.getWidth();
+	const uint height = image.getHeight();
+	if (width != CDynMinimapCapture::TilePixels || height != CDynMinimapCapture::TilePixels)
+		return;
+
+	const float planeZ = DynWater::planeWorldZ();
+	const float halfExtent = CDynMinimapCapture::TileMeters * 0.5f;
+	const float pxMeters = CDynMinimapCapture::TileMeters / float(CDynMinimapCapture::TilePixels);
+	const uint cells = CDynMinimapCapture::LodMaskPixels;
+	const float cellMeters = CDynMinimapCapture::TileMeters / float(cells);
+
+	// Bounding box of the rendered content (pixels): the only columns worth
+	// querying.
+	uint minX = width, minY = height, maxX = 0, maxY = 0;
+	{
+		const uint8 *px = image.getPixels().getPtr();
+		for (uint y = 0; y < height; ++y)
+		{
+			for (uint x = 0; x < width; ++x, px += 4)
+			{
+				if (!isMinimapBackgroundPixel(px))
+				{
+					if (x < minX) minX = x;
+					if (x > maxX) maxX = x;
+					if (y < minY) minY = y;
+					if (y > maxY) maxY = y;
+				}
+			}
+		}
+	}
+	if (minX > maxX)
+		return; // blank pass
+
+	// Cell range covering the content, one cell of margin for the bilinear.
+	const uint cx0 = uint(std::max(0, int(((minX + 0.5f) * pxMeters) / cellMeters) - 1));
+	const uint cx1 = uint(std::min<int>(cells - 1, int(((maxX + 0.5f) * pxMeters) / cellMeters) + 1));
+	const uint cy0 = uint(std::max(0, int(((minY + 0.5f) * pxMeters) / cellMeters) - 1));
+	const uint cy1 = uint(std::min<int>(cells - 1, int(((maxY + 0.5f) * pxMeters) / cellMeters) + 1));
+	const uint cw = cx1 - cx0 + 1;
+	const uint ch = cy1 - cy0 + 1;
+
+	// Surface world z per cell centre (NaN = no ground within the bound; such
+	// a cell never tints, it just blocks the blend like its neighbours do).
+	std::vector<float> cellZ(cw * ch, std::numeric_limits<float>::quiet_NaN());
+	for (uint cy = cy0; cy <= cy1; ++cy)
+	{
+		// image top (row 0) is world +Y (north up)
+		const float wy = center.y + halfExtent - (cy + 0.5f) * cellMeters;
+		for (uint cx = cx0; cx <= cx1; ++cx)
+		{
+			const float wx = center.x - halfExtent + (cx + 0.5f) * cellMeters;
+			float z;
+			if (getGroundColumnWorldZ(map,
+				(sint32)floor(wx * TLoadingSector::InvVoxelSize),
+				(sint32)floor(wy * TLoadingSector::InvVoxelSize),
+				planeZ, z))
+			{
+				cellZ[(cy - cy0) * cw + (cx - cx0)] = z;
+			}
+		}
+	}
+
+	const uint pixelCount = width * height;
+	uint8 *px = image.getPixels().getPtr();
+	for (uint y = minY; y <= maxY; ++y)
+	{
+		uint8 *dst = px + (y * width + minX) * 4;
+		for (uint x = minX; x <= maxX; ++x, dst += 4)
+		{
+			if (isMinimapBackgroundPixel(dst))
+				continue;
+
+			// continuous cell-centre coordinates of the pixel centre
+			float cfx = ((x + 0.5f) * pxMeters) / cellMeters - 0.5f;
+			float cfy = ((y + 0.5f) * pxMeters) / cellMeters - 0.5f;
+			if (cfx < float(cx0)) cfx = float(cx0);
+			if (cfx > float(cx1)) cfx = float(cx1);
+			if (cfy < float(cy0)) cfy = float(cy0);
+			if (cfy > float(cy1)) cfy = float(cy1);
+			uint ix = uint(floor(cfx));
+			uint iy = uint(floor(cfy));
+			if (ix > cx1 - 1) ix = cx1 - 1;
+			if (iy > cy1 - 1) iy = cy1 - 1;
+			const float fx = cfx - float(ix);
+			const float fy = cfy - float(iy);
+			const uint ix1 = std::min(ix + 1, cx1);
+			const uint iy1 = std::min(iy + 1, cy1);
+
+			const float z00 = cellZ[(iy - cy0) * cw + (ix - cx0)];
+			const float z10 = cellZ[(iy - cy0) * cw + (ix1 - cx0)];
+			const float z01 = cellZ[(iy1 - cy0) * cw + (ix - cx0)];
+			const float z11 = cellZ[(iy1 - cy0) * cw + (ix1 - cx0)];
+			const float zx0 = z00 + (z10 - z00) * fx;
+			const float zx1 = z01 + (z11 - z01) * fx;
+			const float z = zx0 + (zx1 - zx0) * fy;
+
+			// NaN-safe: a failed column never tints
+			if (!(z < planeZ))
+				continue; // land
+
+			const float depth = planeZ - z;
+			const float s = std::min(1.f, depth / MinimapWaterDeepMeters);
+			dst[0] = uint8(float(MinimapShallowWater.R) + float(MinimapDeepWater.R - MinimapShallowWater.R) * s);
+			dst[1] = uint8(float(MinimapShallowWater.G) + float(MinimapDeepWater.G - MinimapShallowWater.G) * s);
+			dst[2] = uint8(float(MinimapShallowWater.B) + float(MinimapDeepWater.B - MinimapShallowWater.B) * s);
+			dst[3] = 255;
+			if (passLod.size() == pixelCount)
+				passLod[y * width + x] = 0; // finest: water wins the composite
+		}
+	}
 }
 
 /// A store-loaded image texture: plain RGBA CTextureMem, clamp/linear. Used
@@ -1311,6 +1509,9 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 	bool haveImage = false;
 	CBitmap image;
 	sint32 passFinestLod = 0;
+	// Lowest gathered terrain: gates the water tint (no captured column can
+	// be under water when even the lowest mesh stays above the plane).
+	float passMinZ = std::numeric_limits<float>::max();
 	// Outcome of the composite when one ran: the stored image was adopted as
 	// the base, and the resulting image differs from what is on disk.
 	bool composed = false;
@@ -1334,7 +1535,7 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 		// the loaded area); opaque so a map view can draw it as-is.
 		driver.clear2D(CRGBA(26, 26, 30, 255));
 
-		_LastMeshCount = landscape.renderTopDown(center, TileMeters, passFinestLod);
+		_LastMeshCount = landscape.renderTopDown(center, TileMeters, passFinestLod, &passMinZ);
 		rendered = true;
 
 		// Read the tile back once: it is both the persistent image and the
@@ -1351,6 +1552,13 @@ bool CDynMinimapCapture::captureTile(IDriver& driver, CDynLandscape& landscape, 
 			// that mixes lods is protected pixel by pixel.
 			std::vector<uint8> passLod;
 			const bool havePassLod = takePassLod(image, passLod);
+
+			// Water post-pass: the ocean plane is not a terrain mesh, so the
+			// ortho pass alone shows the bare lakebed. Tint the rendered
+			// pixels whose column is under water; skipped entirely when even
+			// the lowest gathered mesh stays above the plane.
+			if (passMinZ <= DynWater::planeWorldZ())
+				applyWaterTint(center, image, passLod);
 
 			const bool lostCoverage = hasMinimapBackgroundPixel(image);
 			const uint maskCells = LodMaskPixels * LodMaskPixels;

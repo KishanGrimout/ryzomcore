@@ -179,6 +179,13 @@ measured the sector origin as a cliff on every move out of the water — the
 swimmer could enter but never leave. `isWaterPosition`'s `waterHeight` stays
 WORLD: the client adds its per-people `WaterOffset` to it in world space.
 
+**Minimap.** The map capture tints the pixels whose terrain column is under
+the plane with a depth-shaded water colour (`CDynMinimapCapture` water
+post-pass, see `docs/DynMinimap.md`): the decision is geometric (blended
+column surface below the plane), which is exactly where the rendered ocean
+plane covers the terrain, so the map coastline matches the 3D one without
+running the water shader in the ortho pass.
+
 ## Debug commands
 
 `dyn_water [state | on | off | toggle | offset <m>]`

@@ -148,7 +148,7 @@ public:
 	/// docs/DynMinimap.md). The caller owns the render target and the driver
 	/// camera state (save/restore); the pass leaves the shader/material state
 	/// as it found it.
-	uint renderTopDown(const NLMISC::CVector &center, float extent, sint32 &finestLod);
+	uint renderTopDown(const NLMISC::CVector &center, float extent, sint32 &finestLod, float *outMinZ = nullptr);
 
 	/// True while any resident mesh with displayFactor < 1 (a sector
 	/// transition in flight) overlaps the square of \a extent meters centered

@@ -1828,7 +1828,7 @@ void CDynLandscape::renderRegions(const CPlane* pyramid, sint nbPlanes)
 	}
 }
 
-uint CDynLandscape::renderTopDown(const CVector &center, float extent, sint32 &finestLod)
+uint CDynLandscape::renderTopDown(const CVector &center, float extent, sint32 &finestLod, float *outMinZ)
 {
 	const float halfExtent = extent * 0.5f;
 	finestLod = LOD_COUNT;
@@ -1888,7 +1888,16 @@ uint CDynLandscape::renderTopDown(const CVector &center, float extent, sint32 &f
 	}
 
 	if (maxZ < minZ)
+	{
+		if (outMinZ != nullptr)
+			*outMinZ = FLT_MAX;
 		return 0; // nothing resident in the captured square
+	}
+	// Lowest gathered terrain, for the caller's water gate: no captured
+	// column can be under water when even the lowest mesh stays above the
+	// plane (docs/DynWater.md).
+	if (outMinZ != nullptr)
+		*outMinZ = minZ;
 
 	// Top-down camera: the NeL 2D view basis (columns +X, +Z, -Y — the same
 	// rotation CDriverUser::setMatrixMode2D uses), so world +X maps to the image

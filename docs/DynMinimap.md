@@ -84,6 +84,24 @@ spawn, see Pitfalls). The gate also covers the `invalidateAll()` reset done by
 
 ### Post-pass rules
 
+- **Water tint (docs/DynWater.md):** the ocean is a `CWaterShape` plane, not a
+  terrain mesh, so the ortho pass alone shows the bare lakebed. After the
+  read-back (and the lod-tag reset), pixels whose terrain column is under the
+  water plane are tinted with a depth-shaded water colour (shallow shore to
+  deep basin over 14 m). The per-pixel decision bilinearly blends the surface
+  heights of the surrounding 2 m cells, each sampled from the voxel map with a
+  bounded single-column iso crossing (`getGroundColumnWorldZ`, no lateral
+  blend — the staircase is invisible at 2 px/m); the geometric rule (surface
+  below the plane) is exactly where the rendered ocean plane covers the
+  terrain, so the map coastline matches the 3D one. Only non-background
+  pixels are considered (the column queries stay inside the chunks the pass
+  already touched, and unmeshed holes keep their store composite), and the
+  whole tint is skipped when even the lowest gathered mesh is above the plane
+  (`renderTopDown`'s `outMinZ` gate). Water pixels are tagged lod 0 (finest)
+  in the pass lod array: water is lod-independent content, so it always wins
+  the composite over a stored lakebed pixel and never triggers the downgrade
+  path. Tiles captured before the tint heal as they are recaptured (the
+  player tile refreshes every 2 s); `dyn_minimap clear` resets everything.
 - **Composite over stored:** if the pass has background pixels, the tile image
   on disk is loaded and every background pixel is refilled from it (logged as
   `DYNMINI: composite tile (x, y): ..., pass background N px (X%), filled M,
