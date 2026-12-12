@@ -45,6 +45,23 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 class CMapgenParams;
 
+/**
+ * Inclusive global-voxel-z range [firstZ, topZ] flooded by the water pass for
+ * one column, given the column's soil surface (the floored soft floor used by
+ * terrain generation) and the global water level. The open-air column starts
+ * one voxel above the soil surface, so cells below it (caves included) stay
+ * dry. Returns false when the column takes no water (surface at or above the
+ * level).
+ *
+ * Pure rule so it can be unit tested without a generated volume.
+ */
+inline bool getWaterFillRange(sint32 soilSurfaceZ, sint32 waterLevel, sint32& firstZ, sint32& topZ)
+{
+	firstZ = soilSurfaceZ + 1;
+	topZ = waterLevel;
+	return firstZ <= topZ;
+}
+
 struct CBlockMakeData
 {
 	// Input
@@ -87,6 +104,7 @@ class CMapGen
 	int generateGround(CBlockMakeData& data);
 	void generateTrees(CBlockMakeData& data);
 	void generateCaves(CBlockMakeData& data, sint max_stone_y);
+	void generateWater(CBlockMakeData& data);
 
 	// Ground generation V2
 	sint generateGround_v2(CBlockMakeData& data);

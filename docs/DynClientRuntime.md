@@ -128,6 +128,11 @@ listed below.
   `if (g_noSnap) needSnap = false;`).
 - Query: `dyn_floorheight`, `dyn_voxelselection` readouts (`CMaterialLibrary` name +
   density readout of the voxel under cursor).
+- Water (`dynworld/dyn_water.cpp`): `dyn_water [state | on | off | toggle |
+  offset <m>]` — state dumps the surface instance (level, source stock shape,
+  visible), `on`/`off`/`toggle` show/hide it, `offset` moves the **rendered**
+  plane only (gameplay water level stays at the shared constant) to compare it
+  with the terrain. System reference: `docs/DynWater.md`.
 - Reload: `dyn_reloadenvconfig`.
 
 ShowInfos debug cycle extended by one level (`%6` → `%7` in `debug_client.cpp` +

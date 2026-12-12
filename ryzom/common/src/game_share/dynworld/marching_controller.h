@@ -60,6 +60,17 @@ public:
 	////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 	DensityType convertToDensity(Voxel voxel);
 
+	/// True when a voxel may stand for a terrain sample: extraction vertex
+	/// data and LOD downsampling. Only Raw carries a terrain material. Liquid
+	/// ranks above LastNoDensity and owns a density field, but dyn water is
+	/// density 0 and must stay invisible to extraction; letting a Liquid
+	/// voxel represent a downsampled cube would manufacture a dense liquid
+	/// sample (Voxel::getMaterial() then asserts in the terrain submesh).
+	static bool isTerrainSample(Voxel voxel)
+	{
+		return voxel.getType() == Voxel::Raw;
+	}
+
 	////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 	/// Converts the underlying voxel type into a material value.
 	////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

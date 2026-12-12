@@ -21,6 +21,7 @@
 #include "game_share/dynworld/map_sector.h"
 #include "game_share/dynworld/material_library.h"
 
+#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -84,6 +85,41 @@ void CRegionSubMesh::addTriangle(uint* sourceIndices, const TDecodedVertex** ver
 	}
 }
 
+namespace
+{
+	// Defensive: a terrain triangle must only carry Raw materials because
+	// Voxel::getMaterial()/getMaterialAndBiome() assert it. The extractor's
+	// material blend already filters Liquid (and initMesh normalizes every
+	// triangle material), so this should be unreachable; substitute the
+	// biome's default soil instead of aborting a debug client (or reading a
+	// garbage material in release) if a stray non-Raw vertex ever shows up.
+	Voxel asTerrainMaterial(Voxel voxel)
+	{
+		if (voxel.getType() == Voxel::Raw)
+			return voxel;
+
+		static std::atomic<bool> warnedOnce(false);
+		if (!warnedOnce.exchange(true))
+		{
+			nlwarning("CRegionMesh: non-Raw triangle material (type %u); "
+				"substituting the biome default soil", (uint)voxel.getType());
+		}
+
+		Voxel::BiomeType biome = voxel.getBiome();
+		if (biome > Voxel::MaxBiome)
+			biome = Voxel::GenericBiome;
+
+		const CEnvironmentDefinition* envDef = CMaterialLibrary::instance().getEnvironmentDef(biome);
+		Voxel result;
+		result.setType(Voxel::Raw);
+		result.setBiome(biome);
+		result.setMaterial(static_cast<Voxel::MaterialType>(
+			envDef != NULL ? envDef->getDefaultSoilId() : 0));
+		result.setDensity(Voxel::MaxDensity);
+		return result;
+	}
+}
+
 void CRegionSubMesh::bindBuffers()
 {
 	if (m_vertices.empty())
@@ -108,11 +144,16 @@ void CRegionSubMesh::bindBuffers()
 			vba.setValueFloat3Ex(NL3D::CVertexBuffer::Position, i, *(const NLMISC::CVector*)&(m_vertices[i]->position));
 			vba.setValueFloat3Ex(NL3D::CVertexBuffer::Normal, i, *(const NLMISC::CVector*)&(m_vertices[i]->normal));
 
+			// A vertex is always part of a terrain triangle here: read the
+			// normalized (Raw) material, never the raw decoded data, which
+			// may still carry a Liquid/Air corner from an LOD volume.
+			const Voxel vertexMaterial = asTerrainMaterial(m_vertices[i]->data);
+
 			float alpha;
-			if (m_vertices[i]->data.getBiome() == m_materialBiome)
-				alpha = (m_vertices[i]->data.getMaterial() >= m_materialType) ? 1.f : 0.f;
+			if (vertexMaterial.getBiome() == m_materialBiome)
+				alpha = (vertexMaterial.getMaterial() >= m_materialType) ? 1.f : 0.f;
 			else
-				alpha = (m_vertices[i]->data.getBiome() >= m_materialBiome) ? 1.f : 0.f;
+				alpha = (vertexMaterial.getBiome() >= m_materialBiome) ? 1.f : 0.f;
 
 			vba.setValueFloat2Ex(NL3D::CVertexBuffer::Empty, i, alpha, -1.f);
 		}
@@ -723,9 +764,10 @@ void CRegionMesh::initMesh(const TDecodedMesh& decodedMesh, uint meshLod, const 
 			m_bv.extend(ToNeLVectorF(triVertices[i]->position));
 		}
 
-		// get the 3 materials of the triangle
+		// get the 3 materials of the triangle (never a non-Raw one: a Liquid
+		// corner would assert in getMaterialAndBiome())
 		for (uint i = 0; i < 3; ++i)
-			matUsed[i] = decodedMesh.getVertex(sourceIndices[i]).data;
+			matUsed[i] = asTerrainMaterial(decodedMesh.getVertex(sourceIndices[i]).data);
 
 		for (uint i = 0; i < 3; ++i)
 		{

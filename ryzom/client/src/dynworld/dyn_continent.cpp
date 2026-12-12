@@ -475,9 +475,12 @@ void CDynContinent::select(const CVectorD &pos, NLMISC::IProgressCallback &progr
 
 	if (complete)
 	{
-		H_AUTO(InitRZWorldWaterMap)
-			// init water map
-			//initWaterMap();
+		H_AUTO(InitDynWorldWaterSurface)
+			// dyn worlds have no CWaterMap: the rendered water is a stock
+			// CWaterShape plane, and gameplay water queries go through
+			// CDynGlobalRetriever::isWaterPosition.
+			if (!ClientCfg.Light && !Indoor)
+				m_Water.init(Scene);
 	}
 
 	const R2::CScenarioEntryPoints::CCompleteIsland *completeIsland = NULL;
@@ -571,3 +574,12 @@ void CDynContinent::select(const CVectorD &pos, NLMISC::IProgressCallback &progr
 	// Register callback on streaming
 	CAsyncFileManager::getInstance().registerTaskPriorityCallback(&ChangeTaskPriority);
 }// select //
+
+void CDynContinent::unselect()
+{
+	// Remove the dyn water surface before the stock continent teardown, while
+	// the scene is still alive.
+	m_Water.release();
+
+	CContinent::unselect();
+}

@@ -18,6 +18,7 @@
 #define CL_DYN_CONTINENT_H
 
 #include "continent.h"
+#include "dynworld/dyn_water.h"
 
 class CMapClient;
 
@@ -32,8 +33,15 @@ public:
 	/// Update global parameters like the texture for the micro veget.
 	virtual void select(const NLMISC::CVectorD &pos, NLMISC::IProgressCallback &progress, bool complete, bool unhibernate, EGSPD::CSeason::TSeason season);
 
-	/// This will remove extra rsc used by the continent (fog maps ..)
-	//virtual void unselect();
+	/// Release the dyn water surface, then the stock continent resources.
+	virtual void unselect();
+
+	/// World ocean surface rendered over the dyn terrain.
+	CDynWater &getWater() { return m_Water; }
+
+private:
+	/// World ocean surface rendered over the dyn terrain.
+	CDynWater m_Water;
 };
 
 #endif

@@ -151,7 +151,18 @@ void VolumeResampler::execute(sint factor)
 
 								// This is to take this highest solid voxel to represent the downsampled voxel.
 								// This should be a good enough approximation to have the ground surface look like high rez ground
-								if (curVoxel.getType() > Voxel::LastNoDensity && k > maxZSolid)
+								//
+								// Only a Raw voxel is a terrain sample:
+								// Liquid (dyn water) also ranks above
+								// LastNoDensity and owns a density field, but
+								// must never become the representative sample.
+								// Water is density 0, so averaging it with the
+								// soil below would manufacture a dense Liquid
+								// voxel in the LOD volume; the extractor cannot
+								// turn that into a terrain material (vertex
+								// data must be Raw), and it would also render as
+								// a fake surface.
+								if (MarchingCubesController::isTerrainSample(curVoxel) && k > maxZSolid)
 								{
 									airVoxel = false;
 									tSrcVoxel = curVoxel;

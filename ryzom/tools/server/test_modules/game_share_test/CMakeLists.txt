@@ -168,6 +168,28 @@ target_link_libraries(ryzom_dynworld_move_collision_test
         Ryzom::gameshare
 )
 
+add_test_executable(ryzom_dynworld_water_test
+        test_dynworld_water.cpp
+)
+
+target_include_directories(ryzom_dynworld_water_test
+        PRIVATE
+        ${CMAKE_SOURCE_DIR}/ryzom/common/src
+        ${POLYVOX_INCLUDE_DIR}
+)
+
+target_compile_definitions(ryzom_dynworld_water_test
+        PRIVATE
+        RYZOM_ENVIRONMENTS_DIR="${CMAKE_SOURCE_DIR}/ryzom/common/data_leveldesign/dynworld/environments"
+)
+
+target_link_libraries(ryzom_dynworld_water_test
+        PRIVATE
+        NeL::misc
+        NeL::pacs
+        Ryzom::gameshare
+)
+
 add_test_executable(ryzom_dynworld_map_cache_test
         test_dynworld_map_cache.cpp
 )

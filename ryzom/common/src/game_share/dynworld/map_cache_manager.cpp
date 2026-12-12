@@ -77,7 +77,7 @@ class CMapCacheManagerImpl
 	CDiskFileDataBase m_db;
 	
 public:
-	static const uint8 s_ChunkSaveVersion = 0;
+	static const uint8 s_ChunkSaveVersion = 1;
 
 	CMapCacheManagerImpl(const char* dbPath)
 		: m_db(dbPath)

@@ -63,6 +63,7 @@ System/reference docs (CamelCase):
 | `docs/DynLandscapeTextureVariations.md` | dyn landscape texture variations (full-pool binding + 256 preference, 1 m variation cells, steepness-gated 2D/3D torus slot tables with hash floor, guarantees & limits, artifact gallery, debug commands) |
 | `docs/VoxelVolumePaging.md` | voxel volume & chunk paging (PolyVox PagedVolume integration, lock inventory on read/write/pageIn paths, paging pipeline, contention chains) |
 | `docs/DynMinimap.md` | in-game minimap (ortho top-down tile capture pipeline, world-anchored persistent tile store, freshness/composite rules, stock MAP window integration, user landmarks, `dyn_minimap` debug commands; fog-of-war border deferred to issue #24) |
+| `docs/DynWater.md` | dynworld water: single water plane (`dyn_water_defs.h`), water voxel fill, Liquid-safe terrain extraction, stock `CWaterShape` ocean surface (`CDynWater`), swim query `isWaterPosition`, `dyn_water` debug command |
 
 Plan/handoff docs:
 
@@ -77,6 +78,7 @@ Plan/handoff docs:
 | `docs/VOXEL_PAGING_CONTENTION_PLAN.md` | voxel paging mutex contention — instrument, profile, optimize (decisions D1–D5, phases P0–P5; **closed 2026-11-20**, P4 async paging out of scope, markers kept; knowledge in `docs/VoxelVolumePaging.md`) |
 | `docs/DYNWORLD_MINIMAP_PLAN.md` | in-game minimap — ortho top-down render of the dyn terrain meshes into world-anchored tiles, north-up rectangular UI, dirty-driven debounced capture (**closed 2026-12-06**; knowledge in `docs/DynMinimap.md`) |
 | `docs/DYNMINIMAP_UI_INTEGRATION_PLAN.md` | dyn minimap into the stock MAP window — sibling overlay + DB-node session gating, `dynmap_*` button dispatchers with stock fallback, dynworld-owned user landmarks (**closed 2026-12-10**; knowledge in `docs/DynMinimap.md`; fog-of-war border deferred to issue #24) |
+| `docs/DYNWORLD_WATER_PLAN.md` | water voxels at/below the water level + a separate stock `CWaterShape` surface (step 1 world ocean, step 2 generated water-surface mesh; decisions D1–D6, phases P0–P6, acceptance criteria) |
 
 Deployment-local (stay where they are, linked from here):
 

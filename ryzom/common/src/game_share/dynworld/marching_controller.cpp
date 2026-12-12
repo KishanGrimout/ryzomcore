@@ -60,8 +60,31 @@ float MarchingCubesController::interpolateDensity(Voxel a, Voxel b)
 Voxel MarchingCubesController::blendMaterials(Voxel a, Voxel b, float interp)
 {
 	const float blendThreshold = 1.f - ((float)m_tThreshold / ((float)getMaxDensity()));
-	Voxel res = (interp < blendThreshold) ? a : b;
+	const Voxel preferred = (interp < blendThreshold) ? a : b;
+	const Voxel fallback = (interp < blendThreshold) ? b : a;
+
+	Voxel res = preferred;
 	if (res.getType() <= Voxel::LastNoDensity)
-		res = (interp < blendThreshold) ? b : a;
+		res = fallback;
+
+	// Liquid ranks above Object in the Voxel enum but is not a terrain
+	// material: Voxel::getMaterialAndBiome() asserts Raw, so a liquid corner
+	// must never reach the terrain submesh split. Prefer the corner that
+	// carries a material (Raw, else Object); if both are liquid/air the
+	// triangle gets an empty Air vertex (density 0, so no surface is
+	// extracted from it anyway).
+	if (res.getType() == Voxel::Liquid)
+	{
+		if (preferred.getType() == Voxel::Raw)
+			res = preferred;
+		else if (fallback.getType() == Voxel::Raw)
+			res = fallback;
+		else if (preferred.getType() == Voxel::Object)
+			res = preferred;
+		else if (fallback.getType() == Voxel::Object)
+			res = fallback;
+		else
+			res.setType(Voxel::Air);
+	}
 	return res;
 }

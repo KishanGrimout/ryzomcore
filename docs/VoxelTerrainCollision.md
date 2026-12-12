@@ -236,6 +236,18 @@ or hang. When touching ground code, keep all of these true:
    column may move freely so it can recover. Regression tests:
    `VoidDestinationBlocksInsteadOfWalkingOnAir`, `SubThresholdLipBandIsNotSupport`,
    `BodyOverAVoidCanWalkBackOntoGround`.
+11. **Water is density-0 Liquid and must stay out of the ground/collision model.** Dyn
+    water cells are `Voxel::Liquid`/`Water` with **density 0**, so the `CMapBase` ground
+    field, the blocking field and the extractor read the lakebed (the last solid sample)
+    exactly as on dry land — water never becomes terrain or a walkable invisible floor.
+    Swimming is layered on top at the retriever level:
+    `CDynGlobalRetriever::isWaterPosition` reads the column cell at the shared plane and
+    returns `DynWater::planeWorldZ()` (WORLD height, for the client's world-space float),
+    and `getMeanHeight`/`testCylinderMove` anchor a wet column on that plane — translated
+    into the position's sector-LOCAL frame by `waterPlaneLocalZ()`, since the grounds and
+    the PACS estimation frame are sector-local (`docs/DynWater.md`). Do not "fix"
+    swimming by giving water density or collision: it would create a walkable invisible
+    floor and break the shoreline.
 
 `CMapBase::getGroundNormal` already did the step-back onto the surface voxel
 (`--groundCell.z`) and a central-difference density gradient over the 6-neighborhood

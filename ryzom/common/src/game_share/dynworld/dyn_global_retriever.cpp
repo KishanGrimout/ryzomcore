@@ -18,6 +18,7 @@
 
 #include "game_share/dynworld/map.h"
 #include "game_share/dynworld/map_sector.h"
+#include "game_share/dynworld/dyn_water_defs.h"
 #include "game_share/dynworld/prefetch_region.h"
 #include "game_share/dynworld/voxel_paging_stats.h"
 
@@ -527,6 +528,24 @@ NLPACS::UGlobalPosition	CDynGlobalRetriever::retrievePosition(const CVectorD &es
 	return result;
 }
 
+// The water plane is defined in WORLD space (dyn_water_defs.h) while the
+// grounds and the whole PACS estimation frame are sector-LOCAL
+// (CMapBase::getGroundHeight subtracts the sector z origin). Anchor the water
+// ground on the plane translated into the position's sector frame, else the
+// ground delta against a bank measures the sector origin (~tens of metres)
+// and refuses every move out of the water. InvalidId (the test worlds) has no
+// origin: the conversion short-circuits to identity.
+static float waterPlaneLocalZ(TLoadingSector::TId instanceId)
+{
+	if (instanceId == TLoadingSector::InvalidId)
+		return DynWater::planeWorldZ();
+
+	sint32 sectorX, sectorY, sectorZ;
+	TLoadingSector::s_idToPos(instanceId, sectorX, sectorY, sectorZ);
+	return DynWater::planeWorldZ()
+		- float(sectorZ * TLoadingSector::SideSizeInVoxels) * TLoadingSector::VoxelSize;
+}
+
 float CDynGlobalRetriever::getMeanHeight(const UGlobalPosition &pos) const
 {
 	CVector testPos = pos.LocalPosition.Estimation;
@@ -539,6 +558,18 @@ float CDynGlobalRetriever::getMeanHeight(const UGlobalPosition &pos) const
 			testPos.x, testPos.y, testPos.z);
 		testPos = CVector::Null;
 	}
+
+	// Water columns are a surface at the shared plane, not at the lakebed.
+	// Stock PACS does the same: CLocalRetriever::getHeight() returns the water
+	// height for an underwater surface, and the client floats/swims the body
+	// there. Returning the lakebed made PACS treat a swimmer as walking on the
+	// submerged terrain (the GPMS ground/cliff rule then blocked moves against
+	// underwater slopes). isWaterPosition is the dyn equivalent of "the surface
+	// under this body is underwater". The plane is returned in the position's
+	// sector-local frame, like every other height of this interface.
+	float waterHeight;
+	if (isWaterPosition(pos, waterHeight))
+		return waterPlaneLocalZ(pos.InstanceId);
 
 	// iso-level ground (plan B7): the marching-cubes threshold crossing in the
 	// column, continuous (no floor quantization). The bounded walk climbs out
@@ -927,20 +958,56 @@ const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const U
 	// so a cliff edge is a near-vertical plane that the vertical column
 	// crossing alone cannot see (it still reports the top edge, finding
 	// §6.12).
+	//
+	// A water column has no walkable terrain surface at the body level: its
+	// surface is the shared water plane (getMeanHeight returns it, exactly like
+	// stock PACS returns the water height for an underwater surface). Testing
+	// the lakebed here made GPMS treat a swimmer as walking on the submerged
+	// terrain, blocking moves against underwater slopes. The ground rule and
+	// the body sweep therefore anchor on the water plane whenever the column is
+	// wet; only terrain rising above the plane can still be a wall. The plane
+	// is a WORLD height while the grounds are sector-LOCAL: anchor on
+	// waterPlaneLocalZ, else the delta against a bank measures the sector z
+	// origin and refuses every move out of the water.
 	UGlobalPosition endPos(startPos);
 	endPos.LocalPosition.Estimation.x += move.x;
 	endPos.LocalPosition.Estimation.y += move.y;
 
+	const float waterPlaneZ = waterPlaneLocalZ(startPos.InstanceId);
+
+	float startWaterZ = 0.f;
+	const bool startInWater = isWaterPosition(startPos, startWaterZ);
 	float startGroundZ = startPos.LocalPosition.Estimation.z;
 	bool startWalkable = true;
-	const bool startGroundFound = m_map->getGroundHeight(
-		startPos.InstanceId, startPos.LocalPosition.Estimation, startGroundZ,
-		4 * TLoadingSector::SideSizeInVoxels, &startWalkable);
+	bool startGroundFound;
+	if (startInWater)
+	{
+		startGroundZ = waterPlaneZ;
+		startGroundFound = true;
+	}
+	else
+	{
+		startGroundFound = m_map->getGroundHeight(
+			startPos.InstanceId, startPos.LocalPosition.Estimation, startGroundZ,
+			4 * TLoadingSector::SideSizeInVoxels, &startWalkable);
+	}
+
+	float endWaterZ = 0.f;
+	const bool endInWater = isWaterPosition(endPos, endWaterZ);
 	float endGroundZ = startGroundZ;
 	bool endWalkable = true;
-	const bool endGroundFound = m_map->getGroundHeight(
-		endPos.InstanceId, endPos.LocalPosition.Estimation, endGroundZ,
-		4 * TLoadingSector::SideSizeInVoxels, &endWalkable);
+	bool endGroundFound;
+	if (endInWater)
+	{
+		endGroundZ = waterPlaneZ;
+		endGroundFound = true;
+	}
+	else
+	{
+		endGroundFound = m_map->getGroundHeight(
+			endPos.InstanceId, endPos.LocalPosition.Estimation, endGroundZ,
+			4 * TLoadingSector::SideSizeInVoxels, &endWalkable);
+	}
 
 	// MVDBG2 (temporary, plan B6): the walkability inputs next to the frame
 	// trace — the stand z against the two grounds tells whether the snap
@@ -969,6 +1036,9 @@ const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const U
 	//  - a steep destination (cliff face, ramp over the walkable limit):
 	//    refused, so a body on walkable ground cannot enter a face and climb
 	//    it tick by tick (issue #2's original complaint);
+	//  - a water destination: the plane supports the body, so swimming across
+	//    a submerged drop-off and stepping/jumping into water from a bank are
+	//    never cliff refusals;
 	//  - a walkable destination: the ±1 voxel step rule applies. The blended
 	//    surface is continuous across cell boundaries, so a realistic move
 	//    onto adjacent ground measures a small delta.
@@ -977,6 +1047,8 @@ const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const U
 	if (!endGroundFound)
 		groundBlocked = startGroundFound;
 	else if (startInvalid)
+		groundBlocked = false;
+	else if (endInWater)
 		groundBlocked = false;
 	else if (!endWalkable)
 		groundBlocked = true;
@@ -1001,10 +1073,10 @@ const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const U
 	TVoxelPos wallVoxel(0, 0, 0);
 	if (!groundBlocked && !startInvalid)
 	{
-		// feet cell = the sample cell holding the start ground; the body spans
-		// are the samples above it. The render convention places sample m at
-		// voxel coordinate m, so the ray z equals the sample index (no half
-		// voxel, docs/VoxelTerrainCollision.md §8.4).
+		// feet cell = the sample cell holding the start ground (the water plane
+		// when swimming); the body spans are the samples above it. The render
+		// convention places sample m at voxel coordinate m, so the ray z equals
+		// the sample index (no half voxel, docs/VoxelTerrainCollision.md §8.4).
 		const sint feetCell = (sint)floor(startGroundZ * TLoadingSector::InvVoxelSize);
 
 		// silhouette samples: the centre plus a ring on the body radius in the
@@ -1206,7 +1278,31 @@ bool CDynGlobalRetriever::isInterior(const UGlobalPosition &pos) const
 /// Test if the position is in water
 bool CDynGlobalRetriever::isWaterPosition(const UGlobalPosition &pos, float &waterHeight) const
 {
-	return false;
+	if (m_map == NULL)
+		return false;
+
+	// Resolve the COLUMN, not the single cell under the query z: in deep water
+	// the PACS/ground z of a body is the lakebed (a solid cell), so a
+	// cell-at-entity-z test would answer "no water" exactly where swimming
+	// matters. The dyn world has a single water plane, so reading the cell at
+	// that z tells whether this column is water-filled.
+	const CVectorD world = m_map->getDoubleGlobalPosition(pos.InstanceId, pos.LocalPosition.Estimation);
+	const CVectorD voxelPos = world * TLoadingSector::InvVoxelSize;
+	const sint32 cellX = (sint32)floor(voxelPos.x);
+	const sint32 cellY = (sint32)floor(voxelPos.y);
+
+	const Voxel cell = m_map->getVoxelAt(TVoxelPos(cellX, cellY, DynWater::WaterLevelVoxel));
+	if (cell.getType() != Voxel::Liquid || cell.getLiquidType() != Voxel::Water)
+	{
+		// Land column, cave floor, lakebed under a dry column or a fully solid
+		// column: the cell at the plane is Raw, so the column takes no water.
+		return false;
+	}
+
+	// Same world Z as the rendered plane so the stock surface float puts the
+	// body on the visible water.
+	waterHeight = DynWater::planeWorldZ();
+	return true;
 }
 
 const string& CDynGlobalRetriever::getIdentifier(const UGlobalPosition &position) const

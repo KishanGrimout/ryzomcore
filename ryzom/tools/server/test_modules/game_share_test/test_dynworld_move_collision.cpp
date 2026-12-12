@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include <game_share/dynworld/dyn_global_retriever.h>
+#include <game_share/dynworld/dyn_water_defs.h>
 #include <game_share/dynworld/map.h>
 
 // Test suite for CDynGlobalRetriever::testCylinderMove, the real movement
@@ -53,6 +54,16 @@ namespace {
 		voxel.setType(Voxel::Liquid);
 		voxel.setLiquidType(Voxel::Water);
 		voxel.setDensity(Voxel::MaxDensity);
+		return voxel;
+	}
+
+	// helper: dyn water (Liquid/Water, density 0: invisible to the iso field)
+	Voxel dynWaterVoxel()
+	{
+		Voxel voxel;
+		voxel.setType(Voxel::Liquid);
+		voxel.setLiquidType(Voxel::Water);
+		voxel.setDensity(0);
 		return voxel;
 	}
 
@@ -127,6 +138,97 @@ namespace {
 				{
 					map.setVoxelAt(TVoxelPos(LiquidWallX, y, z), fullLiquid());
 					map.setVoxelAt(TVoxelPos(LiquidWallX + 8, y, z), fullSolid());
+				}
+		}
+	};
+
+	// Swim fixture: the water plane is voxel z 0 (world 0.25 m), the basin is
+	// deep over a lakebed at voxel -16, a submerged ridge tops out below the
+	// plane, the shore reaches the plane and a full-height wall stands on it.
+	// Exercises the water branch of getMeanHeight/testCylinderMove: a swimmer
+	// must ignore the submerged terrain and stop only at terrain above the
+	// plane.
+	struct CSwimMap : public CTestMap
+	{
+		static const sint32 RidgeX = 8;
+		static const sint32 ShoreX = 20;
+		static const sint32 WallX = 24;
+
+		CSwimMap()
+		{
+			// drop the flat ground slab from the base fixture
+			for (sint32 x = 0; x < ChunkSide; ++x)
+				for (sint32 y = 0; y < ChunkSide; ++y)
+					for (sint32 z = 0; z <= GroundTopZ; ++z)
+						map.setVoxelAt(TVoxelPos(x, y, z), Voxel());
+
+			// lakebed at voxel -16, water up to the plane (voxel 0)
+			for (sint32 x = 0; x < ChunkSide; ++x)
+				for (sint32 y = 0; y < ChunkSide; ++y)
+				{
+					map.setVoxelAt(TVoxelPos(x, y, -16), fullSolid());
+					for (sint32 z = -15; z <= 0; ++z)
+						map.setVoxelAt(TVoxelPos(x, y, z), dynWaterVoxel());
+				}
+
+			// submerged ridge: top sample z=-2 (iso surface ~1.25 m under
+			// the plane), still a water column at voxel 0
+			for (sint32 x = RidgeX; x <= RidgeX + 1; ++x)
+				for (sint32 y = 0; y < ChunkSide; ++y)
+					for (sint32 z = -16; z <= -2; ++z)
+						map.setVoxelAt(TVoxelPos(x, y, z), fullSolid());
+
+			// shore at the plane: solid up to sample z=0 (surface at 0.25 m)
+			for (sint32 x = ShoreX; x < ChunkSide; ++x)
+				for (sint32 y = 0; y < ChunkSide; ++y)
+					for (sint32 z = -16; z <= 0; ++z)
+						map.setVoxelAt(TVoxelPos(x, y, z), fullSolid());
+
+			// full-height wall on the land
+			for (sint32 y = 0; y < ChunkSide; ++y)
+				for (sint32 z = -16; z <= 30; ++z)
+					map.setVoxelAt(TVoxelPos(WallX, y, z), fullSolid());
+		}
+
+		// a swimmer floating on the water plane
+		static NLPACS::UGlobalPosition swimPosAt(float x, float y)
+		{
+			NLPACS::UGlobalPosition pos = posAt(x, y);
+			pos.LocalPosition.Estimation.z = DynWater::planeWorldZ();
+			return pos;
+		}
+
+		// the same swimmer expressed in the sector (0,0,-1) frame: its origin
+		// is world z -32 m, so the plane (world 0.25 m) is 32.25 m local. The
+		// deep water lives in that z sector (the lakebed at voxel -16 is below
+		// its lower face); a plane height injected raw into this frame made
+		// every move out of the water measure the 32 m sector origin as a
+		// cliff (see waterPlaneLocalZ in dyn_global_retriever.cpp).
+		static NLPACS::UGlobalPosition swimPosAtSectorLocal(float x, float y)
+		{
+			NLPACS::UGlobalPosition pos = posAt(x, y);
+			pos.InstanceId = TLoadingSector::s_posToId(0, 0, -1);
+			pos.LocalPosition.Estimation.z = DynWater::planeWorldZ() + float(TLoadingSector::SideSize);
+			return pos;
+		}
+	};
+
+	// a bank standing one metre above the water plane, deep water east of
+	// BankX: stepping off the bank into the water must not be a cliff refusal
+	struct CBankMap : public CTestMap
+	{
+		static const sint32 BankX = 16;
+
+		CBankMap()
+		{
+			for (sint32 x = BankX; x < ChunkSide; ++x)
+				for (sint32 y = 0; y < ChunkSide; ++y)
+				{
+					for (sint32 z = 0; z <= GroundTopZ; ++z)
+						map.setVoxelAt(TVoxelPos(x, y, z), Voxel());
+					map.setVoxelAt(TVoxelPos(x, y, -16), fullSolid());
+					for (sint32 z = -15; z <= 0; ++z)
+						map.setVoxelAt(TVoxelPos(x, y, z), dynWaterVoxel());
 				}
 		}
 	};
@@ -360,6 +462,114 @@ TEST(DynworldMoveCollisionTest, BodyFlushAgainstAWallStillBlocksMovingIn)
 	EXPECT_NEAR(0.0, desc.ContactTime, 1e-5);
 	EXPECT_NEAR(-1.0, desc.ContactNormal.x, 1e-5);
 	EXPECT_NEAR(0.0, desc.ContactNormal.y, 1e-5);
+}
+
+TEST(DynworldMoveCollisionTest, WaterColumnsReportTheWaterPlaneAsMeanHeight)
+{
+	CSwimMap testMap;
+
+	// A swimmer's PACS/ground z is the lakebed, so query with that z: the
+	// column surface is still the shared water plane (stock PACS returns the
+	// water height for an underwater surface).
+	NLPACS::UGlobalPosition pos = CSwimMap::swimPosAt(2.f, 4.f);
+	EXPECT_FLOAT_EQ(DynWater::planeWorldZ(), testMap.retriever.getMeanHeight(pos));
+
+	pos.LocalPosition.Estimation.z = -5.f;
+	EXPECT_FLOAT_EQ(DynWater::planeWorldZ(), testMap.retriever.getMeanHeight(pos));
+}
+
+TEST(DynworldMoveCollisionTest, SwimmingIgnoresSubmergedTerrain)
+{
+	CSwimMap testMap;
+
+	// From deep water across the submerged ridge (top ~1.25 m under the
+	// plane): free. The old lakebed anchor swept the body through the ridge
+	// and refused the move.
+	NLPACS::CCollisionSurfaceTemp cst;
+	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
+		CSwimMap::swimPosAt(2.f, 4.f),
+		NLMISC::CVector(2.f, 0.f, 0.f),
+		0.4f,
+		cst);
+
+	EXPECT_EQ(&cst.CollisionDescs, descs);
+	ASSERT_TRUE(descs->empty());
+}
+
+TEST(DynworldMoveCollisionTest, SwimmingStopsAtTerrainAboveTheWaterPlane)
+{
+	CSwimMap testMap;
+
+	// Swim east over the shore (ground exactly at the plane) into the wall:
+	// the wall face at world x = 11.75 is the only contact (the body sweep is
+	// anchored on the water plane, not on the lakebed). The move is long
+	// enough that the destination (world x = 16, a flat shore column away
+	// from the wall) stays walkable: with the old 3.5 m move the destination
+	// blend contained the wall column itself, the steep-destination rule
+	// refused head-on and the wall sweep was never reached.
+	NLPACS::CCollisionSurfaceTemp cst;
+	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
+		CSwimMap::swimPosAt(8.f, 4.f),
+		NLMISC::CVector(8.f, 0.f, 0.f),
+		0.4f,
+		cst);
+
+	ASSERT_EQ(1, descs->size());
+	const NLPACS::CCollisionSurfaceDesc &desc = firstDesc(cst);
+	EXPECT_NEAR((11.75f - 8.4f) / 8.f, desc.ContactTime, 1e-5);
+	EXPECT_NEAR(-1.0, desc.ContactNormal.x, 1e-5);
+	EXPECT_NEAR(0.0, desc.ContactNormal.y, 1e-5);
+}
+
+TEST(DynworldMoveCollisionTest, WalkingIntoWaterFromABankIsAllowed)
+{
+	CBankMap testMap;
+
+	// The water destination supports the body, so the one-metre downward step
+	// off the bank is not a cliff refusal (the old rule only looked at the
+	// ground delta and blocked any bank deeper than the walkable step).
+	NLPACS::CCollisionSurfaceTemp cst;
+	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
+		CTestMap::posAt(6.f, 4.f),
+		NLMISC::CVector(2.f, 0.f, 0.f),
+		0.4f,
+		cst);
+
+	EXPECT_EQ(&cst.CollisionDescs, descs);
+	ASSERT_TRUE(descs->empty());
+}
+
+TEST(DynworldMoveCollisionTest, WaterPlaneHeightIsReturnedInTheSectorLocalFrame)
+{
+	CSwimMap testMap;
+
+	// Deep water in the sector (0,0,-1) frame (origin world z = -32 m): the
+	// plane world z 0.25 m is 32.25 m in that frame. getGroundHeight and the
+	// whole PACS estimation frame are sector-local, so returning the raw
+	// world plane here pinned the body 32 m under the surface and made every
+	// exit move measure the sector origin as a cliff.
+	NLPACS::UGlobalPosition pos = CSwimMap::swimPosAtSectorLocal(2.f, 4.f);
+	EXPECT_FLOAT_EQ(DynWater::planeWorldZ() + float(TLoadingSector::SideSize),
+		testMap.retriever.getMeanHeight(pos));
+}
+
+TEST(DynworldMoveCollisionTest, ExitingWaterOntoAShoreAcrossASectorFrameIsAllowed)
+{
+	CSwimMap testMap;
+
+	// Swim east from deep water onto the shore (ground exactly at the plane)
+	// with the body expressed in the sector (0,0,-1) frame: the ground delta
+	// must measure bank - plane (0 here), not the 32 m sector origin. The
+	// un-converted frame refused every move out of the water.
+	NLPACS::CCollisionSurfaceTemp cst;
+	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
+		CSwimMap::swimPosAtSectorLocal(18.f, 4.f),
+		NLMISC::CVector(3.f, 0.f, 0.f),
+		0.4f,
+		cst);
+
+	EXPECT_EQ(&cst.CollisionDescs, descs);
+	ASSERT_TRUE(descs->empty());
 }
 
 TEST(DynworldMoveCollisionTest, SingleVoxelBumpIsAutoStepped)

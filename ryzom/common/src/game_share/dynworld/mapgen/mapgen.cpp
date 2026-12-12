@@ -44,6 +44,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "game_share/dynworld/biome_manager.h"
 #include "game_share/dynworld/mapgen/mapgen_params.h"
 #include "game_share/dynworld/mapgen/cavegen.h"
+#include "game_share/dynworld/dyn_water_defs.h"
 
 #include <ANL/Noise/anl_noise.h>
 
@@ -115,6 +116,12 @@ void CMapGen::makeChunk(CBlockMakeData& data)
 		if (g_generateCaves && flags & CMapgenParams::Caves)
 			generateCaves(data, stone_surface_max_z);
 	}
+
+	// Water is generated after the caves: "large cave" carving writes Air
+	// unconditionally and would punch an air pocket into an already-filled
+	// water column. The column rule keeps the cave interiors below the soil
+	// surface dry.
+	generateWater(data);
 }
 
 float g_maxSurfaceDensity = Voxel::MaxDensity;
@@ -672,6 +679,71 @@ sint CMapGen::generateGround(CBlockMakeData& data)
 	}
 
 	return stone_surface_max_z;
+}
+
+void CMapGen::generateWater(CBlockMakeData& data)
+{
+	// Flood the open air column of every chunk cell up to the global water
+	// plane. Only Air becomes water: Raw/Object cells already generated
+	// (terrain, trees) are kept untouched, and a column whose soil surface is
+	// above the plane gets no water at all. The water is Liquid/Water with
+	// density 0, so the marching-cubes terrain level set, the ground field
+	// and the blocking field all ignore it (invisible, non-blocking, swim by
+	// isWaterPosition). m_isEmpty/m_isFull are intentionally left unchanged:
+	// water is transparent for terrain extraction and sector paging state.
+	const sint32 waterLevel = DynWater::WaterLevelVoxel;
+	const sint32 chunkMinZ = data.m_region.getLowerZ();
+
+	const uint effectiveWidth = data.m_region.getWidthInVoxels();
+	const float invLodScale = 1.f / data.m_lodScale;
+	const uint chunkWidth = effectiveWidth * invLodScale;
+	const uint extendedWidth = effectiveWidth + 2 * g_AdditionnalBorder;
+	const uint lodStep = data.m_lodScale;
+	const float invLodStep = 1.f / lodStep;
+
+	Voxel waterVoxel;
+	waterVoxel.setType(Voxel::Liquid);
+	waterVoxel.setLiquidType(Voxel::Water);
+	waterVoxel.setDensity(0);
+
+	for (sint y = 0; y < (sint)effectiveWidth; y += lodStep)
+	{
+		for (sint x = 0; x < (sint)effectiveWidth; x += lodStep)
+		{
+			// Same extended-map indexing as the terrain copy loop
+			// (generateGround): the column's soil surface is the open-air
+			// boundary.
+			const uint index2D = (x + g_AdditionnalBorder) * invLodStep
+				+ (y + g_AdditionnalBorder) * extendedWidth * invLodStep;
+
+			const sint soilSurfaceZ = static_cast<sint>(std::floor(data.m_softFloorZMap[index2D]));
+
+			sint firstZ = 0, topZ = 0;
+			if (!getWaterFillRange(soilSurfaceZ, waterLevel, firstZ, topZ))
+				continue;
+
+			const sint mx = static_cast<sint>(x * invLodScale);
+			const sint my = static_cast<sint>(y * invLodScale);
+			if (mx < 0 || mx >= (sint)chunkWidth ||
+				my < 0 || my >= (sint)chunkWidth)
+				continue;
+
+			// Clamp the global fill range to this chunk.
+			sint firstLocal = firstZ - chunkMinZ;
+			sint topLocal = topZ - chunkMinZ;
+			if (firstLocal < 0)
+				firstLocal = 0;
+			if (topLocal >= (sint)chunkWidth)
+				topLocal = (sint)chunkWidth - 1;
+
+			for (sint mz = firstLocal; mz <= topLocal; ++mz)
+			{
+				if (data.m_chunk.getVoxel(mx, my, mz).getType() != Voxel::Air)
+					continue;
+				data.m_chunk.setVoxel(mx, my, mz, waterVoxel);
+			}
+		}
+	}
 }
 
 float g_minFloraDensityMax = 0.f;

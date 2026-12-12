@@ -609,7 +609,7 @@ void checkUnderCursor()
 						// TODO: use map deferred command
 						const TVoxelPos& selectedVoxelPos = CDynContinent::MAP->voxelUnderCursor();
 						Voxel selectedVoxel = CDynContinent::MAP->getVoxelAt(selectedVoxelPos);
-						std::string matNameStr("");
+						std::string matNameStr;
 						if (selectedVoxel.getType() == Voxel::Raw)
 						{
 							const char* matName = CMaterialLibrary::instance().getMaterialName(selectedVoxel.getMaterial());
@@ -621,7 +621,6 @@ void checkUnderCursor()
 								matNameStr += " ";
 								matNameStr += matName;
 								matNameStr += " (" + toString((uint)selectedVoxel.getDensity()) + ")";
-								matNameStr += " (" + selectedVoxelPos.asString() + ")";
 							}
 						}
 						else if (selectedVoxel.getType() == Voxel::Object)
@@ -629,10 +628,28 @@ void checkUnderCursor()
 							CSheetId sheetId(selectedVoxel.getSheetId());
 							matNameStr = sheetId.toString();
 						}
+						else if (selectedVoxel.getType() == Voxel::Liquid)
+						{
+							if (selectedVoxel.getLiquidType() == Voxel::LiquidType::Water)
+							{
+								matNameStr = "Water";
+							}
+							else if (selectedVoxel.getLiquidType() == Voxel::LiquidType::Sap)
+							{
+								matNameStr = "Sap";
+							}
+							else
+							{
+								matNameStr = "Unknown liquid";
+							}
+						}
 						else
 						{
 							matNameStr = "Unknown voxel";
 						}
+
+						matNameStr += " (" + selectedVoxelPos.asString() + ")";
+
 						if (ContextCur.context("VOXEL", 0.f, matNameStr))
 							return;
 					}

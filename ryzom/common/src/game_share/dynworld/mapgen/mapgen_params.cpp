@@ -42,7 +42,7 @@ using namespace NLMISC;
 
 CMapgenParams::CMapgenParams()
 	: seed(0)
-	, water_level(1)
+	, water_level(0)
 	, flags(Caves)
 	, np_terrain_base(-4, 20.0*2.f, NLMISC::CVector(250.0, 250.0, 250.0)*4.f, 82341, 5, 0.6)
 	, np_terrain_higher(20, 16.0*2.f, NLMISC::CVector(500.0, 500.0, 500.0)*2.f, 85039, 5, 0.6)
