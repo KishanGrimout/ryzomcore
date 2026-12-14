@@ -58,6 +58,10 @@ public:
 
 	const std::vector<uint32>& getBigFloraSheetIds() const { return m_bigFloraSheetIds; }
 	const std::vector<uint32>& getSmallFloraSheetIds() const { return m_smallFloraSheetIds; }
+	/// Big-plant candidates planted on flooded columns instead of the BigFlora
+	/// list (underwater flora: kelp, sailtree, aquabole, ...). Optional: empty
+	/// when the cfg declares none, and flooded columns then plant nothing.
+	const std::vector<uint32>& getWaterFloraSheetIds() const { return m_waterFloraSheetIds; }
 
 private:
 	NLMISC::CConfigFile m_config;
@@ -75,6 +79,7 @@ private:
 
 	std::vector<uint32> m_bigFloraSheetIds;
 	std::vector<uint32> m_smallFloraSheetIds;
+	std::vector<uint32> m_waterFloraSheetIds;
 };
 
 #endif

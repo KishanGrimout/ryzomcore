@@ -77,7 +77,10 @@ class CMapCacheManagerImpl
 	CDiskFileDataBase m_db;
 	
 public:
-	static const uint8 s_ChunkSaveVersion = 1;
+	// Bumped whenever the generated chunk content changes so stale caches are
+	// discarded: 2 = underwater flora rule, 3 = flora sheet-id audit (ids that
+	// could not resolve removed, prime-roots flora list parsed).
+	static const uint8 s_ChunkSaveVersion = 3;
 
 	CMapCacheManagerImpl(const char* dbPath)
 		: m_db(dbPath)

@@ -49,3 +49,51 @@ TEST(DynworldEnvironmentDefinitionTest, LoadsEnvironmentConfig)
     environment.setDefaultSoilId(55);
     EXPECT_EQ(environment.getDefaultSoilId(), 55u);
 }
+
+// WaterFlora is an optional var: declared lists are parsed, an environment
+// without it keeps an empty list (flooded columns then plant nothing).
+TEST(DynworldEnvironmentDefinitionTest, WaterFloraIsOptional)
+{
+    const auto fileName = std::string("ryzom_environment_water_flora_")
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        + ".cfg";
+    const auto filePath = std::filesystem::temp_directory_path() / fileName;
+
+    const auto writeConfig = [&filePath](bool withWaterFlora)
+    {
+        std::ofstream configFile(filePath);
+        EXPECT_TRUE(configFile.is_open());
+        configFile << "Name = \"Water Flora Environment\";\n"
+            << "Id = 4;\n"
+            << "DefaultSoil = \"Sand\";\n"
+            << "Seed = 7;\n"
+            << "WaterLevel = 0;\n"
+            << "BigFlora = { 11, 22 };\n"
+            << "SmallFlora = { };\n";
+        if (withWaterFlora)
+            configFile << "WaterFlora = { 101, 202, 303 };\n";
+        configFile.close();
+    };
+
+    // Declared: parsed in order.
+    writeConfig(true);
+    CEnvironmentDefinition withFlora;
+    withFlora.initialize(filePath.string().c_str());
+    ASSERT_EQ(withFlora.getWaterFloraSheetIds().size(), 3u);
+    EXPECT_EQ(withFlora.getWaterFloraSheetIds()[0], 101u);
+    EXPECT_EQ(withFlora.getWaterFloraSheetIds()[1], 202u);
+    EXPECT_EQ(withFlora.getWaterFloraSheetIds()[2], 303u);
+    // The land lists are unaffected.
+    ASSERT_EQ(withFlora.getBigFloraSheetIds().size(), 2u);
+    EXPECT_TRUE(withFlora.getSmallFloraSheetIds().empty());
+
+    // Absent: empty, and the rest of the config still loads.
+    writeConfig(false);
+    CEnvironmentDefinition withoutFlora;
+    withoutFlora.initialize(filePath.string().c_str());
+    EXPECT_TRUE(withoutFlora.getWaterFloraSheetIds().empty());
+    EXPECT_STREQ(withoutFlora.getName(), "Water Flora Environment");
+    ASSERT_EQ(withoutFlora.getBigFloraSheetIds().size(), 2u);
+
+    std::filesystem::remove(filePath);
+}

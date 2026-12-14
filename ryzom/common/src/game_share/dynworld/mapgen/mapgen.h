@@ -62,6 +62,18 @@ inline bool getWaterFillRange(sint32 soilSurfaceZ, sint32 waterLevel, sint32& fi
 	return firstZ <= topZ;
 }
 
+/**
+ * True when the column takes water, i.e. getWaterFillRange() finds a non-empty
+ * open range above its soil surface. Thin wrapper over the single flood rule so
+ * the flora placement pass and the water fill cannot drift apart; pure so the
+ * rule is unit testable without a generated volume.
+ */
+inline bool isFloodedColumn(sint32 soilSurfaceZ, sint32 waterLevel)
+{
+	sint32 firstZ = 0, topZ = 0;
+	return getWaterFillRange(soilSurfaceZ, waterLevel, firstZ, topZ);
+}
+
 struct CBlockMakeData
 {
 	// Input

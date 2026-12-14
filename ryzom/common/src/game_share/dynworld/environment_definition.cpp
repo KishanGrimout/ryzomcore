@@ -60,6 +60,21 @@ void CEnvironmentDefinition::initialize(const char* defFilename)
 			}
 		}
 
+		// Optional underwater flora list. Environments that declare none plant
+		// no big flora on flooded columns; flooded columns of an environment
+		// that declares one plant from this list instead of BigFlora
+		// (docs/DynWater.md).
+		try
+		{
+			CConfigFile::CVar& var = m_config.getVar("WaterFlora");
+			for (sint i = 0; i < var.size(); ++i)
+			{
+				uint32 sheetId = var.asInt(i);
+				m_waterFloraSheetIds.push_back(sheetId);
+			}
+		}
+		catch (...) {}
+
 		// Optional microvegetation data references. Each is parsed
 		// independently so a missing var skips nothing (older cfgs, or
 		// environments that plant nothing, stay empty/-1).

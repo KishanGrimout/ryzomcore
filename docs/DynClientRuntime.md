@@ -39,6 +39,13 @@
 Both entries exist as commented `[DYN_WORLD]` blocks in the client cfg sandbox; enable
 together with the dyn session routing, never partially.
 
+3. Prime-roots flora data (biome 4): `pipeline/install/primes_racines_shapes`
+   (the 26 `PR_S*.shape` models) and `pipeline/install/primes_racines_maps`
+   (their `.dds` textures). `primes_racines_bank`/`_vegetables`/`_vegetable_sets`
+   were already listed but the shapes/maps dirs were not, so prime-roots plants
+   loaded no model (and prime textures were missing everywhere). Both are now in
+   the sandbox `client.cfg`. Asset-chain details: `docs/DynFlora.md` §4.
+
 ## 3. Failure mode catalog (client init)
 
 | Symptom in log | Root cause | Effect |
@@ -46,7 +53,7 @@ together with the dyn session routing, never partially.
 | crash/EPathNotFound at world entry | `data/shaders` missing from `PreDataPath` | strict `CIFile` construction throws on missing `dyn_landscape.vp1` |
 | repeated `nlassert` flood → client Not Responding | `data_leveldesign/dynworld` missing → empty `CMaterialLibrary` → `getMaxEnvironmentId()==0` → `CBiomeManager::getBiome` computes `biome=0` → `nlassert(CMaterialLibrary::instance().isValidEnvironment(biome))` **every frame** (`biome_manager.cpp:98`) | unusable in-world state, log flood; looks like a hang |
 | `Error when loading MaterialLibrary infos` (single line, easy to miss) | throw inside `initialize()` caught by `catch(...)`; the warning may be filtered out by the log system | missing or malformed env/material cfg set |
-| per-frame `EUnknownVar` entries during material-library init | optional-var `try`/`catch` lookups (e.g. `BigFlora` absent in `prime_roots.cfg`, `TexturesTop`/`TexturesSides` absent in some material cfgs) | benign — same code+data as legacy |
+| per-frame `EUnknownVar` entries during material-library init | optional-var `try`/`catch` lookups (`WaterFlora`, `VegetBank`, `TexturesTop`/`TexturesSides` in some material cfgs) | benign — same code+data as legacy. **Exception:** `BigFlora`/`SmallFlora` are mandatory; a missing/typo'd one aborts the rest of the environment parse (empty flora lists *and* lost `VegetBank`/`VegetAtlas`) — fixed in `prime_roots.cfg`, see `docs/DynFlora.md` §1 |
 | `Failed to open file './cache/map/....sector'` at first dyn entry | empty local `.sector` cache | benign |
 
 ## 4. Runtime config knobs

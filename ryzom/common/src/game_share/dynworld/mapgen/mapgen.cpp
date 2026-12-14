@@ -782,13 +782,19 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 
 		const uint index = posX + g_AdditionnalBorder + (posY + g_AdditionnalBorder) * mapWidth;
 
-		sint posZ = static_cast<sint>(std::floor(data.m_softFloorZMap[index])) + 1;
+		const sint soilSurfaceZ = static_cast<sint>(std::floor(data.m_softFloorZMap[index]));
+		sint posZ = soilSurfaceZ + 1;
 		if (posZ < data.m_region.getLowerZ() || posZ > data.m_region.getUpperZ())
 			continue;
 
 		Voxel::BiomeType bt = data.m_biomeMap[index];
 		const CEnvironmentDefinition* envDef = CMaterialLibrary::instance().getEnvironmentDef(bt);
-		const std::vector<uint32>& floraIds = envDef->getBigFloraSheetIds();
+
+		// Flooded columns never carry land flora: an environment that declares
+		// WaterFlora plants those instead, one that declares none plants
+		// nothing here (docs/DynWater.md).
+		const std::vector<uint32>& floraIds = isFloodedColumn(soilSurfaceZ, DynWater::WaterLevelVoxel)
+			? envDef->getWaterFloraSheetIds() : envDef->getBigFloraSheetIds();
 		if (floraIds.empty())
 			continue;
 
@@ -812,8 +818,14 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 
 		const uint index = posX + g_AdditionnalBorder + (posY + g_AdditionnalBorder) * mapWidth;
 
-		sint posZ = static_cast<sint>(std::floor(data.m_softFloorZMap[index])) + 1;
+		const sint soilSurfaceZ = static_cast<sint>(std::floor(data.m_softFloorZMap[index]));
+		sint posZ = soilSurfaceZ + 1;
 		if (posZ < data.m_region.getLowerZ() || posZ > data.m_region.getUpperZ())
+			continue;
+
+		// Flooded columns plant no small flora either: water flora are big
+		// plants, and submerged grass is never wanted (docs/DynWater.md).
+		if (isFloodedColumn(soilSurfaceZ, DynWater::WaterLevelVoxel))
 			continue;
 
 		Voxel::BiomeType bt = data.m_biomeMap[index];

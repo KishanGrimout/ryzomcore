@@ -37,6 +37,14 @@ squashed feature commits + 2 kept small non-feature commits):
 - Later feature work merges as squash-PRs into `dev/dyn` directly:
   `2cd0a9f23` (2026-11-14) — client-side microvegetation on soft soil
   (system doc: `docs/DynMicroVegetation.md`).
+- Underwater flora rule (2026-12-13): flooded columns plant the environment's
+  `WaterFlora` list or nothing instead of `BigFlora`, and skip small flora;
+  `s_ChunkSaveVersion` bumped to 3. System doc: `docs/DynWater.md` ("Flora on flooded
+  columns"). Same session: asset audit of every shipped flora id (dropped 4 ids
+  with no plant sheet and `fo_s3_tree` whose shape does not exist, fixed the
+  `prime_roots.cfg` `Flora`→`BigFlora` var and mounted the prime-roots shape/map
+  dirs) — `docs/DynFlora.md`; fixed invisible flora voxels (inclusive region
+  scan + iso-surface rooting, `docs/DynFlora.md` §6).
 
 
 ## core4 sync into dev/dyn (2026-11-14)

@@ -64,6 +64,7 @@ System/reference docs (CamelCase):
 | `docs/VoxelVolumePaging.md` | voxel volume & chunk paging (PolyVox PagedVolume integration, lock inventory on read/write/pageIn paths, paging pipeline, contention chains) |
 | `docs/DynMinimap.md` | in-game minimap (ortho top-down tile capture pipeline, world-anchored persistent tile store, freshness/composite rules, stock MAP window integration, user landmarks, `dyn_minimap` debug commands; fog-of-war border deferred to issue #24) |
 | `docs/DynWater.md` | dynworld water: single water plane (`dyn_water_defs.h`), water voxel fill, Liquid-safe terrain extraction, stock `CWaterShape` ocean surface (`CDynWater`), swim query `isWaterPosition`, `dyn_water` debug command |
+| `docs/DynFlora.md` | environment flora lists (`BigFlora`/`SmallFlora`/`WaterFlora`) → `Voxel::Object` sheet id → plant sheet → shape/texture asset chain, mandatory-var parse trap, failure signatures, shipped-id asset audit |
 
 Plan/handoff docs:
 
@@ -79,6 +80,7 @@ Plan/handoff docs:
 | `docs/DYNWORLD_MINIMAP_PLAN.md` | in-game minimap — ortho top-down render of the dyn terrain meshes into world-anchored tiles, north-up rectangular UI, dirty-driven debounced capture (**closed 2026-12-06**; knowledge in `docs/DynMinimap.md`) |
 | `docs/DYNMINIMAP_UI_INTEGRATION_PLAN.md` | dyn minimap into the stock MAP window — sibling overlay + DB-node session gating, `dynmap_*` button dispatchers with stock fallback, dynworld-owned user landmarks (**closed 2026-12-10**; knowledge in `docs/DynMinimap.md`; fog-of-war border deferred to issue #24) |
 | `docs/DYNWORLD_WATER_PLAN.md` | water voxels at/below the water level + a separate stock `CWaterShape` surface (step 1 world ocean, step 2 generated water-surface mesh; decisions D1–D6, phases P0–P6, acceptance criteria) |
+| `docs/DYNWORLD_UNDERWATER_FLORA_PLAN.md` | no big flora under the water plane, `WaterFlora` environments excepted (decisions D1–D6, phases P0–P4, acceptance criteria; **closed 2026-12-13**; knowledge in `docs/DynWater.md`, asset audit in `docs/DynFlora.md`) |
 
 Deployment-local (stay where they are, linked from here):
 

@@ -5,21 +5,34 @@
 #include <vector>
 #include <limits>
 #include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 
 #include "game_share/dynworld/mapgen/mapgen.h"
 #include "game_share/dynworld/mapgen/mapgen_params.h"
 #include "game_share/dynworld/marching_controller.h"
 #include "game_share/dynworld/map.h"
+#include "game_share/dynworld/material_library.h"
 #include "game_share/dynworld/dyn_global_retriever.h"
 #include "game_share/dynworld/dyn_water_defs.h"
 
 #include "nel/misc/config_file.h"
+
+// CMapGen::generateTrees density tunables (mapgen.cpp): the flora tests pin
+// min == max so the candidate count is deterministic instead of noise-driven.
+extern float g_minFloraDensityMax;
+extern float g_maxFloraDensityMax;
+extern float g_minSmallFloraDensityMax;
+extern float g_maxSmallFloraDensityMax;
 
 // Tests for the dyn world water system:
 // - getWaterFillRange, the pure per-column flood rule (open air above the soil
 //   surface up to the water level, never below it);
 // - CMapGen::generateWater over a synthetic chunk (water only in open Air
 //   cells, never in soil/Object cells, sector state untouched);
+// - CMapGen::generateTrees over a synthetic chunk (flooded columns plant the
+//   environment's WaterFlora list or nothing, never land flora);
 // - MarchingCubesController keeps Liquid out of terrain materials;
 // - CDynGlobalRetriever::isWaterPosition resolves the column at the water
 //   plane (deep water where the body z is the lakebed still answers true).
@@ -84,6 +97,11 @@ struct CMapGenTestAccess
 		gen.generateWater(data);
 	}
 
+	static void generateTrees(CMapGen &gen, CBlockMakeData &data)
+	{
+		gen.generateTrees(data);
+	}
+
 	// Terrain surface used by the water fill (floored soft floor), without
 	// building a chunk: this is the same private noise entry point mapgen uses.
 	static float terrainLevel(CMapGen &gen, const NLMISC::CVectorI &p, const CMapgenParams *params)
@@ -137,10 +155,100 @@ namespace {
 			data.m_softFloorZMap[index2D(x, y)] = surfaceZ;
 		}
 
+		void setBiome(sint32 x, sint32 y, Voxel::BiomeType biome)
+		{
+			data.m_biomeMap[index2D(x, y)] = biome;
+		}
+
 		// chunk-local z of a global voxel z (the chunk starts at z -32)
 		sint32 localZ(sint32 globalZ) const
 		{
 			return globalZ - region.getLowerZ();
+		}
+	};
+
+	// Synthetic material library for the flora rule: environment id 0 declares
+	// WaterFlora (plus non-empty BigFlora/SmallFlora lists), id 1 declares no
+	// WaterFlora. The generated cfg uses absolute paths so the environment
+	// files resolve without CPath being initialized. Built once per test run.
+	struct CFloraEnvironmentLibrary
+	{
+		std::filesystem::path Dir;
+
+		std::string writeCfg(const char* fileName, const std::string& content) const
+		{
+			const std::filesystem::path path = Dir / fileName;
+			std::ofstream file(path);
+			file << content;
+			file.close();
+			return path.generic_string();
+		}
+
+		CFloraEnvironmentLibrary()
+		{
+			Dir = std::filesystem::temp_directory_path()
+				/ ("ryzom_underwater_flora_"
+					+ std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+			std::filesystem::create_directories(Dir);
+
+			const std::string withWaterFlora = writeCfg("env_with_water_flora.cfg",
+				"Name = \"Flora Test Water\";\n"
+				"Id = 0;\n"
+				"DefaultSoil = \"SawDust\";\n"
+				"Seed = 1;\n"
+				"WaterLevel = 0;\n"
+				"BigFlora = { 9001, 9002 };\n"
+				"SmallFlora = { 8001 };\n"
+				"WaterFlora = { 7001, 7002 };\n");
+
+			const std::string withoutWaterFlora = writeCfg("env_without_water_flora.cfg",
+				"Name = \"Flora Test Land\";\n"
+				"Id = 1;\n"
+				"DefaultSoil = \"SawDust\";\n"
+				"Seed = 1;\n"
+				"WaterLevel = 0;\n"
+				"BigFlora = { 9101 };\n"
+				"SmallFlora = { };\n");
+
+			const std::string library = writeCfg("material_library.cfg",
+				"Environments = { \"" + withWaterFlora + "\", \"" + withoutWaterFlora + "\" };\n");
+
+			CMaterialLibrary::instance().initialize(library.c_str());
+		}
+
+		~CFloraEnvironmentLibrary()
+		{
+			std::error_code ec;
+			std::filesystem::remove_all(Dir, ec);
+		}
+	};
+
+	CMaterialLibrary& floraEnvironmentLibrary()
+	{
+		static CFloraEnvironmentLibrary library;
+		return CMaterialLibrary::instance();
+	}
+
+	// Scoped override of the generateTrees density tunables (mapgen.cpp), so a
+	// test can request an exact candidate count instead of a noise-driven one.
+	struct CFloraDensityOverride
+	{
+		float OldBigMin, OldBigMax, OldSmallMin, OldSmallMax;
+
+		CFloraDensityOverride(float bigDensity, float smallDensity)
+			: OldBigMin(g_minFloraDensityMax), OldBigMax(g_maxFloraDensityMax)
+			, OldSmallMin(g_minSmallFloraDensityMax), OldSmallMax(g_maxSmallFloraDensityMax)
+		{
+			g_minFloraDensityMax = g_maxFloraDensityMax = bigDensity;
+			g_minSmallFloraDensityMax = g_maxSmallFloraDensityMax = smallDensity;
+		}
+
+		~CFloraDensityOverride()
+		{
+			g_minFloraDensityMax = OldBigMin;
+			g_maxFloraDensityMax = OldBigMax;
+			g_minSmallFloraDensityMax = OldSmallMin;
+			g_maxSmallFloraDensityMax = OldSmallMax;
 		}
 	};
 
@@ -163,6 +271,12 @@ TEST(DynworldWater, FillRangeRule)
 	ASSERT_TRUE(getWaterFillRange(-5, 3, first, top));
 	EXPECT_EQ(first, -4);
 	EXPECT_EQ(top, 3);
+
+	// isFloodedColumn is the same rule, wrapped for the flora placement pass.
+	EXPECT_FALSE(isFloodedColumn(5, 0));
+	EXPECT_FALSE(isFloodedColumn(0, 0));
+	EXPECT_TRUE(isFloodedColumn(-5, 0));
+	EXPECT_TRUE(isFloodedColumn(-5, 3));
 }
 
 TEST(DynworldWater, GenerateWaterFillsOnlyOpenAirCells)
@@ -214,6 +328,167 @@ TEST(DynworldWater, GenerateWaterFillsOnlyOpenAirCells)
 	for (sint32 z = -4; z <= 0; ++z)
 		EXPECT_EQ(wc.chunk.getVoxel(10, 10, wc.localZ(z)), waterVoxel()) << "z=" << z;
 	EXPECT_EQ(wc.chunk.getVoxel(15, 15, wc.localZ(0)).getType(), Voxel::Object);
+}
+
+// Flooded placement rule (docs/DynWater.md): a flooded column plants the
+// environment's WaterFlora list instead of BigFlora; dry columns are unchanged.
+TEST(DynworldWater, GenerateTreesPlantsWaterFloraOnFloodedColumns)
+{
+	CMaterialLibrary& library = floraEnvironmentLibrary();
+	const CEnvironmentDefinition* envDef = library.getEnvironmentDef(0u);
+	ASSERT_NE(envDef, nullptr);
+	const std::vector<uint32> waterIds = envDef->getWaterFloraSheetIds();
+	const std::vector<uint32> landIds = envDef->getBigFloraSheetIds();
+	ASSERT_EQ(waterIds.size(), 2u);
+	ASSERT_EQ(landIds.size(), 2u);
+
+	CWaterChunk wc;
+	wc.data.m_isEmpty = false;
+	wc.data.m_isFull = false;
+
+	// Left half is a lakebed (5 voxels under the plane), right half dry land.
+	const sint32 floodedCount = (sint32)Side / 2;
+	for (sint32 x = 0; x < (sint32)Side; ++x)
+		for (sint32 y = 0; y < (sint32)Side; ++y)
+		{
+			wc.setSoilSurface(x, y, x < floodedCount ? -5.f : 5.f);
+			wc.setBiome(x, y, 0);
+		}
+
+	{
+		// 200 candidates: both halves are hit, small flora off so only the
+		// big-flora rule is exercised.
+		CFloraDensityOverride density(200.f, 0.f);
+		CMapGen gen;
+		CMapGenTestAccess::generateTrees(gen, wc.data);
+	}
+
+	uint waterPlanted = 0, landPlanted = 0;
+	for (sint32 x = 0; x < (sint32)Side; ++x)
+		for (sint32 y = 0; y < (sint32)Side; ++y)
+		{
+			const bool flooded = x < floodedCount;
+			const sint32 posZ = (flooded ? -5 : 5) + 1;
+			const Voxel voxel = wc.chunk.getVoxel(x, y, wc.localZ(posZ));
+			if (voxel.getType() != Voxel::Object)
+				continue;
+
+			const uint32 sheetId = voxel.getSheetId();
+			const std::vector<uint32>& expected = flooded ? waterIds : landIds;
+			EXPECT_NE(std::find(expected.begin(), expected.end(), sheetId), expected.end())
+				<< (flooded ? "flooded" : "dry") << " column (" << x << "," << y
+				<< ") carries sheet id " << sheetId;
+			if (flooded)
+				++waterPlanted;
+			else
+				++landPlanted;
+		}
+
+	EXPECT_GT(waterPlanted, 0u);
+	EXPECT_GT(landPlanted, 0u);
+	EXPECT_TRUE(wc.data.m_hasObjects);
+}
+
+// An environment without WaterFlora plants nothing on flooded columns; its dry
+// columns keep the BigFlora behavior.
+TEST(DynworldWater, GenerateTreesSkipsFloodedColumnsWithoutWaterFlora)
+{
+	CMaterialLibrary& library = floraEnvironmentLibrary();
+	const CEnvironmentDefinition* envDef = library.getEnvironmentDef(1u);
+	ASSERT_NE(envDef, nullptr);
+	ASSERT_TRUE(envDef->getWaterFloraSheetIds().empty());
+	ASSERT_EQ(envDef->getBigFloraSheetIds().size(), 1u);
+	const uint32 landSheetId = envDef->getBigFloraSheetIds()[0];
+
+	CWaterChunk wc;
+	wc.data.m_isEmpty = false;
+	wc.data.m_isFull = false;
+
+	const sint32 floodedCount = (sint32)Side / 2;
+	for (sint32 x = 0; x < (sint32)Side; ++x)
+		for (sint32 y = 0; y < (sint32)Side; ++y)
+		{
+			wc.setSoilSurface(x, y, x < floodedCount ? -5.f : 5.f);
+			wc.setBiome(x, y, 1);
+		}
+
+	{
+		CFloraDensityOverride density(200.f, 0.f);
+		CMapGen gen;
+		CMapGenTestAccess::generateTrees(gen, wc.data);
+	}
+
+	uint landPlanted = 0;
+	for (sint32 x = 0; x < (sint32)Side; ++x)
+		for (sint32 y = 0; y < (sint32)Side; ++y)
+		{
+			const bool flooded = x < floodedCount;
+			const sint32 posZ = (flooded ? -5 : 5) + 1;
+			const Voxel voxel = wc.chunk.getVoxel(x, y, wc.localZ(posZ));
+			if (flooded)
+			{
+				EXPECT_NE(voxel.getType(), Voxel::Object)
+					<< "flooded column (" << x << "," << y << ") planted land flora";
+			}
+			else if (voxel.getType() == Voxel::Object)
+			{
+				EXPECT_EQ(voxel.getSheetId(), landSheetId);
+				++landPlanted;
+			}
+		}
+
+	EXPECT_GT(landPlanted, 0u);
+}
+
+// Small flora follows the same skip: flooded columns plant none, dry columns
+// keep planting them.
+TEST(DynworldWater, GenerateTreesSkipsSmallFloraOnFloodedColumns)
+{
+	CMaterialLibrary& library = floraEnvironmentLibrary();
+	const CEnvironmentDefinition* envDef = library.getEnvironmentDef(0u);
+	ASSERT_NE(envDef, nullptr);
+	ASSERT_EQ(envDef->getSmallFloraSheetIds().size(), 1u);
+	const uint32 smallSheetId = envDef->getSmallFloraSheetIds()[0];
+
+	CWaterChunk wc;
+	wc.data.m_isEmpty = false;
+	wc.data.m_isFull = false;
+
+	const sint32 floodedCount = (sint32)Side / 2;
+	for (sint32 x = 0; x < (sint32)Side; ++x)
+		for (sint32 y = 0; y < (sint32)Side; ++y)
+		{
+			wc.setSoilSurface(x, y, x < floodedCount ? -5.f : 5.f);
+			wc.setBiome(x, y, 0);
+		}
+
+	{
+		// Big flora off, small flora only: isolates the small-flora rule.
+		CFloraDensityOverride density(0.f, 200.f);
+		CMapGen gen;
+		CMapGenTestAccess::generateTrees(gen, wc.data);
+	}
+
+	uint smallPlanted = 0;
+	for (sint32 x = 0; x < (sint32)Side; ++x)
+		for (sint32 y = 0; y < (sint32)Side; ++y)
+		{
+			const bool flooded = x < floodedCount;
+			const sint32 posZ = (flooded ? -5 : 5) + 1;
+			const Voxel voxel = wc.chunk.getVoxel(x, y, wc.localZ(posZ));
+			if (flooded)
+			{
+				EXPECT_NE(voxel.getType(), Voxel::Object)
+					<< "flooded column (" << x << "," << y << ") planted small flora";
+			}
+			else if (voxel.getType() == Voxel::Object)
+			{
+				EXPECT_EQ(voxel.getSheetId(), smallSheetId);
+				++smallPlanted;
+			}
+		}
+
+	EXPECT_GT(smallPlanted, 0u);
 }
 
 TEST(DynworldWater, ExtractionNeverUsesLiquidAsTerrainMaterial)
