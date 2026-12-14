@@ -195,6 +195,21 @@ void CEnvironmentDefinition::initialize(const char* defFilename)
 		}
 		catch (...) {}
 
+		// Optional micro-life ambient FX list + noise-gate threshold
+		// (docs/DYNWORLD_FLORA_PARAMS_PLAN.md D6). Optional: cfgs without
+		// it keep an empty list (no ambient FX in that environment).
+		try
+		{
+			parseFloraList("MicroLife", m_microLife, m_microLifeSheetIds);
+		}
+		catch (...) {}
+
+		try
+		{
+			m_microLifeThreshold = m_config.getVar("MicroLifeThreshold").asFloat();
+		}
+		catch (...) {}
+
 		// Optional microvegetation data references. Each is parsed
 		// independently so a missing var skips nothing (older cfgs, or
 		// environments that plant nothing, stay empty/-1).
@@ -229,6 +244,9 @@ const CFloraEntry* CEnvironmentDefinition::findFloraEntry(uint32 sheetId) const
 		if (entry.SheetId == sheetId)
 			return &entry;
 	for (const CFloraEntry& entry : m_smallFlora)
+		if (entry.SheetId == sheetId)
+			return &entry;
+	for (const CFloraEntry& entry : m_microLife)
 		if (entry.SheetId == sheetId)
 			return &entry;
 	return nullptr;

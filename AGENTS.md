@@ -106,6 +106,20 @@ Deployment-local (stay where they are, linked from here):
 
 New tasks and features should be done into a branch of dev/dyn, which is the "main" branch for dynworld development.
 
+### Tool scripts
+
+One-off analysis/harvest/generation scripts (log extractors, packed-sheets
+parsers, cfg generators...) are part of the work. `pipeline/*` is OUTSIDE the
+git repo (repo root is `code/`), so scripts living there
+(e.g. `pipeline/client_dev/flora_widening/`) are deployment-local and cannot
+be committed — which means anything produced ONLY by such a script is lost on
+a checkout reset. Therefore: whenever a script's output matters to a plan or
+system doc (candidate lists, ids, weights, dump conclusions), record those
+results **verbatim in the doc or in the committed data files themselves**
+(e.g. the env cfgs carry the full MicroLife id lists), and name the script in
+the doc so it can be re-created. Never leave a result in an untracked script
+output only.
+
 ### Dynworld footprint discipline
 
 Dynworld changes must live in dynworld-owned files (`ryzom/client/src/dynworld/*`,

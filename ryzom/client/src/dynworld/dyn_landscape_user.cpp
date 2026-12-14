@@ -629,6 +629,44 @@ NLMISC_COMMAND(dyn_floraparams, "Dump the flora placement parameters and lists o
 }
 
 // ****************************************************************************
+// micro-life ambient FX per environment (docs/DYNWORLD_FLORA_PARAMS_PLAN.md D6)
+NLMISC_COMMAND(dyn_microlife, "Dump the micro-life ambient FX data of every environment and the active sector groups", "")
+{
+	CMaterialLibrary& library = CMaterialLibrary::instance();
+	const uint maxEnvId = library.getMaxEnvironmentId();
+	uint dumped = 0;
+	for (uint envId = 0; envId <= maxEnvId; ++envId)
+	{
+		if (!library.isValidEnvironment(envId))
+			continue;
+		const CEnvironmentDefinition* envDef = library.getEnvironmentDef(envId);
+		if (envDef == nullptr)
+			continue;
+		++dumped;
+		nlinfo("ENV %u '%s': microLifeThreshold=%g", envId, envDef->getName(), envDef->getMicroLifeThreshold());
+		const std::vector<CFloraEntry>& list = envDef->getMicroLife();
+		if (list.empty())
+		{
+			nlinfo("  MicroLife: (empty)");
+		}
+		else
+		{
+			std::string line = "  MicroLife:";
+			for (const CFloraEntry& entry : list)
+			{
+				line += " " + std::to_string(entry.SheetId);
+				if (entry.Weight != 1.f)
+					line += "(w=" + std::to_string(entry.Weight) + ")";
+			}
+			nlinfo("%s", line.c_str());
+		}
+	}
+	if (dumped == 0)
+		nlinfo("MICROLIFE: no environment loaded (material library empty?)");
+	return true;
+}
+
+// ****************************************************************************
 void CDynLandscapeUser::vegetTest(const NLMISC::CVector& pos, const NLMISC::CVector& normal, const std::string& shapeName, uint count,
 	Voxel::BiomeType biome)
 {

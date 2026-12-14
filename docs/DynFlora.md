@@ -168,3 +168,48 @@ Root cause of the pairing: generation (`mapgen.cpp generateTrees`) writes
 `Voxel::Object` cells with no knowledge of the sector-instance rendering pass;
 the two sides only agree if the scan covers the full inclusive region and the
 placement uses the same surface the mesher drew.
+
+## 7. Micro-life ambient FX (2026-12-14, DYNWORLD_FLORA_PARAMS_PLAN P5/D6)
+
+The legacy `.flora` forms reference **FX-density plants** (`.plant` forms
+with `Density = FX` or an `FX_*` name): critters, insects, birds, brumes,
+tree falls, sand blasts... They have no 3D shape by design — their plant
+sheet carries four `CSeasonFXSheet` entries (one per season, `FXName` →
+`.ps` particle systems). The dynworld client spawns them as ambient
+micro-life:
+
+- **Config**: optional env-cfg `MicroLife = { "<id> w=1", ... };` list +
+  `MicroLifeThreshold` (0..1, default 0.5, stock noise-gate semantics).
+  Because the entries carry `w=` attributes, every entry must be quoted —
+  a bare-id list with attributes is a HARD cfg parse error that kills the
+  whole environment file (NeL list typing rule, § 1).
+- **Runtime**: `DYNWORLD::CDynMicroLifeManager`
+  (`ryzom/client/src/dynworld/dyn_micro_life_manager.{h,cpp}`), hooked on
+  the sector scene lifecycle in `dyn_landscapeig_manager.cpp` (enter on
+  `loadZoneIG` add-to-scene, leave on `unloadZoneIG`). Per entered sector it
+  walks a 2-voxel candidate lattice, keeps candidates whose biome's
+  environment declares a `MicroLife` list and whose coherent value noise
+  (16 m lattice, hashed corners) exceeds the threshold (patchy stock-like
+  distribution), picks a species by weight from a per-cell hash, roots it on
+  `getGroundHeight` (iso surface), skips flooded columns unless the FX sheet
+  sets `AlignOnWater` (then roots at `DynWater::planeWorldZ()`), and feeds
+  the stock `CTimedFXManager::add(fxs, CurrSeason)` — the stock main loop
+  already updates that manager, so no shared file is touched.
+- **Determinism**: spawn positions, species picks, yaw and scale derive from
+  hashes of (sector id, cell) — same voxel data ⇒ same micro-life on every
+  client, nothing stored in chunks. Sub-cell offsets are deterministic per
+  cell (not per-frame jitter).
+- **Sheet verification**: ids were taken from the P7 harvest
+  (`pipeline/client_dev/flora_widening/proposal.md` FX candidates) and
+  verified against `plant.packed_sheets` by
+  `pipeline/client_dev/flora_widening/harvest_microlife.py` (packs
+  layout: `[key id][type][id][shape str][2 floats][4 x CSeasonFXSheet]`;
+  CSeasonFXSheet = FXName str + Mode u32 + 7 floats + 8 floats + 2 bools +
+  AngleMin/Max + 2 bools + 2 CVector + 3 bools + ZOffset). desert 20,
+  forest 38, jungle 27 (fx_ju-ghosta/ghostb dropped: sheet has empty season
+  FX), lakes 11; prime_roots none (no legacy flora forms). All `w=1`: the
+  legacy `MicroLifeWeight` is unset for these forms and the stock manager
+  defaults to 1.
+- **Debug**: `dyn_microlife` dumps every environment's threshold and
+  MicroLife list.
+

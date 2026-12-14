@@ -116,6 +116,14 @@ public:
 	/// Biome-level default rooting mode for water flora without an explicit
 	/// `onwater` attribute (D8; legacy per-sheet `Put_On_Water` equivalent).
 	bool getWaterFloraPutOnWater() const { return m_waterFloraPutOnWater; }
+	/// Ambient micro-life FX sources (D6/P5): plant sheets whose
+	/// current-season CSeasonFXSheet is handed to the stock CTimedFXManager.
+	/// Empty list = no micro-life in this biome (pre-plan behavior).
+	const std::vector<CFloraEntry>& getMicroLife() const { return m_microLife; }
+	const std::vector<uint32>& getMicroLifeSheetIds() const { return m_microLifeSheetIds; }
+	/// Noise-gate threshold: a sector candidate spawns only when its uniform
+	/// noise exceeds this (stock CMicroLifeManager semantics, 0..1).
+	float getMicroLifeThreshold() const { return m_microLifeThreshold; }
 	/// Test/iteration hook: overrides the parsed density ranges (unit tests
 	/// pin an exact candidate count; production values come from the cfg).
 	void setFloraDensityRanges(float bigMin, float bigMax, float smallMin, float smallMax)
@@ -147,9 +155,11 @@ private:
 	std::vector<CFloraEntry> m_bigFlora;
 	std::vector<CFloraEntry> m_smallFlora;
 	std::vector<CFloraEntry> m_waterFlora;
+	std::vector<CFloraEntry> m_microLife;
 	std::vector<uint32> m_bigFloraSheetIds;
 	std::vector<uint32> m_smallFloraSheetIds;
 	std::vector<uint32> m_waterFloraSheetIds;
+	std::vector<uint32> m_microLifeSheetIds;
 
 	float m_bigFloraDensityMin = 0.f;
 	float m_bigFloraDensityMax = 5.f;
@@ -160,6 +170,7 @@ private:
 	sint32 m_waterFloraDepthMin = 1;
 	sint32 m_waterFloraDepthMax = 0x7FFFFFFF;
 	bool m_waterFloraPutOnWater = false;
+	float m_microLifeThreshold = 0.5f;
 };
 
 #endif

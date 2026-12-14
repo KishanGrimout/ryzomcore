@@ -32,6 +32,7 @@
 
 #include "dynworld/dyn_continent.h"
 #include "dynworld/map_client.h"
+#include "dynworld/dyn_micro_life_manager.h"
 
 #include "continent_manager.h"
 #include "ig_callback.h"
@@ -335,6 +336,10 @@ UInstanceGroup *CDynLandscapeIGManager::loadZoneIG(TGenericSectorId id, uint sel
 				igElement->Ig->addToScene(*_Scene);
 				igElement->AddedToScene = true;
 				m_generatedSectors.insert(id);
+
+				// Micro-life ambient FX follow the sector visibility
+				// (docs/DYNWORLD_FLORA_PARAMS_PLAN.md D6).
+				DYNWORLD::CDynMicroLifeManager::getInstance().onSectorEnter(id);
 			}
 		}
 		return igElement->Ig;
@@ -394,6 +399,8 @@ void	CDynLandscapeIGManager::unloadZoneIG(TGenericSectorId id)
 			nlassert(it != m_generatedSectors.end());
 			if (it != m_generatedSectors.end())
 				m_generatedSectors.erase(it);
+
+			DYNWORLD::CDynMicroLifeManager::getInstance().onSectorLeave(id);
 		}
 	}
 }

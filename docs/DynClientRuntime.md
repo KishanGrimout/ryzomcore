@@ -141,6 +141,10 @@ listed below.
   plane only (gameplay water level stays at the shared constant) to compare it
   with the terrain. System reference: `docs/DynWater.md`.
 - Reload: `dyn_reloadenvconfig`.
+- Flora/micro-life (`dynworld/dyn_landscape_user.cpp`): `dyn_floraparams` —
+  dumps every environment's placement parameters and flora lists; `dyn_microlife`
+  — dumps every environment's `MicroLifeThreshold` and micro-life ambient FX
+  list (system reference: `docs/DynFlora.md` §7).
 
 ShowInfos debug cycle extended by one level (`%6` → `%7` in `debug_client.cpp` +
 `interface_v3/action_handler_debug.cpp`); `main_loop.cpp` calls

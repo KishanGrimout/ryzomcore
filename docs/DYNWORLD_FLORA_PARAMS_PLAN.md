@@ -300,6 +300,26 @@
   deterministic spawn positions per sector rooted on the dyn ground (water
   alignment via `docs/DynWater.md` level). Debug command: dump/spawn state per
   biome. This phase is independent of P1/P2 and can run in parallel.
+  **DONE 2026-12-14** (knowledge in `docs/DynFlora.md` §7):
+  `DYNWORLD::CDynMicroLifeManager` (`ryzom/client/src/dynworld/
+  dyn_micro_life_manager.{h,cpp}`) hooked on the sector scene lifecycle in
+  `dyn_landscapeig_manager.cpp` (`loadZoneIG` → onSectorEnter,
+  `unloadZoneIG` → onSectorLeave); per-sector deterministic spawn lattice
+  (hash of sector id + cell, coherent value-noise gate vs the env
+  `MicroLifeThreshold`, default 0.5), weighted pick from the env `MicroLife`
+  list, season FX from the plant sheet, flooded columns only spawn
+  `AlignOnWater` FX at `DynWater::planeWorldZ()`; stock main loop already
+  drives `CTimedFXManager`, zero stock-file edits. Candidate lists per biome
+  harvested from the legacy FX-density `.flora` plants by
+  `pipeline/client_dev/flora_widening/harvest_microlife.py` (verifies each id
+  against `plant.packed_sheets` and drops the two sheets with empty season
+  FX): desert 20, forest 38, jungle 27, lakes 11 (prime_roots: none, no
+  source forms), all `w=1` (stock default). Cfg gotcha: `MicroLife` entries
+  carry attributes so every entry must be QUOTED — a bare-id list with `w=`
+  attributes is a hard cfg parse error killing the whole file (NeL list
+  typing rule, `docs/DynFlora.md` §1). Parse pinned by
+  `ShippedEnvironmentCfgsParseWithFloraData`; full dynworld test set green;
+  client Release builds clean.
 - **P6 — Size-aware placement** (**optional**, D7): per-species
   `FootprintRadius` in the env cfgs, calibrated by an offline script that reads
   the source `.plant` forms' `3D.Bounding Radius` (shape AABBs as fallback);

@@ -348,4 +348,96 @@ TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsParseWithFloraData
     forest.initialize((envDir + "/forest.cfg").c_str());
     EXPECT_FLOAT_EQ(forest.getFloraScaleMin(), 0.25f);
     EXPECT_FLOAT_EQ(forest.getFloraScaleMax(), 2.5f);
+
+    // P5/D6: per-biome micro-life ambient FX lists (legacy FX-density
+    // plants, all with a verified non-empty season FX in
+    // plant.packed_sheets; fx_ju-ghosta/ghostb dropped there). Weights are
+    // the stock default 1 (no MicroLifeWeight in the legacy forms).
+    const std::map<std::string, size_t> microLifeCounts = {
+        { "desert.cfg", 20 },
+        { "forest.cfg", 38 },
+        { "jungle.cfg", 27 },
+        { "lakes.cfg", 11 },
+        { "prime_roots.cfg", 0 },
+    };
+    for (const auto& [cfg, count] : microLifeCounts)
+    {
+        CEnvironmentDefinition env;
+        env.initialize((envDir + "/" + cfg).c_str());
+        EXPECT_EQ(env.getMicroLifeSheetIds().size(), count) << cfg;
+        EXPECT_FLOAT_EQ(env.getMicroLifeThreshold(), 0.5f) << cfg;
+        for (const CFloraEntry& entry : env.getMicroLife())
+        {
+            EXPECT_NE(entry.SheetId, 0u) << cfg << ": unresolved MicroLife entry";
+            EXPECT_GE(entry.Weight, 1.f) << cfg << ": micro-life weight below 1";
+        }
+    }
+}
+
+// MicroLife is an optional var (D6): an environment without it keeps an empty
+// list and the default noise threshold, and never aborts the parse.
+TEST(DynworldEnvironmentDefinitionTest, MicroLifeIsOptional)
+{
+    const auto fileName = std::string("ryzom_environment_microlife_default_")
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        + ".cfg";
+    const auto filePath = std::filesystem::temp_directory_path() / fileName;
+    std::ofstream configFile(filePath);
+    ASSERT_TRUE(configFile.is_open());
+    configFile << "Name = \"No MicroLife Environment\";\n"
+        << "Id = 9;\n"
+        << "DefaultSoil = \"Sand\";\n"
+        << "Seed = 1;\n"
+        << "WaterLevel = 0;\n"
+        << "BigFlora = { 101 };\n"
+        << "SmallFlora = { 202 };\n";
+    configFile.close();
+
+    CEnvironmentDefinition environment;
+    environment.initialize(filePath.string().c_str());
+    std::filesystem::remove(filePath);
+
+    EXPECT_TRUE(environment.getMicroLife().empty());
+    EXPECT_TRUE(environment.getMicroLifeSheetIds().empty());
+    EXPECT_FLOAT_EQ(environment.getMicroLifeThreshold(), 0.5f);
+    EXPECT_EQ(environment.findFloraEntry(707u), nullptr);
+}
+
+// A declared MicroLife list parses with weights and feeds findFloraEntry;
+// MicroLifeThreshold overrides the default (D6).
+TEST(DynworldEnvironmentDefinitionTest, MicroLifeVarsAreParsed)
+{
+    const auto fileName = std::string("ryzom_environment_microlife_")
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        + ".cfg";
+    const auto filePath = std::filesystem::temp_directory_path() / fileName;
+    std::ofstream configFile(filePath);
+    ASSERT_TRUE(configFile.is_open());
+    configFile << "Name = \"MicroLife Environment\";\n"
+        << "Id = 10;\n"
+        << "DefaultSoil = \"Sand\";\n"
+        << "Seed = 1;\n"
+        << "WaterLevel = 0;\n"
+        << "BigFlora = { 101 };\n"
+        << "SmallFlora = { 202 };\n"
+        << "MicroLife = { \"707 w=2\", \"808\" };\n"
+        << "MicroLifeThreshold = 0.75;\n";
+    configFile.close();
+
+    CEnvironmentDefinition environment;
+    environment.initialize(filePath.string().c_str());
+    std::filesystem::remove(filePath);
+
+    ASSERT_EQ(environment.getMicroLifeSheetIds().size(), 2u);
+    EXPECT_EQ(environment.getMicroLifeSheetIds()[0], 707u);
+    EXPECT_EQ(environment.getMicroLifeSheetIds()[1], 808u);
+    ASSERT_EQ(environment.getMicroLife().size(), 2u);
+    EXPECT_FLOAT_EQ(environment.getMicroLife()[0].Weight, 2.f);
+    EXPECT_FLOAT_EQ(environment.getMicroLife()[1].Weight, 1.f);
+    EXPECT_FLOAT_EQ(environment.getMicroLifeThreshold(), 0.75f);
+
+    // micro-life ids are reachable through the shared lookup
+    const CFloraEntry* entry = environment.findFloraEntry(808u);
+    ASSERT_NE(entry, nullptr);
+    EXPECT_FLOAT_EQ(entry->Weight, 1.f);
 }
