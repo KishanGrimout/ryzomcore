@@ -48,6 +48,27 @@ namespace DynWater
 	{
 		return (float(WaterLevelVoxel) + 0.5f) * TLoadingSector::VoxelSize;
 	}
+
+	/**
+	 * How far above the plane a body may sit over a flooded column and still
+	 * count as "in the water": the water-entry drop.
+	 *
+	 * isWaterPosition answers per column, so a flooded column alone cannot
+	 * tell a swimmer from a body standing ON something above the water (a
+	 * cliff rim, an overhang, a bridge): without a height gate the query
+	 * declared those wet and the z snap (doMove/getMeanHeight) plus the swim
+	 * anchor pulled the body down onto the surface — approaching a water-filled
+	 * hole teleported the body into it, and testCylinderMove kept it there
+	 * (water columns offer no climbable ground). The gate keeps the validated
+	 * bank entries working (a one-metre step/jump off a bank into the water,
+	 * see the move-collision test) while any higher body stays dry land and
+	 * its move into the column measures as the cliff it is. Four voxels: well
+	 * above the validated bank case, far below real cliff drops.
+	 */
+	inline float surfaceEntryDropWorldZ()
+	{
+		return 4.f * TLoadingSector::VoxelSize;
+	}
 }
 
 #endif

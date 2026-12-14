@@ -206,6 +206,26 @@ the same value the rendered plane uses — so the stock surface float puts the
 body on the visible water. `InstanceId == InvalidId` (client-local position)
 is supported.
 
+**Body-height gate (the rim-snap fix).** A per-column answer alone cannot tell
+a swimmer from a body standing ON something above the water: a cliff rim, an
+overhang or a bridge stands over a flooded column but is dry land. Without a
+height gate, `doMove`/`getMeanHeight` snapped the body's z down to the plane as
+soon as its hot point crossed into the flooded column (approaching a
+water-filled hole teleported the body into it) and `testCylinderMove` anchored
+it there — and since a water column offers no climbable ground, the body was
+trapped. `isWaterPosition` therefore also requires the query z (world frame)
+to be at/below the plane or within `DynWater::surfaceEntryDropWorldZ()` (four
+voxels, 2 m) above it — the water-entry drop: a step/jump off a bank into the
+water stays a supported move (the validated one-metre bank entry keeps
+passing), while anything higher measures as the cliff it is and is refused,
+exactly like a tall drop onto land. The gate lives in the shared query, so
+every consumer (client swim-mode switch, visual float, GPMS water flag, AI
+scan, r² placement, the movement anchors) agrees.
+
+Known limit: a body in a cave **under** a flooded column (below the plane) is
+still answered "water" — the column test dominates there; pre-existing, low
+impact.
+
 No collision change is involved: water cells are density 0, so the terrain
 PACS/ground queries report the lakebed as usual; swimming comes from the stock
 swim modes plus the `isWaterPosition` water height.
@@ -278,13 +298,18 @@ Outside a dyn session the command reports that no dyn continent is selected.
 
 ## Validation status
 
-- Unit tests (`ryzom_dynworld_water_test`, 9 tests): fill range, synthetic
+- Unit tests (`ryzom_dynworld_water_test`): fill range, synthetic
   chunk fill (dry/shoreline/deep), the underwater flora rule (flooded column with
   `WaterFlora` plants only water ids, flooded column without it plants nothing,
   dry columns keep BigFlora, flooded columns skip small flora), extraction never
   yields a Liquid material, the LOD terrain-sample predicate, `isWaterPosition`
-  for deep water, shallow water, land and dry columns, and the
+  for deep water, shallow water, land, dry columns and the body-height gate
+  (within the entry drop = water, above it = land), and the
   shipped-environment terrain sampling above. Green.
+- Move-collision tests (`ryzom_dynworld_move_collision_test`, 30 tests) green,
+  including the bank-entry pair: a one-metre bank step into water is allowed,
+  a tall rim over a water-filled hole is refused (`WalkingIntoWaterFromATallRimIsRefused`,
+  the rim-snap regression test).
 - `ryzom_dynworld_environment_definition_test` (2 tests): the base config load
   plus the optional `WaterFlora` parse (declared list parsed in order, absent var
   leaves it empty). Green.
@@ -302,6 +327,11 @@ Outside a dyn session the command reports that no dyn continent is selected.
   bump) without stale underwater trees.
 - In-client visual/swim validation (coastline, reflections off, no land
   z-fighting, swim + surface float from gentle and steep shores) is still to
-  be recorded here. Useful probes while doing it: `dyn_water state` (surface
+  be recorded here. **Body-height gate validated in-client (2026-12-14,
+  user-tested)**: walking against a cliff rim above a water-filled hole now
+  blocks as a wall — no snap into the water, no trap. Recovery of the
+  pre-fix stuck character via the EGS console `Position` command
+  (`docs/ShardRuntimeOps.md` § 9).
+  Useful probes while doing the remaining checks: `dyn_water state` (surface
   created, source shape), `dyn_water offset <m>` (plane vs. terrain), and
   `dyn_floorheight` (column height) when looking for a basin in a dry biome.
