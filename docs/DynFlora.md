@@ -1,0 +1,164 @@
+# DynFlora — environment flora lists, plant sheets and asset chain
+
+> **System doc.** What the dynworld environment cfgs' flora lists mean, how a sheet id
+> becomes a rendered plant, where every link of that chain lives on disk, the exact
+> failure signatures, and the asset audit of the shipped flora ids (2026-12-13).
+> Water-specific placement rule (`WaterFlora` on flooded columns): `docs/DynWater.md`.
+> Client data search path: `docs/DynClientRuntime.md` §2.
+> Microvegetation (separate, NeL vegetable system): `docs/DynMicroVegetation.md`.
+
+## 1. Pipeline: cfg list → rendered plant
+
+1. `CEnvironmentDefinition::initialize` (`ryzom/common/src/game_share/dynworld/environment_definition.cpp`)
+   parses the environment cfg:
+   - `BigFlora` and `SmallFlora` are **mandatory** — they are read with `m_config.getVar()`
+     (which throws `EUnknownVar`) inside the one big `try` that wraps the whole parse.
+   - `WaterFlora` is optional (own nested `try`), like `VegetBank`/`VegetAtlas`/
+     `VegetAtlasQuarter`.
+   - Trap: a missing/typo'd `BigFlora` or `SmallFlora` aborts **everything after it** in
+     the parse — the later flora lists stay empty *and* the optional vars
+     (`WaterFlora`, `VegetBank`, `VegetAtlas`) are never read, so the biome also loses
+     its microvegetation bank/atlas. Log signature:
+     `EUnknownVar ... variable "BigFlora" not found in file ...`.
+2. `CMapGen::generateTrees` (`ryzom/common/src/game_share/dynworld/mapgen/mapgen.cpp`)
+   samples a density noise per chunk and writes a `Voxel::Object` at
+   `floor(softFloorZMap) + 1` carrying **only the sheet id**:
+   - big flora → `getBigFloraSheetIds()`, or `getWaterFloraSheetIds()` on a flooded
+     column (`isFloodedColumn`, see `docs/DynWater.md`);
+   - small flora → `getSmallFloraSheetIds()`, always skipped on flooded columns.
+   - The species pick is uniform over the list and does not check whether the id can be
+     resolved, so an unresolvable id leaves an **empty spot** (it does not fall back to a
+     sibling id). Removing a broken id therefore turns previously empty spots into plants
+     of a working species.
+3. Client `CDynInstanceGroupUser::init` (`ryzom/client/src/dynworld/dyn_instance_group_user.cpp`)
+   turns every `Object` voxel into an instance:
+   `CSheetId(id)` → `SheetMngr.get()` must be a `CEntitySheet::PLANT` →
+   `CPlantSheet::getShapeName()` becomes the instance mesh name (`Name`), position
+   `voxel * VoxelSize` with `z -= VoxelSize`. Any other result logs
+   `nlwarning("Sheet Id %d is unknown or not a plant sheet")` and renders nothing.
+4. The instance name is a plain `.shape` file name resolved through `CPath` (client
+   `PreDataPath` roots: loose directories and `.bnp` archives). The shape's materials
+   carry the texture names.
+
+## 2. Asset chain — where each link lives
+
+| Chain link | File / location | Format notes |
+|---|---|---|
+| sheet id → sheet name | `pipeline/shard/data_leveldesign/sheet_id.bin` | `sint32 count`, then per entry `uint32 id`, `uint32 nameLen`, chars. The registry lists plant *names* even for ids whose plant sheet was never produced — names alone prove nothing. |
+| sheet name → plant sheet | `pipeline/client_dev/data/plant.packed_sheets` (also in `pipeline/install/packedsheets/`) | `PKSH` (`0x504b5348`) header from `nel/georges/load_form.h`: version 5, stream version byte, dependency block, map count. Entry = `CSheetId` key, `serialEnum` type (`7` = `CEntitySheet::PLANT`), `CSheetId` id, then `CPlantSheet::serial`. 415 plant sheets ship. |
+| `CPlantSheet::serial` | `ryzom/client/src/client_sheets/plant_sheet.cpp` | shape name string, `MaxDist` float, `CoarseMeshDist` float, then 4 × `CSeasonFXSheet::serial` (Spring, Summer, Autumn, Winter). |
+| `CSeasonFXSheet::serial` field order | same file | `FXName` string, `Mode` enum (sint32), `CycleDuration`, `StartHourMin`, `StartHourMax`, `EndHourMin`, `EndHourMax`, `MinDuration`, `MaxDuration`, 4 × (`UserParamNMin`, `UserParamNMax`), `InheritScale`(bool), `InheritRot`(bool), `AngleMin`, `AngleMax`, `DontRotate`, `DontRotateAroundLocalZ`, `ScaleMin.xyz`, `ScaleMax.xyz`, `UniformScale`, `WantScaling`, `AlignOnWater`, `ZOffset`. Bools are 1 byte in `CIFile`; `ScaleMin.x/y/z` are plain floats (not a vector serial with version byte). An empty `FXName` ends that season block early. |
+| shape name → shape asset | client `PreDataPath` roots | Loose directories and `.bnp` archives. BNP header: the **last** `uint32` of the file is the header offset; at it a `uint32` entry count, then per entry `uint8 nameLen`, name, `uint32 fileSize`, `uint32 filePos`. Entries are uncompressed. |
+| shape → textures | strings inside the shape binary | The loader is **extension-agnostic** (`.dds` preferred, then `.tga`, then `.png`): validate by file **stem**. Shape material names use season codes `_Su`, `_Wi`, `_Au`, `_Sp` and the `_X` extra (mask/alpha) variant; e.g. `TR_S1_Kelp_A_Su.tga` ships as `tr_s1_kelp_a_su.dds`. A `.tga`-only check reports every flora texture as missing. |
+
+Plant ids are allocated in 256-step blocks per ecosystem: desert `0…~8k`, forest
+`~9k…15k`, jungle `~21k…25k`, lakes `~28k…35k`, prime roots `~35k…42k`. Unused slots are
+gaps in the packed-sheet map (no entry at all), not empty sheets.
+
+## 3. Failure signatures in the client log
+
+| Line | Meaning |
+|---|---|
+| `Sheet Id %d is unknown or not a plant sheet` (`dyn_instance_group_user.cpp`) | no plant sheet for that id in `plant.packed_sheets` (registry name exists, asset does not). One line per refused voxel. |
+| `CFileContainer::lookup : PATH: File (...) not found (...)` followed by `CTextureFile::buildBitmapFromFile : Missing textureFile:` | missing shape (first load of the model) or missing texture of a loaded shape. |
+| `EUnknownVar ... variable "BigFlora" not found` (or `SmallFlora`) during material-library init | the env cfg is missing a mandatory flora var — that environment plants nothing (and loses its optional vars, see §1). |
+
+## 4. Asset audit of the shipped environment cfgs (2026-12-13)
+
+Method: parse `sheet_id.bin` (id → name), parse `plant.packed_sheets` (id → shape),
+extract every `*Flora` id from the five `environments/*.cfg` (comments stripped), index
+loose files + BNP entries of every mounted `PreDataPath` root, then check id → sheet →
+shape → texture stems. Cross-checked against `client*.log` in
+`pipeline/client_dev/local`.
+
+Result: **106 references, all resolve** after the fixes below.
+
+Fixed:
+
+- **Plant ids without a plant sheet** — the name exists in `sheet_id.bin`, but no
+  `.plant` sheet ships (and no source `.plant` exists in the leveldesign tree), so the
+  id can never render:
+  - `23088` `Ju_S3_Carni_tree.plant` (`jungle.cfg` BigFlora),
+  - `29232` `tr_s2_aquabole_a.plant`, `31536` `tr_s2_nenufly_b.plant`,
+    `33584` `tr_s2_sailtree_b.plant` (`lakes.cfg`: one BigFlora, two WaterFlora).
+  These produced the runtime `Sheet Id … is unknown or not a plant sheet` warnings.
+  Removed from the cfgs — every flooded column now picks a species that exists.
+- **Plant sheet with a shape that exists nowhere** — `13104 fo_s3_tree.plant`
+  (`forest.cfg` SmallFlora) points at `fo_S3_tree.shape`; the file is absent from the
+  client data root, from every BNP of the old full client trees, and from the source art
+  trees (`fo_s3_tree.shape` was logged missing 1215× in-game). Removed.
+- **`prime_roots.cfg` declared `Flora = { … }` instead of `BigFlora`** — the list was
+  never parsed, so the prime-roots biome planted **no flora at all** and, because the
+  `getVar` exception aborted `initialize()`, also skipped `VegetBank`/`VegetAtlas`
+  (§1 trap). Renamed to `BigFlora`, and an empty `SmallFlora = { }` added (mandatory
+  var). The cfg log no longer reports `BigFlora` missing for it.
+- **Prime-roots assets were not reachable** — the 26 `PR_S*` shapes live in
+  `pipeline/install/primes_racines_shapes` and their textures (all `.dds`, named by
+  stems such as `pr_s2_lumiseed_cil`, `pr_planipushes_blob`) in
+  `pipeline/install/primes_racines_maps`; neither directory was a client
+  `PreDataPath` root. Both were added to the sandbox `client.cfg` (see
+  `docs/DynClientRuntime.md` §2). Without them the shapes were unloadable and the
+  models untextured.
+
+- **Chunk cache** — the flora ids are baked into the cached chunk voxels
+  (`Voxel::Object` cells), so `CMapCacheManagerImpl::s_ChunkSaveVersion` was bumped
+  2 → 3 (`ryzom/common/src/game_share/dynworld/map_cache_manager.cpp`). A cached
+  chunk built with the removed ids is trashed on read (`Trashed data for chunk %u`)
+  and regenerated with the new lists.
+
+Known, left as is (stock art, cosmetic):
+
+- `tr_s3_aquafeather_a/b/c.shape` reference the texture `TR_S1_kelp_a_X`, which exists
+  in no archive or loose dir in any extension (the seasonal siblings
+  `tr_s1_kelp_a_su_x.dds` / `_wi_x.dds` do exist). One `Missing textureFile` line at
+  runtime; a secondary material stage of those three water plants renders untextured.
+- Old converted plant sheets such as `fo_s1_arbreagrelot.plant` (id 9264) reuse the
+  shape of a sibling (`fo_s1_arbragrelot.shape`), i.e. two species draw the same model.
+  Intentional legacy data, not an error.
+
+## 5. Re-running the audit
+
+1. Parse `sheet_id.bin` (format in §2) → `id → name`.
+2. Parse `plant.packed_sheets` → `id → shape` (header + entry layout in §2; assert the
+   stream ends exactly at EOF — 415 entries, 230159 bytes at the time of the audit).
+3. Extract ids from `environments/*.cfg`: strip `//` comments first, then match
+   `(\w*Flora)\s*=\s*\{([^}]*)\}` and take the integers. Watch the last entry of every
+   block (no trailing comma — a comma-anchored regex drops it, which is how
+   `fo_s3_tree` id 13104 stayed invisible during the first pass) and commented-out ids
+   inside blocks (e.g. `//8752` in `forest.cfg`) which must be ignored.
+4. Index the mounted client roots: loose file names plus every `.bnp` entry name
+   (§2), and separately the **stem** set (name without extension).
+5. Report per reference: id present in `sheet_id.bin`? plant sheet present? shape
+   present? every texture stem referenced by the shape present? Then confirm the
+   conclusions against the client log signatures of §3 — the log is the ground truth
+   for what the running client actually failed to load.
+
+## 6. Invisible flora voxels — sector-edge scan and plant rooting (2026-12-13)
+
+Two client-side defects made plants that exist in the voxel data invisible or
+floating; both fixed in `ryzom/client/src/dynworld/dyn_instance_group_user.cpp`
+(`CDynInstanceGroupUser::init`), validated in engine.
+
+**Defect A — plants on the last voxel plane of a sector never drawn.** The
+object-voxel scan used a strict `<` against the region bounds, but the PolyVox
+region convention (see `CSector::getRegion`) is inclusive:
+`upper = lower + SideSizeInVoxels - 1`. An object voxel sitting on that plane
+(x, y or z == upper) was instantiated by neither this sector (scan stops one
+short) nor the next one (whose region starts at upper + 1), so the plant was
+generated, stored in the chunk cache, and never drawn. Fix: scan with `<=`
+on all three axes.
+
+**Defect B — plant base off the drawn terrain.** The old base
+`(pos.z - 1) * VoxelSize` assumed the soil surface sits exactly on the floor of
+the object cell's cell below, but the marching-cubes iso surface crosses that
+soil cell anywhere in `[floor - 0.5, floor + 0.5]` voxels, and more on a slope
+where the surface is interpolated across columns — plants floated or sank by up
+to half a voxel. Fix: take the object cell's center and root the plant at
+`getGroundHeight(TLoadingSector::InvalidId, cellCenter, groundZ)`, i.e. the very
+iso crossing the collision code walks on; when no crossing exists below the
+object cell (unpaged or floating object) fall back to the old cell-floor rule.
+
+Root cause of the pairing: generation (`mapgen.cpp generateTrees`) writes
+`Voxel::Object` cells with no knowledge of the sector-instance rendering pass;
+the two sides only agree if the scan covers the full inclusive region and the
+placement uses the same surface the mesher drew.

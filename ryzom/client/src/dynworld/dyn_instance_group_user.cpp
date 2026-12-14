@@ -124,11 +124,19 @@ bool CDynInstanceGroupUser::init(TGenericSectorId id, bool async)
 
 	TVoxelPos pos;
 	CInstanceGroup::TInstanceArray instances;
-	for (pos.x = region.getLowerX(); pos.x < region.getUpperX(); ++pos.x)
+	// Region bounds are INCLUSIVE (PolyVox convention, see
+	// CSector::getRegion: upper = lower + SideSizeInVoxels - 1), so the last
+	// voxel plane of each sector belongs to this region. A strict '<' scan
+	// dropped every object voxel sitting on that plane (x, y or z == upper):
+	// such a voxel was never instantiated by this sector, nor by the next one
+	// (whose region starts at upper + 1), so the plant existed in the voxel
+	// data but was never drawn - the "invisible flora voxel" defect
+	// (docs/DynFlora.md 6).
+	for (pos.x = region.getLowerX(); pos.x <= region.getUpperX(); ++pos.x)
 	{
-		for (pos.y = region.getLowerY(); pos.y < region.getUpperY(); ++pos.y)
+		for (pos.y = region.getLowerY(); pos.y <= region.getUpperY(); ++pos.y)
 		{
-			for (pos.z = region.getLowerZ(); pos.z < region.getUpperZ(); ++pos.z)
+			for (pos.z = region.getLowerZ(); pos.z <= region.getUpperZ(); ++pos.z)
 			{
 				Voxel v = CDynContinent::MAP->getVoxelAt(pos);
 				if (v.getType() == Voxel::Object)
@@ -140,8 +148,36 @@ bool CDynInstanceGroupUser::init(TGenericSectorId id, bool async)
 						CPlantSheet* plantSheet = static_cast<CPlantSheet*>(sheet);
 						CInstanceGroup::CInstance instance;
 						instance.Name = plantSheet->getShapeName();
-						instance.Pos = CVector(pos) * CDynLandscapeIGManager::TIGSector::VoxelSize;
-						instance.Pos.z -= CDynLandscapeIGManager::TIGSector::VoxelSize;
+
+						// Root the plant on the drawn surface instead of the
+						// voxel grid: the object cell is the air cell just
+						// above the soil cell (mapgen generateTrees) and the
+						// marching-cubes iso surface crosses that soil cell
+						// anywhere in [floor - 0.5, floor + 0.5] voxels, so the
+						// old (pos.z - 1) * VoxelSize base is off by up to half
+						// a voxel, and more on a slope where the surface is
+						// interpolated across columns. getGroundHeight() with an
+						// invalid sector id takes world coordinates and returns
+						// the very iso crossing the collision code walks on, so
+						// the plant base matches the drawn terrain
+						// (docs/DynFlora.md 6).
+						const float voxelSize = CDynLandscapeIGManager::TIGSector::VoxelSize;
+						const CVector cellCenter((float(pos.x) + 0.5f) * voxelSize,
+							(float(pos.y) + 0.5f) * voxelSize,
+							(float(pos.z) + 0.5f) * voxelSize);
+						float groundZ;
+						if (CDynContinent::MAP->getGroundHeight(TLoadingSector::InvalidId, cellCenter, groundZ))
+						{
+							instance.Pos = CVector(cellCenter.x, cellCenter.y, groundZ);
+						}
+						else
+						{
+							// no iso crossing below the object cell (unpaged or
+							// floating object): keep the old cell-floor rule
+							instance.Pos = CVector(pos) * voxelSize;
+							instance.Pos.z -= voxelSize;
+						}
+
 						instance.Scale = CVector(1.f, 1.f, 1.f);
 						instances.push_back(instance);
 					}
