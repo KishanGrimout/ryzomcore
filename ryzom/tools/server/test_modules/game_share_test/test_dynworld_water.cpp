@@ -19,13 +19,6 @@
 
 #include "nel/misc/config_file.h"
 
-// CMapGen::generateTrees density tunables (mapgen.cpp): the flora tests pin
-// min == max so the candidate count is deterministic instead of noise-driven.
-extern float g_minFloraDensityMax;
-extern float g_maxFloraDensityMax;
-extern float g_minSmallFloraDensityMax;
-extern float g_maxSmallFloraDensityMax;
-
 // Tests for the dyn world water system:
 // - getWaterFillRange, the pure per-column flood rule (open air above the soil
 //   surface up to the water level, never below it);
@@ -210,8 +203,21 @@ namespace {
 				"BigFlora = { 9101 };\n"
 				"SmallFlora = { };\n");
 
+			// Third environment: weighted species pick + water depth gate
+			// (docs/DYNWORLD_FLORA_PARAMS_PLAN.md D3/D8).
+			const std::string weighted = writeCfg("env_weighted_flora.cfg",
+				"Name = \"Flora Test Weighted\";\n"
+				"Id = 2;\n"
+				"DefaultSoil = \"SawDust\";\n"
+				"Seed = 1;\n"
+				"WaterLevel = 0;\n"
+				"BigFlora = { \"9001 w=0.01\", 9002 };\n"
+				"SmallFlora = { };\n"
+				"WaterFlora = { \"7001 onwater=surface\", 7002 };\n"
+				"WaterFloraDepth = { 3, 10 };\n");
+
 			const std::string library = writeCfg("material_library.cfg",
-				"Environments = { \"" + withWaterFlora + "\", \"" + withoutWaterFlora + "\" };\n");
+				"Environments = { \"" + withWaterFlora + "\", \"" + withoutWaterFlora + "\", \"" + weighted + "\" };\n");
 
 			CMaterialLibrary::instance().initialize(library.c_str());
 		}
@@ -229,27 +235,28 @@ namespace {
 		return CMaterialLibrary::instance();
 	}
 
-	// Scoped override of the generateTrees density tunables (mapgen.cpp), so a
-	// test can request an exact candidate count instead of a noise-driven one.
+	// Scoped override of an environment's density ranges (the cfg-parsed
+	// defaults), so a test can request an exact candidate count instead of a
+	// noise-driven one (docs/DYNWORLD_FLORA_PARAMS_PLAN.md D2).
 	struct CFloraDensityOverride
 	{
 		float OldBigMin, OldBigMax, OldSmallMin, OldSmallMax;
 
-		CFloraDensityOverride(float bigDensity, float smallDensity)
-			: OldBigMin(g_minFloraDensityMax), OldBigMax(g_maxFloraDensityMax)
-			, OldSmallMin(g_minSmallFloraDensityMax), OldSmallMax(g_maxSmallFloraDensityMax)
+		CFloraDensityOverride(const CEnvironmentDefinition* envDef, float bigDensity, float smallDensity)
+			: OldBigMin(0.f), OldBigMax(0.f), OldSmallMin(0.f), OldSmallMax(0.f)
+			, envDef(const_cast<CEnvironmentDefinition*>(envDef))
 		{
-			g_minFloraDensityMax = g_maxFloraDensityMax = bigDensity;
-			g_minSmallFloraDensityMax = g_maxSmallFloraDensityMax = smallDensity;
+			this->envDef->getBigFloraDensityRange(OldBigMin, OldBigMax);
+			this->envDef->getSmallFloraDensityRange(OldSmallMin, OldSmallMax);
+			this->envDef->setFloraDensityRanges(bigDensity, bigDensity, smallDensity, smallDensity);
 		}
 
 		~CFloraDensityOverride()
 		{
-			g_minFloraDensityMax = OldBigMin;
-			g_maxFloraDensityMax = OldBigMax;
-			g_minSmallFloraDensityMax = OldSmallMin;
-			g_maxSmallFloraDensityMax = OldSmallMax;
+			envDef->setFloraDensityRanges(OldBigMin, OldBigMax, OldSmallMin, OldSmallMax);
 		}
+
+		CEnvironmentDefinition* envDef;
 	};
 
 } // namespace
@@ -358,7 +365,7 @@ TEST(DynworldWater, GenerateTreesPlantsWaterFloraOnFloodedColumns)
 	{
 		// 200 candidates: both halves are hit, small flora off so only the
 		// big-flora rule is exercised.
-		CFloraDensityOverride density(200.f, 0.f);
+		CFloraDensityOverride density(envDef, 200.f, 0.f);
 		CMapGen gen;
 		CMapGenTestAccess::generateTrees(gen, wc.data);
 	}
@@ -413,7 +420,7 @@ TEST(DynworldWater, GenerateTreesSkipsFloodedColumnsWithoutWaterFlora)
 		}
 
 	{
-		CFloraDensityOverride density(200.f, 0.f);
+		CFloraDensityOverride density(envDef, 200.f, 0.f);
 		CMapGen gen;
 		CMapGenTestAccess::generateTrees(gen, wc.data);
 	}
@@ -464,7 +471,7 @@ TEST(DynworldWater, GenerateTreesSkipsSmallFloraOnFloodedColumns)
 
 	{
 		// Big flora off, small flora only: isolates the small-flora rule.
-		CFloraDensityOverride density(0.f, 200.f);
+		CFloraDensityOverride density(envDef, 0.f, 200.f);
 		CMapGen gen;
 		CMapGenTestAccess::generateTrees(gen, wc.data);
 	}
@@ -664,4 +671,102 @@ TEST(DynworldWater, ShippedEnvironmentsDipsBelowTheWaterPlane)
 #else
 	GTEST_SKIP() << "RYZOM_ENVIRONMENTS_DIR is not defined";
 #endif
+}
+
+// Weighted species pick (docs/DYNWORLD_FLORA_PARAMS_PLAN.md D3): an entry
+// with w=0.01 is picked far less often than a default-weight sibling; both
+// stay within the list.
+TEST(DynworldWater, GenerateTreesRespectsWeightedSpeciesPick)
+{
+	CMaterialLibrary& library = floraEnvironmentLibrary();
+	const CEnvironmentDefinition* envDef = library.getEnvironmentDef(2u);
+	ASSERT_NE(envDef, nullptr);
+	ASSERT_EQ(envDef->getBigFloraSheetIds().size(), 2u);
+
+	CWaterChunk wc;
+	wc.data.m_isEmpty = false;
+	wc.data.m_isFull = false;
+
+	for (sint32 x = 0; x < (sint32)Side; ++x)
+		for (sint32 y = 0; y < (sint32)Side; ++y)
+		{
+			wc.setSoilSurface(x, y, 5.f);
+			wc.setBiome(x, y, 2);
+		}
+
+	{
+		CFloraDensityOverride density(envDef, 200.f, 0.f);
+		CMapGen gen;
+		CMapGenTestAccess::generateTrees(gen, wc.data);
+	}
+
+	uint rareCount = 0, commonCount = 0;
+	for (sint32 x = 0; x < (sint32)Side; ++x)
+		for (sint32 y = 0; y < (sint32)Side; ++y)
+		{
+			const Voxel voxel = wc.chunk.getVoxel(x, y, wc.localZ(6));
+			if (voxel.getType() != Voxel::Object)
+				continue;
+			const uint32 sheetId = voxel.getSheetId();
+			ASSERT_TRUE(sheetId == 9001u || sheetId == 9002u) << "unexpected sheet id " << sheetId;
+			if (sheetId == 9001u)
+				++rareCount;
+			else
+				++commonCount;
+		}
+
+	EXPECT_GT(commonCount, 100u);
+	EXPECT_LT(rareCount, commonCount);
+}
+
+// Water flora depth gate (D8): only columns whose water depth
+// (waterLevelVoxel - soilSurfaceZ) is inside [Min, Max] plant; the level is
+// always the shared DynWater definition.
+TEST(DynworldWater, GenerateTreesRespectsWaterFloraDepthGate)
+{
+	CMaterialLibrary& library = floraEnvironmentLibrary();
+	const CEnvironmentDefinition* envDef = library.getEnvironmentDef(2u);
+	ASSERT_NE(envDef, nullptr);
+	ASSERT_EQ(envDef->getWaterFloraDepthMin(), 3);
+	ASSERT_EQ(envDef->getWaterFloraDepthMax(), 10);
+	const std::vector<uint32> waterIds = envDef->getWaterFloraSheetIds();
+	ASSERT_EQ(waterIds.size(), 2u);
+
+	CWaterChunk wc;
+	wc.data.m_isEmpty = false;
+	wc.data.m_isFull = false;
+
+	const sint32 shallowEnd = (sint32)Side / 3;   // soil -5: depth 5, planted
+	const sint32 deepEnd = 2 * (sint32)Side / 3;  // soil -1: depth 1, gate skips
+	                                              // soil -20: depth 20, gate skips
+	for (sint32 x = 0; x < (sint32)Side; ++x)
+		for (sint32 y = 0; y < (sint32)Side; ++y)
+		{
+			const float soil = x < shallowEnd ? -5.f : (x < deepEnd ? -1.f : -20.f);
+			wc.setSoilSurface(x, y, soil);
+			wc.setBiome(x, y, 2);
+		}
+
+	{
+		CFloraDensityOverride density(envDef, 300.f, 0.f);
+		CMapGen gen;
+		CMapGenTestAccess::generateTrees(gen, wc.data);
+	}
+
+	uint planted = 0;
+	for (sint32 x = 0; x < (sint32)Side; ++x)
+		for (sint32 y = 0; y < (sint32)Side; ++y)
+		{
+			const sint32 soil = x < shallowEnd ? -5 : (x < deepEnd ? -1 : -20);
+			const Voxel voxel = wc.chunk.getVoxel(x, y, wc.localZ(soil + 1));
+			if (voxel.getType() != Voxel::Object)
+				continue;
+			// Only the in-range band may carry water flora.
+			ASSERT_LT(x, shallowEnd) << "out-of-range depth column (" << x << "," << y << ") planted";
+			EXPECT_NE(std::find(waterIds.begin(), waterIds.end(), voxel.getSheetId()), waterIds.end())
+				<< "unexpected sheet id " << voxel.getSheetId();
+			++planted;
+		}
+
+	EXPECT_GT(planted, 0u);
 }

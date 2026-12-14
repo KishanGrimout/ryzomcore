@@ -97,3 +97,176 @@ TEST(DynworldEnvironmentDefinitionTest, WaterFloraIsOptional)
 
     std::filesystem::remove(filePath);
 }
+
+// Flora list entries may carry key=value attributes (docs/
+// DYNWORLD_FLORA_PARAMS_PLAN.md D2/D8): w= species pick weight, onwater=
+// water rooting mode. Bare ids keep the defaults, a malformed entry is
+// skipped (it would plant an empty spot), and the flat id accessors keep the
+// cfg order.
+TEST(DynworldEnvironmentDefinitionTest, FloraEntryAttributesAreParsed)
+{
+    const auto fileName = std::string("ryzom_environment_flora_attrs_")
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        + ".cfg";
+    const auto filePath = std::filesystem::temp_directory_path() / fileName;
+    std::ofstream configFile(filePath);
+    ASSERT_TRUE(configFile.is_open());
+    // When any entry carries attributes, EVERY entry is quoted: a list that
+    // starts with a bare integer id is typed T_INT by the NeL cfg parser and
+    // the quoted strings are converted to ints, silently dropping the
+    // attributes (cf_setVar type conversion).
+    configFile << "Name = \"Flora Attributes Environment\";\n"
+        << "Id = 5;\n"
+        << "DefaultSoil = \"Sand\";\n"
+        << "Seed = 1;\n"
+        << "WaterLevel = 0;\n"
+        << "BigFlora = { \"101\", \"202 w=0.5\", \"303 w=2\" };\n"
+        << "SmallFlora = { };\n"
+        << "WaterFlora = { \"7001 onwater=surface\", \"7002\", \"7003 w=3 onwater=bed\" };\n";
+    configFile.close();
+
+    CEnvironmentDefinition environment;
+    environment.initialize(filePath.string().c_str());
+    std::filesystem::remove(filePath);
+
+    // Big flora: bare id defaults, attributes parsed, order preserved.
+    ASSERT_EQ(environment.getBigFlora().size(), 3u);
+    EXPECT_EQ(environment.getBigFloraSheetIds()[0], 101u);
+    EXPECT_EQ(environment.getBigFloraSheetIds()[1], 202u);
+    EXPECT_EQ(environment.getBigFloraSheetIds()[2], 303u);
+    EXPECT_FLOAT_EQ(environment.getBigFlora()[0].Weight, 1.f);
+    EXPECT_FLOAT_EQ(environment.getBigFlora()[1].Weight, 0.5f);
+    EXPECT_FLOAT_EQ(environment.getBigFlora()[2].Weight, 2.f);
+    EXPECT_FALSE(environment.getBigFlora()[0].OnWaterSurface);
+
+    // Water flora: per-species rooting modes.
+    ASSERT_EQ(environment.getWaterFlora().size(), 3u);
+    EXPECT_TRUE(environment.getWaterFlora()[0].OnWaterSurface);
+    EXPECT_FALSE(environment.getWaterFlora()[1].OnWaterSurface);
+    EXPECT_FALSE(environment.getWaterFlora()[2].OnWaterSurface);
+    EXPECT_FLOAT_EQ(environment.getWaterFlora()[2].Weight, 3.f);
+
+    // Lookup by sheet id, water list first.
+    const CFloraEntry* surface = environment.findFloraEntry(7001u);
+    ASSERT_NE(surface, nullptr);
+    EXPECT_TRUE(surface->OnWaterSurface);
+    const CFloraEntry* land = environment.findFloraEntry(101u);
+    ASSERT_NE(land, nullptr);
+    EXPECT_FALSE(land->OnWaterSurface);
+    EXPECT_EQ(environment.findFloraEntry(999u), nullptr);
+
+    // A malformed entry is refused, not planted as an empty spot.
+    std::ofstream badFile(filePath);
+    ASSERT_TRUE(badFile.is_open());
+    badFile << "Name = \"Flora Attributes Environment\";\n"
+        << "Id = 5;\n"
+        << "DefaultSoil = \"Sand\";\n"
+        << "Seed = 1;\n"
+        << "WaterLevel = 0;\n"
+        << "BigFlora = { \"101\", \"notanid w=1\", \"202\" };\n"
+        << "SmallFlora = { };\n";
+    badFile.close();
+    CEnvironmentDefinition badEnvironment;
+    badEnvironment.initialize(filePath.string().c_str());
+    std::filesystem::remove(filePath);
+    ASSERT_EQ(badEnvironment.getBigFloraSheetIds().size(), 2u);
+    EXPECT_EQ(badEnvironment.getBigFloraSheetIds()[0], 101u);
+    EXPECT_EQ(badEnvironment.getBigFloraSheetIds()[1], 202u);
+}
+
+// Without any optional var, the placement parameters reproduce the pre-plan
+// hardcoded behavior exactly (docs/DYNWORLD_FLORA_PARAMS_PLAN.md acceptance 1).
+TEST(DynworldEnvironmentDefinitionTest, FloraPlacementDefaultsReproduceLegacyBehavior)
+{
+    const auto fileName = std::string("ryzom_environment_flora_defaults_")
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        + ".cfg";
+    const auto filePath = std::filesystem::temp_directory_path() / fileName;
+    std::ofstream configFile(filePath);
+    ASSERT_TRUE(configFile.is_open());
+    configFile << "Name = \"Flora Defaults Environment\";\n"
+        << "Id = 6;\n"
+        << "DefaultSoil = \"Sand\";\n"
+        << "Seed = 1;\n"
+        << "WaterLevel = 0;\n"
+        << "BigFlora = { 101 };\n"
+        << "SmallFlora = { 202 };\n";
+    configFile.close();
+
+    CEnvironmentDefinition environment;
+    environment.initialize(filePath.string().c_str());
+    std::filesystem::remove(filePath);
+
+    float bigMin = 0.f, bigMax = 0.f, smallMin = 0.f, smallMax = 0.f;
+    environment.getBigFloraDensityRange(bigMin, bigMax);
+    environment.getSmallFloraDensityRange(smallMin, smallMax);
+    EXPECT_FLOAT_EQ(bigMin, 0.f);
+    EXPECT_FLOAT_EQ(bigMax, 5.f);
+    EXPECT_FLOAT_EQ(smallMin, 5.f);
+    EXPECT_FLOAT_EQ(smallMax, 20.f);
+    EXPECT_FLOAT_EQ(environment.getFloraScaleMin(), 1.f);
+    EXPECT_FLOAT_EQ(environment.getFloraScaleMax(), 1.f);
+    EXPECT_EQ(environment.getWaterFloraDepthMin(), 1);
+    EXPECT_EQ(environment.getWaterFloraDepthMax(), std::numeric_limits<sint32>::max());
+    EXPECT_FALSE(environment.getWaterFloraPutOnWater());
+}
+
+// The optional placement vars are each parsed independently (a missing one
+// keeps its default) and never abort the parse (D2/D8).
+TEST(DynworldEnvironmentDefinitionTest, FloraPlacementVarsAreParsed)
+{
+    const auto fileName = std::string("ryzom_environment_flora_vars_")
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        + ".cfg";
+    const auto filePath = std::filesystem::temp_directory_path() / fileName;
+
+    const auto writeConfig = [&filePath](bool withVars)
+    {
+        std::ofstream configFile(filePath);
+        EXPECT_TRUE(configFile.is_open());
+        configFile << "Name = \"Flora Vars Environment\";\n"
+            << "Id = 7;\n"
+            << "DefaultSoil = \"Sand\";\n"
+            << "Seed = 1;\n"
+            << "WaterLevel = 0;\n"
+            << "BigFlora = { 101 };\n"
+            << "SmallFlora = { 202 };\n";
+        if (withVars)
+            configFile << "BigFloraDensity = { 1, 7 };\n"
+                << "SmallFloraDensity = { 2, 9 };\n"
+                << "FloraScaleMin = 0.5;\n"
+                << "FloraScaleMax = 1.5;\n"
+                << "WaterFloraDepth = { 3, 10 };\n"
+                << "WaterFloraPutOnWater = 1;\n";
+        configFile.close();
+    };
+
+    writeConfig(true);
+    CEnvironmentDefinition withVars;
+    withVars.initialize(filePath.string().c_str());
+    float bigMin = 0.f, bigMax = 0.f, smallMin = 0.f, smallMax = 0.f;
+    withVars.getBigFloraDensityRange(bigMin, bigMax);
+    withVars.getSmallFloraDensityRange(smallMin, smallMax);
+    EXPECT_FLOAT_EQ(bigMin, 1.f);
+    EXPECT_FLOAT_EQ(bigMax, 7.f);
+    EXPECT_FLOAT_EQ(smallMin, 2.f);
+    EXPECT_FLOAT_EQ(smallMax, 9.f);
+    EXPECT_FLOAT_EQ(withVars.getFloraScaleMin(), 0.5f);
+    EXPECT_FLOAT_EQ(withVars.getFloraScaleMax(), 1.5f);
+    EXPECT_EQ(withVars.getWaterFloraDepthMin(), 3);
+    EXPECT_EQ(withVars.getWaterFloraDepthMax(), 10);
+    EXPECT_TRUE(withVars.getWaterFloraPutOnWater());
+
+    writeConfig(false);
+    CEnvironmentDefinition withoutVars;
+    withoutVars.initialize(filePath.string().c_str());
+    withoutVars.getBigFloraDensityRange(bigMin, bigMax);
+    withoutVars.getSmallFloraDensityRange(smallMin, smallMax);
+    EXPECT_FLOAT_EQ(bigMin, 0.f);
+    EXPECT_FLOAT_EQ(bigMax, 5.f);
+    EXPECT_FLOAT_EQ(smallMin, 5.f);
+    EXPECT_FLOAT_EQ(smallMax, 20.f);
+    EXPECT_TRUE(withoutVars.getWaterFloraSheetIds().empty());
+
+    std::filesystem::remove(filePath);
+}

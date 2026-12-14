@@ -753,6 +753,49 @@ float g_maxSmallFloraDensityMax = 20.f;
 uint g_bigFloraSafeRadius = 10; // in voxels
 uint g_smallFloraSafeRadius = 3; // in voxels
 float g_densityDomainInvScale = 2.f;
+
+/**
+ * Picks one flora entry from a cfg list, honoring the per-entry weights
+ * (docs/DYNWORLD_FLORA_PARAMS_PLAN.md D2/D3).
+ *
+ * When every weight equals the default (unmodified legacy lists) the pick is
+ * the exact legacy uniform roll `rand.range(0, n - 1)`, so unmodified cfgs
+ * generate byte-identical chunks. The weighted path also consumes exactly one
+ * PseudoRandom draw (next(), like range() does), so the RNG sequence per
+ * plant attempt is unchanged either way. PseudoRandom::range asserts above
+ * ~3276 so the weighted roll uses next() % totalWeight (legacy modulo
+ * style); weights are scaled by 1024 with a floor of 1 so rare species
+ * (0.0001) still get picked occasionally.
+ */
+static const CFloraEntry* pickFloraEntry(const std::vector<CFloraEntry>& entries, PseudoRandom& rand)
+{
+	if (entries.empty())
+		return nullptr;
+
+	bool uniform = true;
+	uint64 totalWeight = 0;
+	for (const CFloraEntry& entry : entries)
+	{
+		const uint64 weight = std::max<uint64>(1, uint64(entry.Weight * 1024.f + 0.5f));
+		totalWeight += weight;
+		if (weight != uint64(entries.front().Weight * 1024.f + 0.5f))
+			uniform = false;
+	}
+
+	if (uniform)
+		return &entries[rand.range(0, uint32(entries.size() - 1))];
+
+	uint64 roll = uint64(rand.next()) % totalWeight;
+	for (const CFloraEntry& entry : entries)
+	{
+		const uint64 weight = std::max<uint64>(1, uint64(entry.Weight * 1024.f + 0.5f));
+		if (roll < weight)
+			return &entry;
+		roll -= weight;
+	}
+	return &entries.back();
+}
+
 void CMapGen::generateTrees(CBlockMakeData& data)
 {
 	if (data.m_isEmpty || data.m_isFull)
@@ -762,7 +805,7 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 	treeVoxel.setType(Voxel::Object);
 
 	uint seed = data.m_region.getCentreX() + data.m_region.getCentreY(); // look for another seed
-	
+
 	anl::CImplicitBasisFunction densityNoise(anl::SIMPLEX, anl::CUBIC);
 	densityNoise.setSeed(seed);
 
@@ -773,7 +816,22 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 	float noiseX = data.m_region.getCentreX() / (g_densityDomainInvScale * width);
 	float noiseY = data.m_region.getCentreY() / (g_densityDomainInvScale * width);
 
-	float density = densityNoise.get(noiseX, noiseY) * (g_maxFloraDensityMax - g_minFloraDensityMax) + g_minFloraDensityMax;
+	// Density range: the biome at the chunk centre owns the whole chunk's
+	// density (D2) - one noise sample per chunk as before, scaled by the
+	// environment's range instead of the hardcoded globals. Unmodified cfgs
+	// declare the same (0,5)/(5,20) ranges, so the output is identical.
+	const uint centreIndex = (width / 2 + g_AdditionnalBorder)
+		+ (width / 2 + g_AdditionnalBorder) * mapWidth;
+	const CEnvironmentDefinition* centreEnvDef = CMaterialLibrary::instance().getEnvironmentDef(data.m_biomeMap[centreIndex]);
+	float bigDensityMin = g_minFloraDensityMax, bigDensityMax = g_maxFloraDensityMax;
+	float smallDensityMin = g_minSmallFloraDensityMax, smallDensityMax = g_maxSmallFloraDensityMax;
+	if (centreEnvDef)
+	{
+		centreEnvDef->getBigFloraDensityRange(bigDensityMin, bigDensityMax);
+		centreEnvDef->getSmallFloraDensityRange(smallDensityMin, smallDensityMax);
+	}
+
+	float density = densityNoise.get(noiseX, noiseY) * (bigDensityMax - bigDensityMin) + bigDensityMin;
 	for (float i = 0; i < density; i += 1.f)
 	{
 		// Big flora
@@ -793,15 +851,23 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 		// Flooded columns never carry land flora: an environment that declares
 		// WaterFlora plants those instead, one that declares none plants
 		// nothing here (docs/DynWater.md).
-		const std::vector<uint32>& floraIds = isFloodedColumn(soilSurfaceZ, DynWater::WaterLevelVoxel)
-			? envDef->getWaterFloraSheetIds() : envDef->getBigFloraSheetIds();
-		if (floraIds.empty())
+		const std::vector<CFloraEntry>& floraEntries = isFloodedColumn(soilSurfaceZ, DynWater::WaterLevelVoxel)
+			? envDef->getWaterFlora() : envDef->getBigFlora();
+
+		// Water flora depth gate (D8): only columns with enough water above
+		// the bed plant; the level is always the shared DynWater definition.
+		if (isFloodedColumn(soilSurfaceZ, DynWater::WaterLevelVoxel))
+		{
+			const sint32 waterDepth = DynWater::WaterLevelVoxel - soilSurfaceZ;
+			if (envDef->getWaterFloraDepthMin() > waterDepth || waterDepth > envDef->getWaterFloraDepthMax())
+				continue;
+		}
+
+		const CFloraEntry* floraEntry = pickFloraEntry(floraEntries, rand);
+		if (floraEntry == nullptr)
 			continue;
 
-		uint floraId = rand.range(0, floraIds.size() - 1);
-		nlassert(floraId < floraIds.size());
-
-		treeVoxel.setSheetId(floraIds[floraId]);
+		treeVoxel.setSheetId(floraEntry->SheetId);
 
 		data.m_chunk.setVoxel(posX, posY, posZ - data.m_region.getLowerZ(), treeVoxel);
 
@@ -809,7 +875,7 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 	}
 
 	densityNoise.setSeed(seed * 2);
-	density = densityNoise.get(data.m_region.getCentreX(), data.m_region.getCentreY()) * (g_maxSmallFloraDensityMax - g_minSmallFloraDensityMax) + g_minSmallFloraDensityMax;
+	density = densityNoise.get(data.m_region.getCentreX(), data.m_region.getCentreY()) * (smallDensityMax - smallDensityMin) + smallDensityMin;
 	for (float i = 0; i < density; i += 1.f)
 	{
 		// Small flora
@@ -830,14 +896,15 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 
 		Voxel::BiomeType bt = data.m_biomeMap[index];
 		const CEnvironmentDefinition* envDef = CMaterialLibrary::instance().getEnvironmentDef(bt);
-		const std::vector<uint32>& floraIds = envDef->getSmallFloraSheetIds();
-		if (floraIds.empty())
+		const std::vector<CFloraEntry>& floraEntries = envDef->getSmallFlora();
+		if (floraEntries.empty())
 			continue;
 
-		uint floraId = rand.range(0, floraIds.size() - 1);
-		nlassert(floraId < floraIds.size());
+		const CFloraEntry* floraEntry = pickFloraEntry(floraEntries, rand);
+		if (floraEntry == nullptr)
+			continue;
 
-		treeVoxel.setSheetId(floraIds[floraId]);
+		treeVoxel.setSheetId(floraEntry->SheetId);
 
 		data.m_chunk.setVoxel(posX, posY, posZ - data.m_region.getLowerZ(), treeVoxel);
 

@@ -579,6 +579,56 @@ NLMISC_COMMAND(dyn_vegetdump, "Dump dyn landscape vegetable data", "")
 }
 
 // ****************************************************************************
+// flora placement parameters per environment (docs/DYNWORLD_FLORA_PARAMS_PLAN.md)
+NLMISC_COMMAND(dyn_floraparams, "Dump the flora placement parameters and lists of every environment", "")
+{
+	CMaterialLibrary& library = CMaterialLibrary::instance();
+	const uint maxEnvId = library.getMaxEnvironmentId();
+	uint dumped = 0;
+	for (uint envId = 0; envId <= maxEnvId; ++envId)
+	{
+		if (!library.isValidEnvironment(envId))
+			continue;
+		const CEnvironmentDefinition* envDef = library.getEnvironmentDef(envId);
+		if (envDef == nullptr)
+			continue;
+		++dumped;
+		float bigMin, bigMax, smallMin, smallMax;
+		envDef->getBigFloraDensityRange(bigMin, bigMax);
+		envDef->getSmallFloraDensityRange(smallMin, smallMax);
+		nlinfo("ENV %u '%s': soil='%s' bigDensity=[%g,%g] smallDensity=[%g,%g] scale=[%g,%g] waterDepth=[%d,%d] waterPutOnWater=%d",
+			envId, envDef->getName(), envDef->getDefaultSoilName(),
+			bigMin, bigMax, smallMin, smallMax,
+			envDef->getFloraScaleMin(), envDef->getFloraScaleMax(),
+			envDef->getWaterFloraDepthMin(), envDef->getWaterFloraDepthMax(),
+			envDef->getWaterFloraPutOnWater() ? 1 : 0);
+		const char* listNames[3] = { "BigFlora", "SmallFlora", "WaterFlora" };
+		const std::vector<CFloraEntry>* lists[3] = { &envDef->getBigFlora(), &envDef->getSmallFlora(), &envDef->getWaterFlora() };
+		for (uint l = 0; l < 3; ++l)
+		{
+			if (lists[l]->empty())
+			{
+				nlinfo("  %s: (empty)", listNames[l]);
+				continue;
+			}
+			std::string line = "  " + std::string(listNames[l]) + ":";
+			for (const CFloraEntry& entry : *lists[l])
+			{
+				line += " " + std::to_string(entry.SheetId);
+				if (entry.Weight != 1.f)
+					line += "(w=" + std::to_string(entry.Weight) + ")";
+				if (l == 2)
+					line += entry.OnWaterSurface ? "[surface]" : "[bed]";
+			}
+			nlinfo("%s", line.c_str());
+		}
+	}
+	if (dumped == 0)
+		nlinfo("FLORAPARAMS: no environment loaded (material library empty?)");
+	return true;
+}
+
+// ****************************************************************************
 void CDynLandscapeUser::vegetTest(const NLMISC::CVector& pos, const NLMISC::CVector& normal, const std::string& shapeName, uint count,
 	Voxel::BiomeType biome)
 {

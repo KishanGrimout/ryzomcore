@@ -264,7 +264,9 @@
   change that alters placement output requires a version bump** to trash
   stale caches (precedent: bumps 2→3 in `docs/DynFlora.md` §4). Alternative
   if bumps become frequent: add a hash of the generation-relevant cfg values
-  to `SectorMetadata` (dynworld-owned, optional).
+  to `SectorMetadata` (dynworld-owned, optional). Iteration aid: the env var
+  `DYNWORLD_NO_CHUNK_CACHE=1` disables the chunk disk cache entirely (no
+  reads, no writes) so generation changes take effect without any bump.
 - **P2 — Client per-instance transform** (`dyn_instance_group_user.cpp`):
   deterministic scale + yaw rotation (issue #9, D4, exact voxel position kept),
   plus the per-species water rooting: `onwater=surface` species root at

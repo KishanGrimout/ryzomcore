@@ -24,6 +24,29 @@
 
 #include "game_share/dynworld/mapgen/mapgen_params.h"
 
+/**
+ * One flora-list entry: sheet id plus the authored placement parameters
+ * (docs/DYNWORLD_FLORA_PARAMS_PLAN.md, decisions D2/D8).
+ *
+ * The legacy cfg form `BigFlora = { 9008, 9520 }` keeps working unchanged
+ * (bare id = all defaults). Entries may also carry whitespace-separated
+ * `key=value` attributes, quoted in the cfg:
+ * `BigFlora = { "9520 w=0.6", "9008" }`:
+ *  - `w=<float>`: species pick weight, legacy `floradensity.typ` scale
+ *    (VeryRare 0.01 ... VeryDense 0.6; default 1 = uniform pick).
+ *  - `onwater=<surface|bed>`: water flora only (WaterFlora list). `surface`
+ *    roots the instance at the shared water plane (legacy `Put_On_Water`,
+ *    export.cpp clamp), `bed` keeps the lakebed rooting. Default = the
+ *    biome-level `WaterFloraPutOnWater` var.
+ */
+class CFloraEntry
+{
+public:
+	uint32 SheetId = 0;
+	float Weight = 1.f;
+	bool OnWaterSurface = false;
+};
+
 class CEnvironmentDefinition
 {
 public:
@@ -56,12 +79,53 @@ public:
 	float getMinGroundHeight() const;
 	float getMaxGroundHeight() const;
 
-	const std::vector<uint32>& getBigFloraSheetIds() const { return m_bigFloraSheetIds; }
-	const std::vector<uint32>& getSmallFloraSheetIds() const { return m_smallFloraSheetIds; }
+	/// \name Flora lists (D2/D8/D9).
+	/// The entries carry the authored parameters; the flat id accessors below
+	/// stay available (order preserved) for the existing callers.
+	// @{
+	const std::vector<CFloraEntry>& getBigFlora() const { return m_bigFlora; }
+	const std::vector<CFloraEntry>& getSmallFlora() const { return m_smallFlora; }
 	/// Big-plant candidates planted on flooded columns instead of the BigFlora
 	/// list (underwater flora: kelp, sailtree, aquabole, ...). Optional: empty
 	/// when the cfg declares none, and flooded columns then plant nothing.
+	const std::vector<CFloraEntry>& getWaterFlora() const { return m_waterFlora; }
+
+	const std::vector<uint32>& getBigFloraSheetIds() const { return m_bigFloraSheetIds; }
+	const std::vector<uint32>& getSmallFloraSheetIds() const { return m_smallFloraSheetIds; }
 	const std::vector<uint32>& getWaterFloraSheetIds() const { return m_waterFloraSheetIds; }
+
+	/// First flora entry carrying this sheet id, or nullptr. Searches the
+	/// water list, then big, then small (client-side per-instance lookup).
+	const CFloraEntry* findFloraEntry(uint32 sheetId) const;
+	// @}
+
+	/// \name Placement parameters (D2/D8). All optional in the cfg; the
+	/// defaults reproduce the pre-plan hardcoded behavior exactly.
+	// @{
+	/// Species density range of one chunk (voxels per chunk attempt scale).
+	void getBigFloraDensityRange(float& minDensity, float& maxDensity) const { minDensity = m_bigFloraDensityMin; maxDensity = m_bigFloraDensityMax; }
+	void getSmallFloraDensityRange(float& minDensity, float& maxDensity) const { minDensity = m_smallFloraDensityMin; maxDensity = m_smallFloraDensityMax; }
+	/// Per-instance scale range (client-side deterministic hash, D4).
+	float getFloraScaleMin() const { return m_floraScaleMin; }
+	float getFloraScaleMax() const { return m_floraScaleMax; }
+	/// Water-flora depth gate in voxels of water above the bed
+	/// (waterLevelVoxel - soilSurfaceZ); defaults 1..INT_MAX = every flooded
+	/// column (D8).
+	sint32 getWaterFloraDepthMin() const { return m_waterFloraDepthMin; }
+	sint32 getWaterFloraDepthMax() const { return m_waterFloraDepthMax; }
+	/// Biome-level default rooting mode for water flora without an explicit
+	/// `onwater` attribute (D8; legacy per-sheet `Put_On_Water` equivalent).
+	bool getWaterFloraPutOnWater() const { return m_waterFloraPutOnWater; }
+	/// Test/iteration hook: overrides the parsed density ranges (unit tests
+	/// pin an exact candidate count; production values come from the cfg).
+	void setFloraDensityRanges(float bigMin, float bigMax, float smallMin, float smallMax)
+	{
+		m_bigFloraDensityMin = bigMin;
+		m_bigFloraDensityMax = bigMax;
+		m_smallFloraDensityMin = smallMin;
+		m_smallFloraDensityMax = smallMax;
+	}
+	// @}
 
 private:
 	NLMISC::CConfigFile m_config;
@@ -77,9 +141,25 @@ private:
 
 	CMapgenParams m_mapgenParams;
 
+	/// Parses one flora list var into entries + the derived flat id vector.
+	void parseFloraList(const char* varName, std::vector<CFloraEntry>& entries, std::vector<uint32>& sheetIds);
+
+	std::vector<CFloraEntry> m_bigFlora;
+	std::vector<CFloraEntry> m_smallFlora;
+	std::vector<CFloraEntry> m_waterFlora;
 	std::vector<uint32> m_bigFloraSheetIds;
 	std::vector<uint32> m_smallFloraSheetIds;
 	std::vector<uint32> m_waterFloraSheetIds;
+
+	float m_bigFloraDensityMin = 0.f;
+	float m_bigFloraDensityMax = 5.f;
+	float m_smallFloraDensityMin = 5.f;
+	float m_smallFloraDensityMax = 20.f;
+	float m_floraScaleMin = 1.f;
+	float m_floraScaleMax = 1.f;
+	sint32 m_waterFloraDepthMin = 1;
+	sint32 m_waterFloraDepthMax = 0x7FFFFFFF;
+	bool m_waterFloraPutOnWater = false;
 };
 
 #endif

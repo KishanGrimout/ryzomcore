@@ -32,12 +32,74 @@
 #include "dynworld/dyn_continent.h"
 #include "dynworld/map_client.h"
 
+#include "game_share/dynworld/environment_definition.h"
+#include "game_share/dynworld/material_library.h"
+#include "game_share/dynworld/dyn_water_defs.h"
+#include "game_share/dynworld/mapgen/mapgen.h"
+
 #include "sheet_manager.h"
 
 
 using namespace NLMISC;
 using namespace NL3D;
 using namespace std;
+
+// ***************************************************************************
+
+namespace
+{
+
+/**
+ * Deterministic per-instance flora hash (docs/DYNWORLD_FLORA_PARAMS_PLAN.md
+ * D4, GitHub issue #9): every client derives the same scale and yaw for the
+ * same voxel + sheet id, without storing anything in the chunk data.
+ */
+uint64 floraInstanceHash(sint32 x, sint32 y, sint32 z, uint32 sheetId, uint64 salt)
+{
+	uint64 h = salt
+		^ (uint64(uint32(x)) * 0x9E3779B97F4A7C15ull)
+		^ (uint64(uint32(y)) * 0xC2B2AE3D27D4EB4Full)
+		^ (uint64(uint32(z)) * 0x165667B19E3779F9ull)
+		^ (uint64(sheetId) * 0x27D4EB2F165667C5ull);
+	h ^= h >> 33;
+	h *= 0xFF51AFD7ED558CCDull;
+	h ^= h >> 33;
+	h *= 0xC4CEB9FE1A85EC53ull;
+	h ^= h >> 33;
+	return h;
+}
+
+const uint64 FloraHashSalt1 = 0x9E3779B97F4A7C15ull;
+const uint64 FloraHashSalt2 = 0xBF58476D1CE4E5B9ull;
+
+/// 24-bit fraction of a hash, as [0, 1).
+float floraHashFraction(uint64 h)
+{
+	return float(h >> 40) * (1.f / 16777216.f);
+}
+
+/**
+ * Recovers the environment of an object voxel by scanning down its column for
+ * the first soil (Raw) voxel and reading its biome. The plant is rooted on
+ * that column (mapgen generateTrees writes the object just above the soil
+ * surface), so the first Raw below the object cell is its ground. Returns
+ * nullptr when the column holds no soil inside the region (unpaged or floating
+ * object): the caller then falls back to the neutral defaults.
+ */
+const CEnvironmentDefinition* lookupObjectEnvironment(TVoxelPos pos, const TRegion& region)
+{
+	if (CDynContinent::MAP == nullptr)
+		return nullptr;
+	for (pos.z = std::max(pos.z - 1, (sint32)region.getLowerZ()); pos.z >= (sint32)region.getLowerZ(); --pos.z)
+	{
+		Voxel v = CDynContinent::MAP->getVoxelAt(pos);
+		if (v.getType() == Voxel::Raw)
+			return CMaterialLibrary::instance().getEnvironmentDef(v.getBiome());
+	}
+	return nullptr;
+}
+
+}
 
 // ***************************************************************************
 
@@ -178,7 +240,47 @@ bool CDynInstanceGroupUser::init(TGenericSectorId id, bool async)
 							instance.Pos.z -= voxelSize;
 						}
 
-						instance.Scale = CVector(1.f, 1.f, 1.f);
+						// Per-instance authored parameters (docs/
+						// DYNWORLD_FLORA_PARAMS_PLAN.md D4/D8): the environment of
+						// the plant's own column carries the scale range and the
+						// per-species water rooting mode; the transform itself is
+						// derived deterministically from the voxel position so
+						// every client computes identical values from the same
+						// voxel data. Exact voxel x/y is kept - no jitter.
+						const CEnvironmentDefinition* envDef = lookupObjectEnvironment(pos, region);
+						float scaleMin = 1.f, scaleMax = 1.f;
+						bool onWaterSurface = false;
+						if (envDef != nullptr)
+						{
+							scaleMin = envDef->getFloraScaleMin();
+							scaleMax = envDef->getFloraScaleMax();
+							const CFloraEntry* entry = envDef->findFloraEntry(v.getSheetId());
+							if (entry != nullptr && entry->OnWaterSurface
+								// The generation convention (object cell = soil
+								// surface + 1) makes the flood test pure: the
+								// depth gate ran generation-side, the rooting
+								// mode is all that is left here.
+								&& isFloodedColumn(pos.z - 1, DynWater::WaterLevelVoxel))
+							{
+								// Legacy Put_On_Water clamp (export.cpp): lift
+								// the base up to the shared water plane.
+								onWaterSurface = true;
+							}
+						}
+						if (onWaterSurface)
+							instance.Pos.z = DynWater::planeWorldZ();
+
+						if (scaleMax < scaleMin)
+							std::swap(scaleMin, scaleMax);
+						const float t = floraHashFraction(floraInstanceHash(pos.x, pos.y, pos.z, v.getSheetId(), FloraHashSalt1));
+						const float s = scaleMin + (scaleMax - scaleMin) * t;
+						instance.Scale = CVector(s, s, s);
+
+						// Yaw variation (GitHub issue #9): uniform angle around
+						// the world Z axis, independent of the scale range.
+						const float yaw = floraHashFraction(floraInstanceHash(pos.x, pos.y, pos.z, v.getSheetId(), FloraHashSalt2)) * 2.f * float(NLMISC::Pi);
+						instance.Rot = CQuat(CVector::K, yaw);
+
 						instances.push_back(instance);
 					}
 					else

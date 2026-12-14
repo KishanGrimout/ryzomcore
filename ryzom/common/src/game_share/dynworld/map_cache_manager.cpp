@@ -16,6 +16,8 @@
 
 #include "map_cache_manager.h"
 
+#include <cstdlib>
+
 #include "nel/misc/mutex.h"
 #include "nel/misc/parallel_task_manager.h"
 
@@ -153,25 +155,55 @@ public:
 	}
 };
 
-CMapCacheManager::CMapCacheManager()
-	: m_impl(std::make_unique<CMapCacheManagerImpl>("./cache/map.cache"))
+namespace
 {
-	
+
+/**
+ * Iteration switch (docs/DYNWORLD_FLORA_PARAMS_PLAN.md P1 cache rule):
+ * while iterating on terrain generation, set DYNWORLD_NO_CHUNK_CACHE=1 in
+ * the client environment to bypass the chunk disk cache entirely - reads
+ * return nothing (chunks regenerate) and writes are dropped, so generation
+ * changes take effect without bumping s_ChunkSaveVersion on every trial.
+ * Both directions are disabled: reads kept on would serve stale terrain
+ * forever since nothing overwrites it.
+ */
+bool chunkCacheDisabled()
+{
+	static const bool disabled = [] {
+		const char* env = ::getenv("DYNWORLD_NO_CHUNK_CACHE");
+		const bool on = env != nullptr && env[0] != '\0' && env[0] != '0';
+		if (on)
+			nlinfo("Map cache: chunk disk cache disabled by DYNWORLD_NO_CHUNK_CACHE (generation iteration mode)");
+		return on;
+	}();
+	return disabled;
+}
+
+}
+
+CMapCacheManager::CMapCacheManager()
+	: m_impl(chunkCacheDisabled() ? nullptr : std::make_unique<CMapCacheManagerImpl>("./cache/map.cache"))
+{
+
 }
 
 CMapCacheManager::~CMapCacheManager()
 {
-	
+
 }
 
 bool CMapCacheManager::tryFillRegion(const TRegion& region, TVolume::Chunk* pChunk, SectorMetadata& outInfos)
 {
+	if (!m_impl)
+		return false;
 	TLoadingSector::TId sectorIndex = TLoadingSector::getRegionId(region);
 	return m_impl->readChunk(sectorIndex, pChunk, outInfos);
 }
 
 void CMapCacheManager::saveRegionToCache(const TRegion& region, TVolume::Chunk* pChunk, const SectorMetadata& infos)
 {
+	if (!m_impl)
+		return;
 	TLoadingSector::TId sectorIndex = TLoadingSector::getRegionId(region);
 	m_impl->saveChunk(sectorIndex, pChunk, infos);
 }
