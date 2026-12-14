@@ -964,11 +964,14 @@ const TCollisionSurfaceDescVector* CDynGlobalRetriever::testCylinderMove(const U
 	// stock PACS returns the water height for an underwater surface). Testing
 	// the lakebed here made GPMS treat a swimmer as walking on the submerged
 	// terrain, blocking moves against underwater slopes. The ground rule and
-	// the body sweep therefore anchor on the water plane whenever the column is
-	// wet; only terrain rising above the plane can still be a wall. The plane
-	// is a WORLD height while the grounds are sector-LOCAL: anchor on
-	// waterPlaneLocalZ, else the delta against a bank measures the sector z
-	// origin and refuses every move out of the water.
+	// the body sweep therefore anchor on the water plane whenever the body is
+	// in the water volume (isWaterPosition: flooded column AND body within the
+	// water-entry drop of the plane — a rim or overhang well above a flooded
+	// column stays dry land, so its move to the lakebed measures as the cliff
+	// it is and is refused); only terrain rising above the plane can still be
+	// a wall. The plane is a WORLD height while the grounds are sector-LOCAL:
+	// anchor on waterPlaneLocalZ, else the delta against a bank measures the
+	// sector z origin and refuses every move out of the water.
 	UGlobalPosition endPos(startPos);
 	endPos.LocalPosition.Estimation.x += move.x;
 	endPos.LocalPosition.Estimation.y += move.y;
@@ -1285,7 +1288,9 @@ bool CDynGlobalRetriever::isWaterPosition(const UGlobalPosition &pos, float &wat
 	// the PACS/ground z of a body is the lakebed (a solid cell), so a
 	// cell-at-entity-z test would answer "no water" exactly where swimming
 	// matters. The dyn world has a single water plane, so reading the cell at
-	// that z tells whether this column is water-filled.
+	// that z tells whether this column is water-filled. A second gate below
+	// keeps bodies standing WELL above the plane (cliff rim, overhang,
+	// bridge) out of the water answer.
 	const CVectorD world = m_map->getDoubleGlobalPosition(pos.InstanceId, pos.LocalPosition.Estimation);
 	const CVectorD voxelPos = world * TLoadingSector::InvVoxelSize;
 	const sint32 cellX = (sint32)floor(voxelPos.x);
@@ -1298,6 +1303,17 @@ bool CDynGlobalRetriever::isWaterPosition(const UGlobalPosition &pos, float &wat
 		// column: the cell at the plane is Raw, so the column takes no water.
 		return false;
 	}
+
+	// A flooded column is water only for a body AT or BELOW the surface, or
+	// within the water-entry drop above it (stepping/jumping off a bank into
+	// the water). The column test alone cannot see height: the rim of a
+	// cliff, an overhang or a bridge stands above a flooded column but is dry
+	// land, and answering "water" there made doMove/getMeanHeight snap the
+	// body's z down to the plane (approaching a water-filled hole teleported
+	// the body into it) and testCylinderMove anchor it there (trapped — water
+	// columns offer no climbable ground).
+	if (world.z > DynWater::planeWorldZ() + DynWater::surfaceEntryDropWorldZ())
+		return false;
 
 	// Same world Z as the rendered plane so the stock surface float puts the
 	// body on the visible water.

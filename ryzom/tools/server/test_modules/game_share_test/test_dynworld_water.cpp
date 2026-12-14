@@ -561,7 +561,7 @@ TEST(DynworldWater, IsWaterPositionTestsTheColumnAtTheWaterPlane)
 	EXPECT_FLOAT_EQ(waterHeight, DynWater::planeWorldZ());
 	EXPECT_FLOAT_EQ(waterHeight, 0.25f);
 
-	// Shallow query z does not change the per-column answer.
+	// Shallow query z (below the plane) does not change the per-column answer.
 	pos.LocalPosition.Estimation = NLMISC::CVector(2.6f, 2.6f, 0.1f);
 	EXPECT_TRUE(retriever.isWaterPosition(pos, waterHeight));
 
@@ -573,6 +573,23 @@ TEST(DynworldWater, IsWaterPositionTestsTheColumnAtTheWaterPlane)
 
 	// Column with no water sample (dry air above a deep surface): false.
 	pos.LocalPosition.Estimation = NLMISC::CVector(4.6f, 2.6f, -5.f);
+	EXPECT_FALSE(retriever.isWaterPosition(pos, waterHeight));
+
+	// A flooded column IS water for a body within the water-entry drop above
+	// the plane (stepping/jumping off a bank into the water).
+	pos.LocalPosition.Estimation = NLMISC::CVector(2.6f, 2.6f, DynWater::planeWorldZ());
+	EXPECT_TRUE(retriever.isWaterPosition(pos, waterHeight));
+	pos.LocalPosition.Estimation = NLMISC::CVector(2.6f, 2.6f,
+		DynWater::planeWorldZ() + DynWater::surfaceEntryDropWorldZ());
+	EXPECT_TRUE(retriever.isWaterPosition(pos, waterHeight));
+
+	// ... but NOT for a body standing well above it (the rim of a cliff, an
+	// overhang, a bridge): answering "water" there snapped the body down onto
+	// the surface and trapped it in the hole.
+	pos.LocalPosition.Estimation = NLMISC::CVector(2.6f, 2.6f,
+		DynWater::planeWorldZ() + DynWater::surfaceEntryDropWorldZ() + 0.01f);
+	EXPECT_FALSE(retriever.isWaterPosition(pos, waterHeight));
+	pos.LocalPosition.Estimation = NLMISC::CVector(2.6f, 2.6f, 5.f);
 	EXPECT_FALSE(retriever.isWaterPosition(pos, waterHeight));
 }
 

@@ -233,6 +233,42 @@ namespace {
 		}
 	};
 
+	// the same bank raised well above the water-entry drop: columns west of
+	// BankX are filled up to voxel HighTopZ (top face at 3.75 m, i.e. 3.5 m
+	// above the plane). A rim that high over a water-filled hole is a cliff,
+	// not a bank entry.
+	struct CHighBankMap : public CTestMap
+	{
+		static const sint32 BankX = 16;
+		static const sint32 HighTopZ = 7;
+
+		CHighBankMap()
+		{
+			for (sint32 x = 0; x < BankX; ++x)
+				for (sint32 y = 0; y < ChunkSide; ++y)
+					for (sint32 z = GroundTopZ + 1; z <= HighTopZ; ++z)
+						map.setVoxelAt(TVoxelPos(x, y, z), fullSolid());
+
+			for (sint32 x = BankX; x < ChunkSide; ++x)
+				for (sint32 y = 0; y < ChunkSide; ++y)
+				{
+					for (sint32 z = 0; z <= GroundTopZ; ++z)
+						map.setVoxelAt(TVoxelPos(x, y, z), Voxel());
+					map.setVoxelAt(TVoxelPos(x, y, -16), fullSolid());
+					for (sint32 z = -15; z <= 0; ++z)
+						map.setVoxelAt(TVoxelPos(x, y, z), dynWaterVoxel());
+				}
+		}
+
+		// standing on the high rim (stand z of a column topped at HighTopZ)
+		static NLPACS::UGlobalPosition rimPosAt(float x, float y)
+		{
+			NLPACS::UGlobalPosition pos = posAt(x, y);
+			pos.LocalPosition.Estimation.z = (float(HighTopZ) + 0.5f) * VoxelWorld;
+			return pos;
+		}
+	};
+
 	// a bump/step: for columns x >= StepX the mass is filled up to
 	// voxel z = GroundTopZ + ExtraVoxels (ExtraVoxels = 1 -> 1-voxel step,
 	// 2 -> a one-metre face)
@@ -537,6 +573,33 @@ TEST(DynworldMoveCollisionTest, WalkingIntoWaterFromABankIsAllowed)
 
 	EXPECT_EQ(&cst.CollisionDescs, descs);
 	ASSERT_TRUE(descs->empty());
+}
+
+TEST(DynworldMoveCollisionTest, WalkingIntoWaterFromATallRimIsRefused)
+{
+	CHighBankMap testMap;
+
+	// A rim several metres above the plane is a cliff, not a bank entry: the
+	// unbounded water allowance answered "water" for the flooded destination
+	// column regardless of the body height, so approaching a water-filled
+	// hole snapped the body off the rim into the hole (doMove z snap) and
+	// trapped it there (no climbable ground in a water column). Beyond the
+	// water-entry drop the move must measure as the cliff it is: blocked at
+	// once, the body never leaves the rim.
+	NLPACS::CCollisionSurfaceTemp cst;
+	const NLPACS::TCollisionSurfaceDescVector *descs = testMap.retriever.testCylinderMove(
+		CHighBankMap::rimPosAt(6.f, 4.f),
+		NLMISC::CVector(2.f, 0.f, 0.f),
+		0.4f,
+		cst);
+
+	EXPECT_EQ(&cst.CollisionDescs, descs);
+	ASSERT_EQ(1, descs->size());
+	const NLPACS::CCollisionSurfaceDesc &desc = firstDesc(cst);
+
+	EXPECT_NEAR(0.0, desc.ContactTime, 1e-5);
+	EXPECT_NEAR(-1.0, desc.ContactNormal.x, 1e-5);
+	EXPECT_NEAR(0.0, desc.ContactNormal.y, 1e-5);
 }
 
 TEST(DynworldMoveCollisionTest, WaterPlaneHeightIsReturnedInTheSectorLocalFrame)

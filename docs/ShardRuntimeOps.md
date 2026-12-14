@@ -185,3 +185,46 @@ Strip only after the relevant validation completes, then rebuild + redeploy:
 (The SET_VOXEL chain markers were reverted without an archived patch; the deployed
 `code\build` / `pipeline\shard_dev` binaries of 2026-10-31 still contain them until
 rebuilt.)
+
+## 9. Moving / unsticking a character (teleports)
+
+Character positions are owned by **EGS**; GPMS only validates movement. The
+consequences, all confirmed live (2026-12-14, dyn shard):
+
+- The client chat command `.pos <x> <y> [<z>]` (`ryzom/client/src/commands.cpp`)
+  is **client-local only**: it moves the client entity and PACS primitive, but
+  GPMS's `movePlayer` walks the primitive from the OLD position toward the
+  target through PACS collision. Over a big jump the move is refused, the
+  primitive stays put, `diff2d > 1 m` fires `correctPos`, and the server sends
+  `TP:CORRECT` — the client is yanked back (`world_position_manager.cpp`,
+  "if the final position is more than one meter away ... correct"). The
+  GPMS speed check (`setPlayerSpeedCheck`) is NOT the cause — its condition is
+  commented out in this codebase.
+- **The working lever is an EGS console command.** Type into the
+  `egs_mainland` service console window (NeL services read commands from
+  stdin; do not click-close the window, §2):
+
+  ```
+  Position <CharName> <x>,<y>[,<z>[,<season>]]
+  ```
+
+  `ENTITY_VARIABLE(Position, ...)` in `entities_game_service/admin.cpp` —
+  coordinates in **metres** (it ×1000s them), accepts a character name, a
+  player eid, a bot name, or `home`; an `@<cell>` suffix enters a building
+  cell. It does a real server-side `tpWanted` → `ENTITY_TELEPORTATION` →
+  GPMS `teleport`, so the client follows. Known-good dev-spawn destination:
+  `Position <CharName> 20700,-34100,60` (z above terrain; one movement step
+  settles the ground snap afterwards).
+- Related EGS console commands: `respawn <eid>` ("`/a Position home`" without
+  privilege — but note it TPs to (0,0), which is not guaranteed dry in the dyn
+  world); `tpPosFlag <eid> <flag>`; `setPriv <uid> :DEV:` (uid = `nel.user`
+  UId) grants the account the CSR admin window after a relog (`/a` in game
+  chat), which includes the privileged teleport UI.
+- Account privileges live in MySQL (`D:\xampp`, §5): `nel.user.Privilege`,
+  format `:PRIV1:PRIV2:`; the client receives them from EGS at character
+  selection and gates the admin UI (`hasPrivilegeDEV` etc. in
+  `ryzom/client/src/connection.cpp`).
+
+A character stuck in terrain/water (e.g. the pre-fix water-plane rim snap,
+`docs/DynWater.md`) is therefore recovered by the EGS `Position` command — no
+client-side command and no GPMS command can do it.
