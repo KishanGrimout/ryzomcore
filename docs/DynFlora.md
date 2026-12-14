@@ -118,7 +118,13 @@ Known, left as is (stock art, cosmetic):
 
 ## 5. Re-running the audit
 
-1. Parse `sheet_id.bin` (format in §2) → `id → name`.
+1. Parse `sheet_id.bin` (format in §2) → `id → name`. **Registry gotcha
+   (2026-12-14):** use the legacy `ryzomcore-data/leveldesign/Game_elem/sheet_id.bin`
+   — it is the dyn-era registry matching both the shipped env cfg ids and
+   `plant.packed_sheets` keys (e.g. `fy_s1_baobab_a.plant` = 48,
+   `tr_s1_kelp_a.plant` = 28720). The newer `pipeline/shard/data_leveldesign`
+   regeneration (129245 names) numbers the same plants differently
+   (`fy_s1_baobab_a.plant` = 63280) and does NOT match the runtime.
 2. Parse `plant.packed_sheets` → `id → shape` (header + entry layout in §2; assert the
    stream ends exactly at EOF — 415 entries, 230159 bytes at the time of the audit).
 3. Extract ids from `environments/*.cfg`: strip `//` comments first, then match

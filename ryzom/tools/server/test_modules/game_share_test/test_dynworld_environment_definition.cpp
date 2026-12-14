@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <string>
 
 TEST(DynworldEnvironmentDefinitionTest, LoadsEnvironmentConfig)
@@ -269,4 +270,82 @@ TEST(DynworldEnvironmentDefinitionTest, FloraPlacementVarsAreParsed)
     EXPECT_TRUE(withoutVars.getWaterFloraSheetIds().empty());
 
     std::filesystem::remove(filePath);
+}
+
+// The shipped environments/*.cfg carry the P4/P7 flora data (legacy-density
+// weights, per-biome scale ranges, onwater rooting, widened lists —
+// docs/DYNWORLD_FLORA_PARAMS_PLAN.md). Parse each one and pin the invariants:
+// every entry resolves to a non-zero id with a positive weight.
+TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsParseWithFloraData)
+{
+    // direct-exe convention (docs/TestEnvironmentNotes.md): cwd is
+    // build/bin/Release, three levels under the repo root -- but accept any
+    // cwd by probing the usual relative locations.
+    std::string envDir;
+    for (const std::string& candidate : {
+             "../../../ryzom/common/data_leveldesign/dynworld/environments",
+             "ryzom/common/data_leveldesign/dynworld/environments",
+             "../ryzom/common/data_leveldesign/dynworld/environments",
+         })
+    {
+        if (std::filesystem::exists(candidate + "/desert.cfg"))
+        {
+            envDir = candidate;
+            break;
+        }
+    }
+    ASSERT_FALSE(envDir.empty()) << "shipped environments dir not found from cwd";
+
+    const std::map<std::string, std::pair<size_t, size_t>> bigSmall = {
+        { "desert.cfg", { 22, 0 } },
+        { "forest.cfg", { 11, 7 } },
+        { "jungle.cfg", { 9, 4 } },
+        { "lakes.cfg", { 14, 3 } },
+        { "prime_roots.cfg", { 26, 0 } },
+    };
+    for (const auto& [cfg, counts] : bigSmall)
+    {
+        CEnvironmentDefinition env;
+        env.initialize((envDir + "/" + cfg).c_str());
+        EXPECT_NE(env.getName(), nullptr) << cfg;
+        EXPECT_EQ(env.getBigFloraSheetIds().size(), counts.first) << cfg;
+        EXPECT_EQ(env.getSmallFloraSheetIds().size(), counts.second) << cfg;
+        for (const CFloraEntry& entry : env.getBigFlora())
+        {
+            EXPECT_NE(entry.SheetId, 0u) << cfg << ": unresolved BigFlora entry";
+            EXPECT_GE(entry.Weight, 1.f) << cfg << ": weight below 1";
+        }
+        for (const CFloraEntry& entry : env.getSmallFlora())
+        {
+            EXPECT_NE(entry.SheetId, 0u) << cfg << ": unresolved SmallFlora entry";
+            EXPECT_GE(entry.Weight, 1.f) << cfg << ": weight below 1";
+        }
+    }
+
+    // lakes: widened WaterFlora with the legacy Put_On_Water floaters.
+    CEnvironmentDefinition lakes;
+    lakes.initialize((envDir + "/lakes.cfg").c_str());
+    EXPECT_EQ(lakes.getWaterFloraSheetIds().size(), 15u);
+    size_t surfaceCount = 0;
+    for (const CFloraEntry& entry : lakes.getWaterFlora())
+    {
+        EXPECT_NE(entry.SheetId, 0u);
+        if (entry.OnWaterSurface)
+            ++surfaceCount;
+    }
+    EXPECT_EQ(surfaceCount, 5u); // kelp a/b, champiflot, sailtree, wigweed
+    const CFloraEntry* kelp = lakes.findFloraEntry(28720u);
+    ASSERT_NE(kelp, nullptr);
+    EXPECT_TRUE(kelp->OnWaterSurface);
+    const CFloraEntry* trumpet = lakes.findFloraEntry(46896u);
+    ASSERT_NE(trumpet, nullptr);
+    EXPECT_FALSE(trumpet->OnWaterSurface);
+
+    // per-biome legacy scale ranges
+    EXPECT_FLOAT_EQ(lakes.getFloraScaleMin(), 0.5f);
+    EXPECT_FLOAT_EQ(lakes.getFloraScaleMax(), 3.6f);
+    CEnvironmentDefinition forest;
+    forest.initialize((envDir + "/forest.cfg").c_str());
+    EXPECT_FLOAT_EQ(forest.getFloraScaleMin(), 0.25f);
+    EXPECT_FLOAT_EQ(forest.getFloraScaleMax(), 2.5f);
 }

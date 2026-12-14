@@ -82,7 +82,10 @@ public:
 	// Bumped whenever the generated chunk content changes so stale caches are
 	// discarded: 2 = underwater flora rule, 3 = flora sheet-id audit (ids that
 	// could not resolve removed, prime-roots flora list parsed).
-	static const uint8 s_ChunkSaveVersion = 3;
+	// 4: P4/P7 flora data pass (docs/DYNWORLD_FLORA_PARAMS_PLAN.md) — the
+	// legacy-density weights, per-biome scale ranges, onwater rooting and
+	// widened lists change every planted voxel, so cached chunks regenerate.
+	static const uint8 s_ChunkSaveVersion = 4;
 
 	CMapCacheManagerImpl(const char* dbPath)
 		: m_db(dbPath)

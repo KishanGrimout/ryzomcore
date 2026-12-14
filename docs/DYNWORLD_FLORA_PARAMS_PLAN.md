@@ -284,6 +284,15 @@
 - **P4 — Authoring pass** (optional, data-only): fill real weights/scales per
   biome from the audit; each cfg edit regenerates affected chunks (cache-trash
   line `Trashed data for chunk %u` is the expected signature).
+  **DONE 2026-12-14** (`pipeline/client_dev/flora_widening/generate_cfg_edits.py`):
+  every desert/forest/jungle/lakes flora entry carries `w=` derived from the
+  max numeric source density across its ecosystem's forms (FX forms excluded,
+  legacy default `Normal` = 0.1 when a plant appears in no numeric form —
+  `floradensity.typ` truth: VeryDense 0.6 / Dense 0.3 / Normal 0.1 / Rare
+  0.05 / VeryRare 0.01 / FX 0.0001, weight = density x1024 floored at 1);
+  per-biome `FloraScaleMin/Max` from the forms' Scale_Min/Scale_Max (desert
+  0.5–1.5, forest 0.25–2.5, jungle 0.5–1.5, lakes 0.5–3.6). `s_ChunkSaveVersion`
+  bumped 3→4. prime_roots untouched (no source forms).
 - **P5 — Micro-life ambient FX** (client, dynworld-owned, D6): env cfg
   `MicroLife` list + threshold per biome; a `CDynMicroLifeManager` following
   the microveg sector-block lifecycle, feeding the stock `CTimedFXManager`
@@ -306,6 +315,22 @@
   engine (`Sheet Id … unknown` warnings must stay absent, chunks regenerate
   once with the richer lists). Independent of P1/P2 — can start anytime; the
   audit tooling of P3 reuses its scripts.
+  **DONE 2026-12-14** (`pipeline/client_dev/flora_widening/harvest_flora_proposal.py`,
+  review table in `proposal.md` next to it): 147 source forms → 19 new
+  plantable survivors + 98 FX micro-life candidates (P5) + the rest unresolved
+  (no shape/plant sheet). Shipped after user review: forest +2 bamboos
+  (`Ju_S1_bamboo` w=51, `Ju_S3_bamboo` w=10, cross-listed from
+  `fo_type_02_f.flora`), lakes +9 (`tr_s3_aquabole_a`, `tr_s3_nenufly_b`,
+  4x `tr_s3_trumpet_*` in WaterFlora; 3x `tr_s3_flower_*` in SmallFlora; all
+  w=1). Legacy `Put_On_Water=true` forms → `onwater=surface` on the 5 lakes
+  floaters (kelp a/b, champiflot, sailtree, wigweed); all other water species
+  root on the bed. Desert: the 6 burned trees were NOT planted — they stay in
+  the dormant `BurnedFlora` desert.cfg list for a future burned-zone
+  generation (with burned ground). Jungle: nothing to add (everything already
+  shipped). Registry gotcha: the id mapping MUST use the legacy
+  `ryzomcore-data/leveldesign/Game_elem/sheet_id.bin` (fy_s1_baobab_a = 48);
+  the newer `pipeline/shard/data_leveldesign` regeneration uses a different
+  numbering that does NOT match the shipped cfg ids.
 
 ## 3. Acceptance criteria
 
