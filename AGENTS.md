@@ -81,6 +81,7 @@ Plan/handoff docs:
 | `docs/DYNMINIMAP_UI_INTEGRATION_PLAN.md` | dyn minimap into the stock MAP window — sibling overlay + DB-node session gating, `dynmap_*` button dispatchers with stock fallback, dynworld-owned user landmarks (**closed 2026-12-10**; knowledge in `docs/DynMinimap.md`; fog-of-war border deferred to issue #24) |
 | `docs/DYNWORLD_WATER_PLAN.md` | water voxels at/below the water level + a separate stock `CWaterShape` surface (step 1 world ocean, step 2 generated water-surface mesh; decisions D1–D6, phases P0–P6, acceptance criteria) |
 | `docs/DYNWORLD_UNDERWATER_FLORA_PLAN.md` | no big flora under the water plane, `WaterFlora` environments excepted (decisions D1–D6, phases P0–P4, acceptance criteria; **closed 2026-12-13**; knowledge in `docs/DynWater.md`, asset audit in `docs/DynFlora.md`) |
+| `docs/DYNWORLD_FLORA_PARAMS_PLAN.md` | data-driven flora placement from the legacy `.flora` sheet semantics — weighted species pick, per-biome density, client-side scale/rotation (issue #9), micro-life ambient FX, optional size-aware placement, water-flora surface/bed mode + depth gate on the shared water level, flora list widening from `.flora` plant references (decisions D1–D9, phases P0–P7, acceptance criteria) |
 
 Deployment-local (stay where they are, linked from here):
 
