@@ -396,6 +396,9 @@
   - `MicroLife` entries should get the same `onwater=no|surface|bed`
     parameter (default `no`): the micro-life FX set includes underwater
     fishes and serpents swimming at the surface. **NOT yet implemented.**
+  - The per-species footprint radius should also be used to prevent placing
+    plants too close to each other (spacing/overlap check between
+    candidates, in addition to the slope check). **NOT yet implemented.**
 - **P7 — Flora list widening** (data only, D9): harvest the `.flora` plants
   per ecosystem, resolve them through the audit chain, propose the survivors
   per biome with source-`Density`-derived weights, review and ship the
