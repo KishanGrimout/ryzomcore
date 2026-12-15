@@ -336,7 +336,7 @@ TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsParseWithFloraData
         if (entry.OnWaterSurface)
             ++surfaceCount;
     }
-    EXPECT_EQ(surfaceCount, 5u); // kelp a/b, champiflot, sailtree, wigweed
+    EXPECT_EQ(surfaceCount, 4u); // kelp a/b, champiflot, sailtree (wigweed is bed-rooted)
     const CFloraEntry* kelp = lakes.findFloraEntry(28720u);
     ASSERT_NE(kelp, nullptr);
     EXPECT_TRUE(kelp->OnWaterSurface);

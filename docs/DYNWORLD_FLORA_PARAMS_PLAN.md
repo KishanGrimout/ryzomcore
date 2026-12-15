@@ -388,6 +388,14 @@
   - Tree generation looks slower than before; 4 ring samples may be enough
     instead of 8 (or sample count should scale with footprint size).
     **NOT yet implemented.**
+  - `WaterFlora` should be merged into the unified flora lists (no separate
+    `WaterFlora` list), and **all** flora entries should carry a tri-state
+    `onwater=no|surface|bed` attribute with default `no` (currently only
+    `surface|bed` exists and is meaningful only on the separate
+    `WaterFlora` list). **NOT yet implemented.**
+  - `MicroLife` entries should get the same `onwater=no|surface|bed`
+    parameter (default `no`): the micro-life FX set includes underwater
+    fishes and serpents swimming at the surface. **NOT yet implemented.**
 - **P7 — Flora list widening** (data only, D9): harvest the `.flora` plants
   per ecosystem, resolve them through the audit chain, propose the survivors
   per biome with source-`Density`-derived weights, review and ship the
@@ -402,9 +410,9 @@
   (`Ju_S1_bamboo` w=51, `Ju_S3_bamboo` w=10, cross-listed from
   `fo_type_02_f.flora`), lakes +9 (`tr_s3_aquabole_a`, `tr_s3_nenufly_b`,
   4x `tr_s3_trumpet_*` in WaterFlora; 3x `tr_s3_flower_*` in SmallFlora; all
-  w=1). Legacy `Put_On_Water=true` forms → `onwater=surface` on the 5 lakes
-  floaters (kelp a/b, champiflot, sailtree, wigweed); all other water species
-  root on the bed. Desert: the 6 burned trees were NOT planted — they stay in
+  w=1). Legacy `Put_On_Water=true` forms → `onwater=surface` on 4 lakes
+  floaters (kelp a/b, champiflot, sailtree); all other water species root on
+  the bed (wigweed was changed from surface to bed on 2026-12-15). Desert: the 6 burned trees were NOT planted — they stay in
   the dormant `BurnedFlora` desert.cfg list for a future burned-zone
   generation (with burned ground). Jungle: nothing to add (everything already
   shipped). Registry gotcha: the id mapping MUST use the legacy
