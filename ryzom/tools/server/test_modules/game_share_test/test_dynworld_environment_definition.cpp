@@ -314,11 +314,13 @@ TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsParseWithFloraData
         {
             EXPECT_NE(entry.SheetId, 0u) << cfg << ": unresolved BigFlora entry";
             EXPECT_GE(entry.Weight, 1.f) << cfg << ": weight below 1";
+            EXPECT_GT(entry.FootprintRadius, 0.f) << cfg << ": BigFlora without footprint";
         }
         for (const CFloraEntry& entry : env.getSmallFlora())
         {
             EXPECT_NE(entry.SheetId, 0u) << cfg << ": unresolved SmallFlora entry";
             EXPECT_GE(entry.Weight, 1.f) << cfg << ": weight below 1";
+            EXPECT_GT(entry.FootprintRadius, 0.f) << cfg << ": SmallFlora without footprint";
         }
     }
 
@@ -330,6 +332,7 @@ TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsParseWithFloraData
     for (const CFloraEntry& entry : lakes.getWaterFlora())
     {
         EXPECT_NE(entry.SheetId, 0u);
+        EXPECT_GT(entry.FootprintRadius, 0.f) << "WaterFlora without footprint";
         if (entry.OnWaterSurface)
             ++surfaceCount;
     }
@@ -371,13 +374,29 @@ TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsParseWithFloraData
     EXPECT_FLOAT_EQ(bareEntry->ScaleMin, 0.f);
     EXPECT_FLOAT_EQ(bareEntry->ScaleMax, 0.f);
 
+    // P6/D7: per-species footprint radius in voxels, calibrated from the
+    // legacy .plant forms' 3D.Bounding Radius (2 voxels per metre). Pin a few
+    // representative values across biomes/lists: desert baobab 6.5 m -> 13,
+    // forest birch 2 m -> 4, lakes sailtree 3.5 m -> 7, kelp 1.7 m -> 3.4.
+    const CFloraEntry* baobab = nullptr;
+    {
+        CEnvironmentDefinition desert;
+        desert.initialize((envDir + "/desert.cfg").c_str());
+        baobab = desert.findFloraEntry(48u);
+        ASSERT_NE(baobab, nullptr);
+        EXPECT_FLOAT_EQ(baobab->FootprintRadius, 13.f);
+    }
+    EXPECT_FLOAT_EQ(birch->FootprintRadius, 4.f);
+    EXPECT_FLOAT_EQ(sailtree->FootprintRadius, 7.f);
+    EXPECT_FLOAT_EQ(kelp->FootprintRadius, 3.4f);
+
     // P5/D6: per-biome micro-life ambient FX lists (legacy FX-density
     // plants, all with a verified non-empty season FX in
     // plant.packed_sheets; fx_ju-ghosta/ghostb dropped there). Weights are
     // the stock default 1 (no MicroLifeWeight in the legacy forms).
     const std::map<std::string, size_t> microLifeCounts = {
         { "desert.cfg", 20 },
-        { "forest.cfg", 38 },
+        { "forest.cfg", 32 }, // curated: geyser + goo sub-biome FX excluded (commented out)
         { "jungle.cfg", 27 },
         { "lakes.cfg", 11 },
         { "prime_roots.cfg", 0 },
@@ -498,4 +517,59 @@ TEST(DynworldEnvironmentDefinitionTest, FloraScaleAttrsAreParsed)
     ASSERT_NE(bare, nullptr);
     EXPECT_FLOAT_EQ(bare->ScaleMin, 0.f);
     EXPECT_FLOAT_EQ(bare->ScaleMax, 0.f);
+}
+
+// footprint= on a flora entry carries the per-species slope/footprint check
+// radius in voxels (D7/P6); a bare id keeps 0 = no footprint check, and an
+// invalid value refuses the entry like any other malformed attribute.
+TEST(DynworldEnvironmentDefinitionTest, FloraFootprintAttrsAreParsed)
+{
+    const auto fileName = std::string("ryzom_environment_footprint_")
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        + ".cfg";
+    const auto filePath = std::filesystem::temp_directory_path() / fileName;
+    std::ofstream configFile(filePath);
+    ASSERT_TRUE(configFile.is_open());
+    configFile << "Name = \"Footprint Environment\";\n"
+        << "Id = 12;\n"
+        << "DefaultSoil = \"Sand\";\n"
+        << "Seed = 1;\n"
+        << "WaterLevel = 0;\n"
+        << "BigFlora = { \"707 footprint=12.5\", \"808\", \"909 footprint=0\" };\n"
+        << "SmallFlora = { 202 };\n";
+    configFile.close();
+
+    CEnvironmentDefinition environment;
+    environment.initialize(filePath.string().c_str());
+    std::filesystem::remove(filePath);
+
+    const CFloraEntry* sized = environment.findFloraEntry(707u);
+    ASSERT_NE(sized, nullptr);
+    EXPECT_FLOAT_EQ(sized->FootprintRadius, 12.5f);
+    const CFloraEntry* bare = environment.findFloraEntry(808u);
+    ASSERT_NE(bare, nullptr);
+    EXPECT_FLOAT_EQ(bare->FootprintRadius, 0.f);
+    const CFloraEntry* zero = environment.findFloraEntry(909u);
+    ASSERT_NE(zero, nullptr);
+    EXPECT_FLOAT_EQ(zero->FootprintRadius, 0.f);
+
+    // Negative / non-numeric footprint values are malformed: the whole entry
+    // is skipped, not planted with the check silently disabled.
+    std::ofstream badFile(filePath);
+    ASSERT_TRUE(badFile.is_open());
+    badFile << "Name = \"Footprint Environment\";\n"
+        << "Id = 12;\n"
+        << "DefaultSoil = \"Sand\";\n"
+        << "Seed = 1;\n"
+        << "WaterLevel = 0;\n"
+        << "BigFlora = { \"707 footprint=-2\", \"808 footprint=abc\", \"909 footprint=3\" };\n"
+        << "SmallFlora = { };\n";
+    badFile.close();
+    CEnvironmentDefinition badEnvironment;
+    badEnvironment.initialize(filePath.string().c_str());
+    std::filesystem::remove(filePath);
+    ASSERT_EQ(badEnvironment.getBigFloraSheetIds().size(), 1u);
+    EXPECT_EQ(badEnvironment.getBigFloraSheetIds()[0], 909u);
+    ASSERT_NE(badEnvironment.findFloraEntry(909u), nullptr);
+    EXPECT_FLOAT_EQ(badEnvironment.findFloraEntry(909u)->FootprintRadius, 3.f);
 }

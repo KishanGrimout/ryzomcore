@@ -38,6 +38,12 @@
  *    roots the instance at the shared water plane (legacy `Put_On_Water`,
  *    export.cpp clamp), `bed` keeps the lakebed rooting. Default = the
  *    biome-level `WaterFloraPutOnWater` var.
+ *  - `footprint=<radius>`: footprint radius in voxels (2 voxels per metre),
+ *    calibrated offline from the legacy `.plant` form's `3D.Bounding Radius`.
+ *    When > 0, mapgen checks 8 ground samples on the footprint ring against
+ *    the candidate column's soft-floor height and rejects the column when a
+ *    sample differs by more than the legacy 0.8 m slope tolerance (or has no
+ *    ground). 0 = no footprint check (pre-P6 behavior).
  */
 class CFloraEntry
 {
@@ -50,6 +56,9 @@ public:
 	/// then falls back to the biome FloraScaleMin/Max.
 	float ScaleMin = 0.f;
 	float ScaleMax = 0.f;
+	/// Per-species footprint / slope-check radius in voxels (D7/P6).
+	/// 0 = disabled: the candidate is placed without any footprint check.
+	float FootprintRadius = 0.f;
 };
 
 class CEnvironmentDefinition

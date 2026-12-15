@@ -292,7 +292,11 @@
   0.05 / VeryRare 0.01 / FX 0.0001, weight = density x1024 floored at 1);
   per-biome `FloraScaleMin/Max` from the forms' Scale_Min/Scale_Max (desert
   0.5–1.5, forest 0.25–2.5, jungle 0.5–1.5, lakes 0.5–3.6). `s_ChunkSaveVersion`
-  bumped 3→4. prime_roots untouched (no source forms).
+  bumped 3→4. prime_roots untouched (no source forms). Follow-up 2026-12-15:
+  `pickFloraEntry`'s weighted roll capped at `PseudoRandom::next()`'s 15-bit
+  range, so forest/jungle always picked their first entry; fixed by mapping
+  the single draw across `totalWeight`, cache version bumped 4→5
+  (`docs/DynFlora.md` §9; test `GenerateTreesWeightedPickSpansLargeWeights`).
 - **P4b — Per-species scale override** (data + client): the P4 per-biome
   envelope was an artifact of aggregating every form of the biome; legacy
   `Scale_Min/Scale_Max` is **per `.flora` form**, and only a few big-tree
@@ -330,7 +334,9 @@
   `pipeline/client_dev/flora_widening/harvest_microlife.py` (verifies each id
   against `plant.packed_sheets` and drops the two sheets with empty season
   FX): desert 20, forest 38, jungle 27, lakes 11 (prime_roots: none, no
-  source forms), all `w=1` (stock default). Cfg gotcha: `MicroLife` entries
+  source forms), all `w=1` (stock default). Follow-up 2026-12-15: forest
+  list curated to 32 active entries (geyser + goo sub-biome forms excluded;
+  commented out in the cfg). Cfg gotcha: `MicroLife` entries
   carry attributes so every entry must be QUOTED — a bare-id list with `w=`
   attributes is a hard cfg parse error killing the whole file (NeL list
   typing rule, `docs/DynFlora.md` §1). Parse pinned by
@@ -344,6 +350,21 @@
   candidate column. Radius 0 (default) = current behavior. Any change to
   shipped placement output here regenerates cached chunks (expected
   signature: `Trashed data for chunk %u`).
+  **DONE 2026-12-15** (knowledge in `docs/DynFlora.md` §10):
+  `pipeline/client_dev/flora_widening/harvest_plant_footprints.py` wrote
+  `footprint=` on every shipped Big/Small/Water-flora entry (desert 22
+  `0.8..22` voxels, forest 18 `1.6..20`, jungle 13 `1.6..30`, lakes 32
+  `1..44`, prime_roots 26 `0.8..30`; all resolved, no fallback). Mapgen
+  `isFloraFootprintValid` samples 8 ring points bilinearly in
+  `m_softFloorZMap` at `FootprintRadius`, rejecting differences above the
+  legacy 0.8 m = 1.6 voxel tolerance or missing (non-finite) ground;
+  out-of-border corners use `computeSoftFloorZFromNoise` (same terrain
+  formula as `cacheTerrainLevel`) instead of rejecting/clamping. Radius 0
+  keeps pre-P6 behavior and RNG draws are unchanged. `s_ChunkSaveVersion`
+  bumped 5→6. Tests: `FloraFootprintCheckHonorsSlopeToleranceAndMissingGround`,
+  `GenerateTreesRejectsSlopedFootprints`, `FloraFootprintAttrsAreParsed`,
+  shipped cfg pins; affected dynworld tests green (water 14, env-definition
+  10, mapgen/cache/sector/collision/voxel suites green).
 - **P7 — Flora list widening** (data only, D9): harvest the `.flora` plants
   per ecosystem, resolve them through the audit chain, propose the survivors
   per biome with source-`Density`-derived weights, review and ship the

@@ -113,6 +113,16 @@ class CMapGen
 	float cacheTerrainLevel(CBlockMakeData& data, const NLMISC::CVectorI& position, sint& stone_surface_max_z);
 	float getSoilAmount(const NLMISC::CVectorI& p, const CMapgenParams* params);
 	Voxel::BiomeType getBiome(sint x, sint y);
+	/// Soft-floor height of a column computed from the terrain noise (same
+	/// formula as cacheTerrainLevel), used for footprint samples outside the
+	/// cached extended work map.
+	float computeSoftFloorZFromNoise(sint globalX, sint globalY);
+	/// Footprint / slope-aware placement check (D7/P6): samples 8 points on a
+	/// circle of radius `footprintRadius` voxels around the candidate column
+	/// in the soft-floor map and rejects when any sample differs from the
+	/// candidate height by more than the legacy export.cpp 0.8 m tolerance or
+	/// has no ground. Radius <= 0 disables the check.
+	bool isFloraFootprintValid(const CBlockMakeData& data, uint mapWidth, sint posX, sint posY, float footprintRadius);
 	int generateGround(CBlockMakeData& data);
 	void generateTrees(CBlockMakeData& data);
 	void generateCaves(CBlockMakeData& data, sint max_stone_y);

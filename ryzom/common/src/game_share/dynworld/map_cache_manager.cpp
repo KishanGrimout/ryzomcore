@@ -85,7 +85,13 @@ public:
 	// 4: P4/P7 flora data pass (docs/DYNWORLD_FLORA_PARAMS_PLAN.md) — the
 	// legacy-density weights, per-biome scale ranges, onwater rooting and
 	// widened lists change every planted voxel, so cached chunks regenerate.
-	static const uint8 s_ChunkSaveVersion = 4;
+	// 5: weighted-pick roll fix — weighted cfgs (forest, jungle) were capped
+	// to their first species by the 15-bit modulo roll, so cached chunks
+	// carry only that species and must regenerate.
+	// 6: P6 footprint/slope-aware placement (per-species footprint= attrs in
+	// the shipped env cfgs) rejects candidates on steep/void ground, changing
+	// the planted Voxel::Object cells.
+	static const uint8 s_ChunkSaveVersion = 6;
 
 	CMapCacheManagerImpl(const char* dbPath)
 		: m_db(dbPath)

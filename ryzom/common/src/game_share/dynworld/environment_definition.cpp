@@ -18,6 +18,8 @@
 
 #include "nel/misc/common.h"
 
+#include <cmath>
+
 using namespace NLMISC;
 
 namespace
@@ -51,6 +53,15 @@ bool parseFloraAttribute(const std::string& key, const std::string& value, CFlor
 				entry.ScaleMin = scale;
 			else
 				entry.ScaleMax = scale;
+			return true;
+		}
+	}
+	else if (key == "footprint")
+	{
+		float radius;
+		if (NLMISC::fromString(value, radius) && std::isfinite(radius) && radius >= 0.f)
+		{
+			entry.FootprintRadius = radius;
 			return true;
 		}
 	}

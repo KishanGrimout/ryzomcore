@@ -26,10 +26,13 @@
    - big flora → `getBigFloraSheetIds()`, or `getWaterFloraSheetIds()` on a flooded
      column (`isFloodedColumn`, see `docs/DynWater.md`);
    - small flora → `getSmallFloraSheetIds()`, always skipped on flooded columns.
-   - The species pick is uniform over the list and does not check whether the id can be
-     resolved, so an unresolvable id leaves an **empty spot** (it does not fall back to a
-     sibling id). Removing a broken id therefore turns previously empty spots into plants
-     of a working species.
+   - The species pick honors the per-entry `w=` weight (uniform `range()` when all
+     weights are equal, weighted roll otherwise; see §9) and does not check whether the
+     id can be resolved, so an unresolvable id leaves an **empty spot** (it does not
+     fall back to a sibling id). Removing a broken id therefore turns previously empty
+     spots into plants of a working species.
+   - The picked entry's `footprint=` radius (see §10) then gates the candidate on
+     the surrounding soft-floor height; radius 0 skips the check.
 3. Client `CDynInstanceGroupUser::init` (`ryzom/client/src/dynworld/dyn_instance_group_user.cpp`)
    turns every `Object` voxel into an instance:
    `CSheetId(id)` → `SheetMngr.get()` must be a `CEntitySheet::PLANT` →
@@ -206,10 +209,11 @@ micro-life:
   layout: `[key id][type][id][shape str][2 floats][4 x CSeasonFXSheet]`;
   CSeasonFXSheet = FXName str + Mode u32 + 7 floats + 8 floats + 2 bools +
   AngleMin/Max + 2 bools + 2 CVector + 3 bools + ZOffset). desert 20,
-  forest 38, jungle 27 (fx_ju-ghosta/ghostb dropped: sheet has empty season
-  FX), lakes 11; prime_roots none (no legacy flora forms). All `w=1`: the
-  legacy `MicroLifeWeight` is unset for these forms and the stock manager
-  defaults to 1.
+  forest 32 (curated 2026-12-15: 3 geysers + 3 goo sub-biome forms
+  excluded in the cfg), jungle 27 (fx_ju-ghosta/ghostb dropped: sheet has
+  empty season FX), lakes 11; prime_roots none (no legacy flora forms). All
+  `w=1`: the legacy `MicroLifeWeight` is unset for these forms and the stock
+  manager defaults to 1.
 - **Debug**: `dyn_microlife` dumps every environment's threshold and
   MicroLife list.
 
@@ -245,3 +249,76 @@ from a handful of big-tree forms only.
   11312 → 0.5/2.5, sailtree 33328 → 2/3.6 + `OnWaterSurface`, kelp 28720 →
   0.5/1.2, micro-life entries stay 0/0) and `FloraScaleAttrsAreParsed`
   (`smin=/smax=` parsing, bare-id fallback).
+
+## 9. Weighted species pick — 15-bit roll cap (2026-12-15)
+
+Symptom: forest showed only the **first** plant of each list
+(`fo_s1_arbragrelot.plant` BigFlora, `FO_S2_birch.plant` SmallFlora); jungle
+showed only its first bamboo. Desert and lakes were unaffected because all
+their weights are 1 (the uniform path).
+
+Root cause: `pickFloraEntry` (`mapgen.cpp`) scaled each weight by 1024
+(`uint64(Weight * 1024 + 0.5)`, floor 1) and rolled
+`uint64(rand.next()) % totalWeight`. `PseudoRandom::next()` only returns
+`0..32767` (15 bits; `range()` asserts above ~3276), so the modulo result could
+never exceed 32767. The shipped forest weights `w=102..461` scale to a total of
+~1.4M, i.e. every possible roll landed inside the first entry's ~104k bucket
+and no later species could ever be selected. The forest/jungle cfgs are the
+only non-uniform lists, so they were the only biomes hit.
+
+Fix: keep the one-draw invariant (and the exact legacy uniform path when all
+weights are equal) but map the 15-bit draw across the **whole** weight range:
+`roll = uint64(rand.next()) * totalWeight / 32768`. Resolution is
+`totalWeight / 32768` (≈0.04 raw weight units for forest), well below the
+smallest authored weight. Pinned by
+`DynworldWater.GenerateTreesWeightedPickSpansLargeWeights` (weights 102/461,
+asserts both species appear and the heavier one dominates).
+
+`CMapCacheManagerImpl::s_ChunkSaveVersion` bumped **4 → 5**: chunks cached
+before the fix baked the single-species output into their `Voxel::Object`
+cells and must be regenerated.
+
+## 10. Footprint / slope-aware placement (2026-12-15, DYNWORLD_FLORA_PARAMS_PLAN P6/D7)
+
+The legacy world editor's `CExport::isWellPlaced` (`export.cpp`) rejects a
+flora candidate whose 8 ring samples around it differ in ground height from
+the centre by more than 0.8 m (`fabs(sample.z - center.z) > 0.8f`) or whose
+ground lookup fails (`getZFromXY` returns `-100000`). Dynworld ports that rule
+to mapgen:
+
+- **Data**: every entry of the shipped `BigFlora`/`SmallFlora`/`WaterFlora`
+  lists carries `footprint=<voxels>` (optional attribute parsed by
+  `parseFloraAttribute`; `CFloraEntry::FootprintRadius`; default 0 = check
+  disabled). The value is `3D.Bounding Radius` of the legacy `.plant` form
+  (`ryzomcore/leveldesign/game_elem/plant/ecosystem/<biome>/*.plant`) in
+  metres × 2 voxels/m, rounded to 3 decimals. All shipped entries resolve
+  (no shape-AABB fallback was needed).
+- **Harvest** (`pipeline/client_dev/flora_widening/harvest_plant_footprints.py`,
+  re-runnable; cfgs carry the full values so nothing lives only in script
+  output): desert 22 entries `0.8..22` voxels; forest 18 `1.6..20`; jungle 13
+  `1.6..30`; lakes 32 (incl. 15 WaterFlora) `1..44`; prime_roots 26
+  `0.8..30`; all `missing=[]`. Lists are fully quoted (NeL list typing rule,
+  §1). Pinned examples: desert baobab 48 → 13, forest birch 11312 → 4,
+  lakes sailtree 33328 → 7, kelp 28720 → 3.4.
+- **Check** (`CMapGen::isFloraFootprintValid`, called from `generateTrees`
+  after `pickFloraEntry` for big/small/water flora): 8 ring samples (same
+  layout as `isWellPlaced`) at radius `FootprintRadius` voxels, bilinearly
+  sampled in `m_softFloorZMap`; rejects when any sample differs from the
+  centre column's soft-floor height by more than 0.8 m = **1.6 voxels**, or
+  when the centre/sample has non-finite ground. Corners outside the cached
+  extended work map (`g_AdditionnalBorder = 5`, smaller than the largest
+  footprint) are evaluated on demand with `computeSoftFloorZFromNoise`
+  (same formula as `cacheTerrainLevel`, shared `adjustSoilAmount`), so chunk
+  borders neither reject nor clamp big trees.
+- **Defaults / determinism**: radius 0 returns true before touching the maps,
+  keeping unmodified cfgs byte-identical; the check runs after the single
+  species RNG draw, so the per-attempt draw count and sequence are unchanged.
+- **Cache**: `CMapCacheManagerImpl::s_ChunkSaveVersion` bumped **5 → 6** (the
+  shipped `footprint=` attrs reject steep candidates, changing planted
+  `Voxel::Object` cells).
+- **Tests**: `DynworldWater.FloraFootprintCheckHonorsSlopeToleranceAndMissingGround`
+  (radius 0, flat pass, 1 voxel / 1.5 voxel pass, 2.5 voxel reject, NaN
+  sample/centre reject), `GenerateTreesRejectsSlopedFootprints` (flat plants,
+  checkerboard cliffs reject all big candidates), `FloraFootprintAttrsAreParsed`
+  (parse/default/invalid-entry), and the shipped-cfg pin in
+  `ShippedEnvironmentCfgsParseWithFloraData`.

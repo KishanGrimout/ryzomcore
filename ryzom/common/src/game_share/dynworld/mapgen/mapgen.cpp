@@ -48,9 +48,39 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #include <ANL/Noise/anl_noise.h>
 
+#include <cmath>
+#include <limits>
+
 #define rangelim(d, min, max) ((d) < (min) ? (min) : ((d)>(max)?(max):(d)))
 
 using namespace NLMISC;
+
+namespace
+{
+	/// Legacy world-editor slope tolerance (export.cpp isWellPlaced Z_THRESHOLD
+	/// 0.8 m, generate_primitive.cpp Z_THRESHOLD), converted to dynworld voxel
+	/// Z units: 2 voxels per metre => 1.6 voxels.
+	const float kFloraFootprintZThreshold = 0.8f * 2.f;
+	/// Same ring sample count as CExport::isWellPlaced.
+	const uint kFloraFootprintSampleCount = 8;
+
+	/// Shared by cacheTerrainLevel and computeSoftFloorZFromNoise so the
+	/// cached and on-demand soft-floor formulas cannot drift apart.
+	float adjustSoilAmount(float soil_amount, float surface_z)
+	{
+		if (soil_amount <= 0.f)
+			soil_amount = 1.f - soil_amount;
+
+		soil_amount *= 2.f;
+
+		if (surface_z < 20.f)
+		{
+			// put more soil as it becomes deeper
+			soil_amount += (20.f - surface_z) / 5.f;
+		}
+		return soil_amount;
+	}
+}
 
 float g_floorHeight = 1.f;
 uint32 g_groundDensity = Voxel::MaxDensity;
@@ -165,17 +195,7 @@ float CMapGen::cacheTerrainLevel(CBlockMakeData& data, const NLMISC::CVectorI& p
 		stone_surface_max_z = surface_z_int;
 
 	// Randomize mud amount.
-	float soil_add_amount = getSoilAmount(position, envParams) * 0.5f + 0.5f;
-	if (soil_add_amount <= 0.f)
-		soil_add_amount = 1.f - soil_add_amount;
-
-	soil_add_amount *= 2.f;
-
-	if (surface_z < 20.f)
-	{
-		// put more soil as it becomes deeper
-		soil_add_amount += (20.f - surface_z) / 5.f;
-	}
+	float soil_add_amount = adjustSoilAmount(getSoilAmount(position, envParams) * 0.5f + 0.5f, surface_z);
 
 	if (soil_add_amount > g_logMaxSoil)
 		g_logMaxSoil = soil_add_amount;
@@ -754,6 +774,87 @@ uint g_bigFloraSafeRadius = 10; // in voxels
 uint g_smallFloraSafeRadius = 3; // in voxels
 float g_densityDomainInvScale = 2.f;
 
+float CMapGen::computeSoftFloorZFromNoise(sint globalX, sint globalY)
+{
+	const Voxel::BiomeType bt = getBiome(globalX, globalY);
+	const CEnvironmentDefinition* envDef = CMaterialLibrary::instance().getEnvironmentDef(bt);
+	if (envDef == nullptr)
+		return std::numeric_limits<float>::quiet_NaN();
+	const CMapgenParams* envParams = &envDef->getMapgenParams();
+	const CVectorI position(globalX, globalY, 0);
+	const float surface_z = baseTerrainLevelFromNoise(position, envParams);
+	const float soil_add_amount = adjustSoilAmount(getSoilAmount(position, envParams) * 0.5f + 0.5f, surface_z);
+	return surface_z + soil_add_amount;
+}
+
+// Size-aware placement (docs/DYNWORLD_FLORA_PARAMS_PLAN.md D7/P6), modeled on
+// the legacy world-editor export check (CExport::isWellPlaced): 8 ground
+// samples on a circle of the species' footprint radius around the candidate
+// column. A candidate is refused if any sample drops/rises more than the legacy
+// 0.8 m slope tolerance from the candidate column or if a sample has no ground.
+bool CMapGen::isFloraFootprintValid(const CBlockMakeData& data, uint mapWidth, sint posX, sint posY, float footprintRadius)
+{
+	if (footprintRadius <= 0.f)
+		return true;
+
+	const sint border = (sint)g_AdditionnalBorder;
+	const sint width = (sint)data.m_region.getWidthInVoxels();
+	const float centreZ = data.m_softFloorZMap[(posX + border) + (posY + border) * (sint)mapWidth];
+	if (!std::isfinite(centreZ))
+		return false;
+
+	const float twoPi = 2.f * float(NLMISC::Pi);
+	for (uint i = 0; i < kFloraFootprintSampleCount; ++i)
+	{
+		const float angle = twoPi * float(i) / float(kFloraFootprintSampleCount);
+		const float sampleX = float(posX) + footprintRadius * std::cos(angle);
+		const float sampleY = float(posY) + footprintRadius * std::sin(angle);
+
+		// Bilinear sample of the column soft-floor map. Corners outside the
+		// cached extended work map (border is only 5 voxels, smaller than
+		// the largest plant footprints) are computed with the same terrain
+		// noise formula as cacheTerrainLevel instead of rejecting or clamping,
+		// so chunk borders do not exclude big trees.
+		const sint x0 = static_cast<sint>(std::floor(sampleX));
+		const sint y0 = static_cast<sint>(std::floor(sampleY));
+		const float fx = sampleX - float(x0);
+		const float fy = sampleY - float(y0);
+
+		float corner[2][2];
+		for (uint cy = 0; cy < 2; ++cy)
+		{
+			for (uint cx = 0; cx < 2; ++cx)
+			{
+				const sint lx = x0 + (sint)cx;
+				const sint ly = y0 + (sint)cy;
+				float height;
+				if (lx >= -border && lx < width + border &&
+					ly >= -border && ly < width + border)
+				{
+					height = data.m_softFloorZMap[(lx + border) + (ly + border) * (sint)mapWidth];
+				}
+				else
+				{
+					height = computeSoftFloorZFromNoise(data.m_region.getLowerX() + lx,
+						data.m_region.getLowerY() + ly);
+				}
+				if (!std::isfinite(height))
+					return false; // missing ground
+				corner[cy][cx] = height;
+			}
+		}
+
+		const float row0 = corner[0][0] + (corner[0][1] - corner[0][0]) * fx;
+		const float row1 = corner[1][0] + (corner[1][1] - corner[1][0]) * fx;
+		const float sampleZ = row0 + (row1 - row0) * fy;
+
+		if (std::fabs(sampleZ - centreZ) > kFloraFootprintZThreshold)
+			return false;
+	}
+
+	return true;
+}
+
 /**
  * Picks one flora entry from a cfg list, honoring the per-entry weights
  * (docs/DYNWORLD_FLORA_PARAMS_PLAN.md D2/D3).
@@ -763,35 +864,44 @@ float g_densityDomainInvScale = 2.f;
  * generate byte-identical chunks. The weighted path also consumes exactly one
  * PseudoRandom draw (next(), like range() does), so the RNG sequence per
  * plant attempt is unchanged either way. PseudoRandom::range asserts above
- * ~3276 so the weighted roll uses next() % totalWeight (legacy modulo
- * style); weights are scaled by 1024 with a floor of 1 so rare species
- * (0.0001) still get picked occasionally.
+ * ~3276, and next() only returns 0..32767: the single draw is therefore
+ * mapped across the whole weight range as `next() * totalWeight / 32768`
+ * instead of `next() % totalWeight`. The modulo capped the roll at 32767, so
+ * any list whose scaled total exceeded that always picked its first entry
+ * (e.g. the forest weights w=102..461 scale to 1.4M). Weights are scaled by
+ * 1024 with a floor of 1 so rare species (0.0001) still get picked.
  */
 static const CFloraEntry* pickFloraEntry(const std::vector<CFloraEntry>& entries, PseudoRandom& rand)
 {
 	if (entries.empty())
 		return nullptr;
 
+	constexpr uint64 kRollBuckets = 32768; // PseudoRandom::next() range size
+
 	bool uniform = true;
 	uint64 totalWeight = 0;
-	for (const CFloraEntry& entry : entries)
+	uint64 firstWeight = 0;
+	for (size_t i = 0; i < entries.size(); ++i)
 	{
-		const uint64 weight = std::max<uint64>(1, uint64(entry.Weight * 1024.f + 0.5f));
+		const uint64 weight = std::max<uint64>(1, uint64(entries[i].Weight * 1024.f + 0.5f));
 		totalWeight += weight;
-		if (weight != uint64(entries.front().Weight * 1024.f + 0.5f))
+		if (i == 0)
+			firstWeight = weight;
+		else if (weight != firstWeight)
 			uniform = false;
 	}
 
 	if (uniform)
 		return &entries[rand.range(0, uint32(entries.size() - 1))];
 
-	uint64 roll = uint64(rand.next()) % totalWeight;
+	const uint64 roll = (uint64(rand.next()) * totalWeight) / kRollBuckets;
+	uint64 remaining = roll;
 	for (const CFloraEntry& entry : entries)
 	{
 		const uint64 weight = std::max<uint64>(1, uint64(entry.Weight * 1024.f + 0.5f));
-		if (roll < weight)
+		if (remaining < weight)
 			return &entry;
-		roll -= weight;
+		remaining -= weight;
 	}
 	return &entries.back();
 }
@@ -867,6 +977,9 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 		if (floraEntry == nullptr)
 			continue;
 
+		if (!isFloraFootprintValid(data, mapWidth, posX, posY, floraEntry->FootprintRadius))
+			continue;
+
 		treeVoxel.setSheetId(floraEntry->SheetId);
 
 		data.m_chunk.setVoxel(posX, posY, posZ - data.m_region.getLowerZ(), treeVoxel);
@@ -902,6 +1015,9 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 
 		const CFloraEntry* floraEntry = pickFloraEntry(floraEntries, rand);
 		if (floraEntry == nullptr)
+			continue;
+
+		if (!isFloraFootprintValid(data, mapWidth, posX, posY, floraEntry->FootprintRadius))
 			continue;
 
 		treeVoxel.setSheetId(floraEntry->SheetId);

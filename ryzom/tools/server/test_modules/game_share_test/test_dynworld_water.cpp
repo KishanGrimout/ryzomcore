@@ -95,6 +95,11 @@ struct CMapGenTestAccess
 		gen.generateTrees(data);
 	}
 
+	static bool isFloraFootprintValid(CMapGen &gen, const CBlockMakeData &data, uint mapWidth, sint posX, sint posY, float footprintRadius)
+	{
+		return gen.isFloraFootprintValid(data, mapWidth, posX, posY, footprintRadius);
+	}
+
 	// Terrain surface used by the water fill (floored soft floor), without
 	// building a chunk: this is the same private noise entry point mapgen uses.
 	static float terrainLevel(CMapGen &gen, const NLMISC::CVectorI &p, const CMapgenParams *params)
@@ -216,8 +221,33 @@ namespace {
 				"WaterFlora = { \"7001 onwater=surface\", 7002 };\n"
 				"WaterFloraDepth = { 3, 10 };\n");
 
+			// Fourth environment: weights large enough that the scaled total
+			// exceeds PseudoRandom::next()'s 0..32767 range (the forest cfg
+			// pattern). The pick must still span the whole list instead of
+			// capping at the first entry.
+			const std::string heavyWeighted = writeCfg("env_heavy_weighted_flora.cfg",
+				"Name = \"Flora Test Heavy Weighted\";\n"
+				"Id = 3;\n"
+				"DefaultSoil = \"SawDust\";\n"
+				"Seed = 1;\n"
+				"WaterLevel = 0;\n"
+				"BigFlora = { \"9001 w=102\", \"9002 w=461\" };\n"
+				"SmallFlora = { };\n");
+
+			// Fifth environment: per-species footprint/slope check (D7/P6).
+			// BigFlora has a radius that stays inside the synthetic work-map
+			// border (5 voxels) for every candidate in the chunk.
+			const std::string footprint = writeCfg("env_footprint_flora.cfg",
+				"Name = \"Flora Test Footprint\";\n"
+				"Id = 4;\n"
+				"DefaultSoil = \"SawDust\";\n"
+				"Seed = 1;\n"
+				"WaterLevel = 0;\n"
+				"BigFlora = { \"9001 footprint=2\" };\n"
+				"SmallFlora = { \"8001 footprint=2\" };\n");
+
 			const std::string library = writeCfg("material_library.cfg",
-				"Environments = { \"" + withWaterFlora + "\", \"" + withoutWaterFlora + "\", \"" + weighted + "\" };\n");
+				"Environments = { \"" + withWaterFlora + "\", \"" + withoutWaterFlora + "\", \"" + weighted + "\", \"" + heavyWeighted + "\", \"" + footprint + "\" };\n");
 
 			CMaterialLibrary::instance().initialize(library.c_str());
 		}
@@ -719,6 +749,54 @@ TEST(DynworldWater, GenerateTreesRespectsWeightedSpeciesPick)
 	EXPECT_LT(rareCount, commonCount);
 }
 
+// Regression for the weighted-pick roll cap: with cfg weights scaled by 1024
+// (the shipped forest style, e.g. w=102 and w=461), totalWeight exceeds the
+// 0..32767 range of PseudoRandom::next(). A modulo roll over that range could
+// only land in the first entry's weight, so every plant was entry 0. The pick
+// must spread across the whole list proportionally to the weights.
+TEST(DynworldWater, GenerateTreesWeightedPickSpansLargeWeights)
+{
+	CMaterialLibrary& library = floraEnvironmentLibrary();
+	const CEnvironmentDefinition* envDef = library.getEnvironmentDef(3u);
+	ASSERT_NE(envDef, nullptr);
+	ASSERT_EQ(envDef->getBigFloraSheetIds().size(), 2u);
+
+	CWaterChunk wc;
+	wc.data.m_isEmpty = false;
+	wc.data.m_isFull = false;
+
+	for (sint32 x = 0; x < (sint32)Side; ++x)
+		for (sint32 y = 0; y < (sint32)Side; ++y)
+		{
+			wc.setSoilSurface(x, y, 5.f);
+			wc.setBiome(x, y, 3);
+		}
+
+	{
+		CFloraDensityOverride density(envDef, 400.f, 0.f);
+		CMapGen gen;
+		CMapGenTestAccess::generateTrees(gen, wc.data);
+	}
+
+	uint32 firstCount = 0, secondCount = 0;
+	for (sint32 x = 0; x < (sint32)Side; ++x)
+		for (sint32 y = 0; y < (sint32)Side; ++y)
+		{
+			const Voxel voxel = wc.chunk.getVoxel(x, y, wc.localZ(6));
+			if (voxel.getType() != Voxel::Object)
+				continue;
+			const uint32 sheetId = voxel.getSheetId();
+			ASSERT_TRUE(sheetId == 9001u || sheetId == 9002u) << "unexpected sheet id " << sheetId;
+			if (sheetId == 9001u)
+				++firstCount;
+			else
+				++secondCount;
+		}
+
+	EXPECT_GT(firstCount, 0u);
+	EXPECT_GT(secondCount, firstCount); // w=461 vs w=102
+}
+
 // Water flora depth gate (D8): only columns whose water depth
 // (waterLevelVoxel - soilSurfaceZ) is inside [Min, Max] plant; the level is
 // always the shared DynWater definition.
@@ -769,4 +847,109 @@ TEST(DynworldWater, GenerateTreesRespectsWaterFloraDepthGate)
 		}
 
 	EXPECT_GT(planted, 0u);
+}
+
+// Footprint / slope-aware placement (D7/P6): the helper samples 8 ground
+// points on the species' footprint ring against the candidate column's
+// soft-floor height, rejecting when a sample differs by more than the legacy
+// 0.8 m = 1.6 voxel tolerance or has no ground. A radius of 0 disables it.
+TEST(DynworldWater, FloraFootprintCheckHonorsSlopeToleranceAndMissingGround)
+{
+	CMapGen gen;
+	CWaterChunk wc;
+
+	const uint mapWidth = ExtendedSide;
+	// Flat terrain: any footprint passes, and radius 0 always passes.
+	EXPECT_TRUE(CMapGenTestAccess::isFloraFootprintValid(gen, wc.data, mapWidth, 20, 20, 0.f));
+	EXPECT_TRUE(CMapGenTestAccess::isFloraFootprintValid(gen, wc.data, mapWidth, 20, 20, 2.5f));
+
+	// A single raised column on the east ring sample (angle 0 at x+2):
+	// 1 voxel difference is within tolerance, 3 voxels exceed the 1.6 voxel
+	// legacy 0.8 m threshold.
+	wc.setSoilSurface(22, 20, 6.f);
+	EXPECT_TRUE(CMapGenTestAccess::isFloraFootprintValid(gen, wc.data, mapWidth, 20, 20, 2.f));
+
+	// 1.5 voxels is still inside the 1.6 voxel tolerance; 2.5 exceeds it.
+	wc.setSoilSurface(22, 20, 6.5f);
+	EXPECT_TRUE(CMapGenTestAccess::isFloraFootprintValid(gen, wc.data, mapWidth, 20, 20, 2.f));
+	wc.setSoilSurface(22, 20, 7.5f);
+	EXPECT_FALSE(CMapGenTestAccess::isFloraFootprintValid(gen, wc.data, mapWidth, 20, 20, 2.f));
+
+	wc.setSoilSurface(22, 20, 8.f);
+	EXPECT_FALSE(CMapGenTestAccess::isFloraFootprintValid(gen, wc.data, mapWidth, 20, 20, 2.f));
+	// Radius 0 remains disabled even next to a cliff.
+	EXPECT_TRUE(CMapGenTestAccess::isFloraFootprintValid(gen, wc.data, mapWidth, 20, 20, 0.f));
+
+	// Missing ground (non-finite soft-floor sample) or a missing candidate
+	// column rejects the placement.
+	wc.setSoilSurface(22, 20, 5.f);
+	wc.setSoilSurface(22, 20, std::numeric_limits<float>::quiet_NaN());
+	EXPECT_FALSE(CMapGenTestAccess::isFloraFootprintValid(gen, wc.data, mapWidth, 20, 20, 2.f));
+	wc.setSoilSurface(22, 20, 5.f);
+	wc.setSoilSurface(20, 20, std::numeric_limits<float>::quiet_NaN());
+	EXPECT_FALSE(CMapGenTestAccess::isFloraFootprintValid(gen, wc.data, mapWidth, 20, 20, 2.f));
+	EXPECT_TRUE(CMapGenTestAccess::isFloraFootprintValid(gen, wc.data, mapWidth, 20, 20, 0.f));
+}
+
+// The check is wired into generateTrees for both big and small flora: flat
+// terrain plants the footprint attr species, checkerboard cliffs reject every
+// candidate without changing the RNG draw count.
+TEST(DynworldWater, GenerateTreesRejectsSlopedFootprints)
+{
+	CMaterialLibrary& library = floraEnvironmentLibrary();
+	const CEnvironmentDefinition* envDef = library.getEnvironmentDef(4u);
+	ASSERT_NE(envDef, nullptr);
+	ASSERT_EQ(envDef->getBigFlora().size(), 1u);
+	ASSERT_FLOAT_EQ(envDef->getBigFlora()[0].FootprintRadius, 2.f);
+
+	// Flat ground: the footprint check passes and the species is planted.
+	{
+		CWaterChunk wc;
+		wc.data.m_isEmpty = false;
+		wc.data.m_isFull = false;
+		for (sint32 x = 0; x < (sint32)Side; ++x)
+			for (sint32 y = 0; y < (sint32)Side; ++y)
+			{
+				wc.setSoilSurface(x, y, 5.f);
+				wc.setBiome(x, y, 4);
+			}
+		CFloraDensityOverride density(envDef, 200.f, 0.f);
+		CMapGen gen;
+		CMapGenTestAccess::generateTrees(gen, wc.data);
+
+		uint planted = 0;
+		for (sint32 x = 0; x < (sint32)Side; ++x)
+			for (sint32 y = 0; y < (sint32)Side; ++y)
+				if (wc.chunk.getVoxel(x, y, wc.localZ(6)).getType() == Voxel::Object)
+					++planted;
+		EXPECT_GT(planted, 0u);
+	}
+
+	// Checkerboard cliffs (0 / 10 voxels): every radius-2 ring crosses a step
+	// far above the 1.6 voxel tolerance, so every candidate is rejected.
+	{
+		CWaterChunk wc;
+		wc.data.m_isEmpty = false;
+		wc.data.m_isFull = false;
+		for (sint32 x = 0; x < (sint32)Side; ++x)
+			for (sint32 y = 0; y < (sint32)Side; ++y)
+			{
+				wc.setSoilSurface(x, y, ((x + y) & 1) ? 10.f : 0.f);
+				wc.setBiome(x, y, 4);
+			}
+		CFloraDensityOverride density(envDef, 200.f, 0.f);
+		CMapGen gen;
+		CMapGenTestAccess::generateTrees(gen, wc.data);
+
+		uint planted = 0;
+		for (sint32 x = 0; x < (sint32)Side; ++x)
+			for (sint32 y = 0; y < (sint32)Side; ++y)
+			{
+				if (wc.chunk.getVoxel(x, y, wc.localZ(1)).getType() == Voxel::Object ||
+					wc.chunk.getVoxel(x, y, wc.localZ(11)).getType() == Voxel::Object)
+					++planted;
+			}
+		EXPECT_EQ(planted, 0u);
+		EXPECT_FALSE(wc.data.m_hasObjects);
+	}
 }
