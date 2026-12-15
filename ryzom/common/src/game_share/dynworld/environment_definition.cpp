@@ -42,6 +42,18 @@ bool parseFloraAttribute(const std::string& key, const std::string& value, CFlor
 		if (value == "surface") { entry.OnWaterSurface = true; return true; }
 		if (value == "bed") { entry.OnWaterSurface = false; return true; }
 	}
+	else if (key == "smin" || key == "smax")
+	{
+		float scale;
+		if (NLMISC::fromString(value, scale) && scale > 0.f)
+		{
+			if (key == "smin")
+				entry.ScaleMin = scale;
+			else
+				entry.ScaleMax = scale;
+			return true;
+		}
+	}
 	nlwarning("CEnvironmentDefinition: bad attribute '%s=%s' in flora var '%s' entry %u (ignored)",
 		key.c_str(), value.c_str(), varName, index);
 	return false;

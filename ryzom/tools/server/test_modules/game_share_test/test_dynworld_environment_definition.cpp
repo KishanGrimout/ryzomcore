@@ -349,6 +349,28 @@ TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsParseWithFloraData
     EXPECT_FLOAT_EQ(forest.getFloraScaleMin(), 0.25f);
     EXPECT_FLOAT_EQ(forest.getFloraScaleMax(), 2.5f);
 
+    // per-species legacy form-scale overrides (envelope of the legacy
+    // Scale_Min/Scale_Max of every form referencing the plant): the forest
+    // birch keeps its full 0.5-2.5 envelope and the lakes sailtree floats
+    // and spans 2-3.6, while an entry without smin/smax (the lakes
+    // micro-life ids) stays at 0/0 for the per-biome fallback.
+    const CFloraEntry* birch = forest.findFloraEntry(11312u);
+    ASSERT_NE(birch, nullptr);
+    EXPECT_FLOAT_EQ(birch->ScaleMin, 0.5f);
+    EXPECT_FLOAT_EQ(birch->ScaleMax, 2.5f);
+    const CFloraEntry* sailtree = lakes.findFloraEntry(33328u);
+    ASSERT_NE(sailtree, nullptr);
+    EXPECT_TRUE(sailtree->OnWaterSurface);
+    EXPECT_FLOAT_EQ(sailtree->ScaleMin, 2.f);
+    EXPECT_FLOAT_EQ(sailtree->ScaleMax, 3.6f);
+    ASSERT_NE(kelp, nullptr);
+    EXPECT_FLOAT_EQ(kelp->ScaleMin, 0.5f);
+    EXPECT_FLOAT_EQ(kelp->ScaleMax, 1.2f);
+    const CFloraEntry* bareEntry = lakes.findFloraEntry(16432u); // micro-life: no smin/smax
+    ASSERT_NE(bareEntry, nullptr);
+    EXPECT_FLOAT_EQ(bareEntry->ScaleMin, 0.f);
+    EXPECT_FLOAT_EQ(bareEntry->ScaleMax, 0.f);
+
     // P5/D6: per-biome micro-life ambient FX lists (legacy FX-density
     // plants, all with a verified non-empty season FX in
     // plant.packed_sheets; fx_ju-ghosta/ghostb dropped there). Weights are
@@ -440,4 +462,40 @@ TEST(DynworldEnvironmentDefinitionTest, MicroLifeVarsAreParsed)
     const CFloraEntry* entry = environment.findFloraEntry(808u);
     ASSERT_NE(entry, nullptr);
     EXPECT_FLOAT_EQ(entry->Weight, 1.f);
+}
+
+// smin/smax on a flora entry carries the per-species legacy form-scale
+// envelope; a bare id keeps both at 0 and falls back to the per-biome
+// FloraScaleMin/Max at placement time.
+TEST(DynworldEnvironmentDefinitionTest, FloraScaleAttrsAreParsed)
+{
+    const auto fileName = std::string("ryzom_environment_scales_")
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        + ".cfg";
+    const auto filePath = std::filesystem::temp_directory_path() / fileName;
+    std::ofstream configFile(filePath);
+    ASSERT_TRUE(configFile.is_open());
+    configFile << "Name = \"Scale Environment\";\n"
+        << "Id = 11;\n"
+        << "DefaultSoil = \"Sand\";\n"
+        << "Seed = 1;\n"
+        << "WaterLevel = 0;\n"
+        << "BigFlora = { \"707 w=2 smin=0.5 smax=1.5\", 808 };\n"
+        << "SmallFlora = { 202 };\n";
+    configFile.close();
+
+    CEnvironmentDefinition environment;
+    environment.initialize(filePath.string().c_str());
+    std::filesystem::remove(filePath);
+
+    const CFloraEntry* scaled = environment.findFloraEntry(707u);
+    ASSERT_NE(scaled, nullptr);
+    EXPECT_FLOAT_EQ(scaled->Weight, 2.f);
+    EXPECT_FLOAT_EQ(scaled->ScaleMin, 0.5f);
+    EXPECT_FLOAT_EQ(scaled->ScaleMax, 1.5f);
+
+    const CFloraEntry* bare = environment.findFloraEntry(808u);
+    ASSERT_NE(bare, nullptr);
+    EXPECT_FLOAT_EQ(bare->ScaleMin, 0.f);
+    EXPECT_FLOAT_EQ(bare->ScaleMax, 0.f);
 }

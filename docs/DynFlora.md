@@ -213,3 +213,35 @@ micro-life:
 - **Debug**: `dyn_microlife` dumps every environment's threshold and
   MicroLife list.
 
+
+## 8. Per-species scale (2026-12-14, DYNWORLD_FLORA_PARAMS_PLAN P4b)
+
+Legacy `Scale_Min`/`Scale_Max` is **per `.flora` form**, not per biome. The
+first P4 pass aggregated every form of a biome into one
+`FloraScaleMin`/`FloraScaleMax` pair (desert 0.5–1.5, forest 0.25–2.5,
+jungle 0.5–1.5, lakes 0.5–3.6) and applied it to all of the biome's plants —
+an envelope artifact that over-scaled the small plants: the extremes come
+from a handful of big-tree forms only.
+
+- **Legacy outliers** (forms whose envelope exceeds 1.5): forest
+  `fo_type_01_h` birch 0.5–2.5, forest `fo_type_03_l` spiketree 1.5–2.0,
+  lacustre `tr_sailtree` 2.0–3.6. Desert and jungle forms all stay within
+  0.5–1.2/1.5.
+- **Cfg**: every BigFlora/SmallFlora/WaterFlora entry now carries
+  `smin=X smax=Y` — the envelope (min/max) of the legacy forms referencing
+  that plant sheet — harvested by
+  `pipeline/client_dev/flora_widening/harvest_plant_scales.py` (handles
+  `onwater=` tokens; entries are quoted as everywhere attributes are
+  present, § 1).
+- **Runtime**: `CFloraEntry::ScaleMin/ScaleMax` (0/0 = unset → per-biome
+  fallback) override the biome range at instance-build time in
+  `CDynInstanceGroupUser::init`, before the existing swap + hash-scale; the
+  scale hash salt is unchanged, so a plant's picked scale stays stable
+  across cfg edits that only touch the range.
+- **No chunk-version bump**: scale is applied client-side at instance-build
+  time from cfg + already-generated voxel data; only the weights are
+  generation-side inputs baked into chunk voxels.
+- **Parse pinned by** `ShippedEnvironmentCfgsParseWithFloraData` (birch
+  11312 → 0.5/2.5, sailtree 33328 → 2/3.6 + `OnWaterSurface`, kelp 28720 →
+  0.5/1.2, micro-life entries stay 0/0) and `FloraScaleAttrsAreParsed`
+  (`smin=/smax=` parsing, bare-id fallback).

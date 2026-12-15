@@ -45,6 +45,11 @@ public:
 	uint32 SheetId = 0;
 	float Weight = 1.f;
 	bool OnWaterSurface = false;
+	/// Per-species legacy scale range (envelope of the .flora forms that
+	/// reference the plant, docs/DynFlora.md 7). 0 = unset: the placement
+	/// then falls back to the biome FloraScaleMin/Max.
+	float ScaleMin = 0.f;
+	float ScaleMax = 0.f;
 };
 
 class CEnvironmentDefinition

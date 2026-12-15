@@ -293,6 +293,22 @@
   per-biome `FloraScaleMin/Max` from the forms' Scale_Min/Scale_Max (desert
   0.5–1.5, forest 0.25–2.5, jungle 0.5–1.5, lakes 0.5–3.6). `s_ChunkSaveVersion`
   bumped 3→4. prime_roots untouched (no source forms).
+- **P4b — Per-species scale override** (data + client): the P4 per-biome
+  envelope was an artifact of aggregating every form of the biome; legacy
+  `Scale_Min/Scale_Max` is **per `.flora` form**, and only a few big-tree
+  forms exceed 1.5 (forest `fo_type_01_h` birch 0.5–2.5, `fo_type_03_l`
+  spiketree 1.5–2.0, lacustre `tr_sailtree` 2.0–3.6). Applying the biome
+  envelope to every plant over-scaled the small ones. **DONE 2026-12-14**
+  (`pipeline/client_dev/flora_widening/harvest_plant_scales.py`): each flora
+  entry now carries `smin=/smax=` = envelope (min/max) of the legacy forms
+  that reference its plant, overriding the biome `FloraScaleMin/Max` at
+  instance-build time in `CDynInstanceGroupUser::init` (0/0 = unset → biome
+  fallback). Applied client-side from cfg + already-generated voxel data, so
+  **no `s_ChunkSaveVersion` bump**: weights are the generation-side inputs,
+  scale is not baked into chunk voxels. Parse pinned by
+  `ShippedEnvironmentCfgsParseWithFloraData` (birch 11312, sailtree 33328,
+  kelp 28720) and `FloraScaleAttrsAreParsed`; full dynworld test set green;
+  client Release builds clean.
 - **P5 — Micro-life ambient FX** (client, dynworld-owned, D6): env cfg
   `MicroLife` list + threshold per biome; a `CDynMicroLifeManager` following
   the microveg sector-block lifecycle, feeding the stock `CTimedFXManager`

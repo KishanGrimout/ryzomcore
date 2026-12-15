@@ -255,16 +255,32 @@ bool CDynInstanceGroupUser::init(TGenericSectorId id, bool async)
 							scaleMin = envDef->getFloraScaleMin();
 							scaleMax = envDef->getFloraScaleMax();
 							const CFloraEntry* entry = envDef->findFloraEntry(v.getSheetId());
-							if (entry != nullptr && entry->OnWaterSurface
-								// The generation convention (object cell = soil
-								// surface + 1) makes the flood test pure: the
-								// depth gate ran generation-side, the rooting
-								// mode is all that is left here.
-								&& isFloodedColumn(pos.z - 1, DynWater::WaterLevelVoxel))
+							if (entry != nullptr)
 							{
-								// Legacy Put_On_Water clamp (export.cpp): lift
-								// the base up to the shared water plane.
-								onWaterSurface = true;
+								// Per-species legacy scale range (envelope of
+								// the .flora forms that reference the plant)
+								// overrides the biome-wide envelope: legacy
+								// Scale_Min/Max is per-form, and only a few
+								// big-tree forms exceed 1.5 (birch 2.5,
+								// sailtree 3.6...), so applying the biome
+								// envelope to every plant over-scaled the
+								// others (docs/DynFlora.md 7).
+								if (entry->ScaleMin > 0.f && entry->ScaleMax > 0.f)
+								{
+									scaleMin = entry->ScaleMin;
+									scaleMax = entry->ScaleMax;
+								}
+								if (entry->OnWaterSurface
+									// The generation convention (object cell = soil
+									// surface + 1) makes the flood test pure: the
+									// depth gate ran generation-side, the rooting
+									// mode is all that is left here.
+									&& isFloodedColumn(pos.z - 1, DynWater::WaterLevelVoxel))
+								{
+									// Legacy Put_On_Water clamp (export.cpp): lift
+									// the base up to the shared water plane.
+									onWaterSurface = true;
+								}
 							}
 						}
 						if (onWaterSurface)
