@@ -95,9 +95,9 @@ struct CMapGenTestAccess
 		gen.generateTrees(data);
 	}
 
-	static bool isFloraFootprintValid(CMapGen &gen, const CBlockMakeData &data, uint mapWidth, sint posX, sint posY, float footprintRadius)
+	static bool isFloraFootprintValid(CMapGen &gen, const CBlockMakeData &data, uint mapWidth, sint posX, sint posY, float footprintRadius, bool onWaterSurface = false)
 	{
-		return gen.isFloraFootprintValid(data, mapWidth, posX, posY, footprintRadius);
+		return gen.isFloraFootprintValid(data, mapWidth, posX, posY, footprintRadius, onWaterSurface);
 	}
 
 	// Terrain surface used by the water fill (floored soft floor), without
@@ -246,8 +246,20 @@ namespace {
 				"BigFlora = { \"9001 footprint=2\" };\n"
 				"SmallFlora = { \"8001 footprint=2\" };\n");
 
+			// Sixth environment: surface water plant whose footprint check
+			// runs against the water level, ignoring submerged bed slope.
+			const std::string surfaceFootprint = writeCfg("env_surface_footprint_flora.cfg",
+				"Name = \"Flora Test Surface Footprint\";\n"
+				"Id = 5;\n"
+				"DefaultSoil = \"SawDust\";\n"
+				"Seed = 1;\n"
+				"WaterLevel = 0;\n"
+				"BigFlora = { \"9001\" };\n"
+				"SmallFlora = { };\n"
+				"WaterFlora = { \"7001 onwater=surface footprint=2\" };\n");
+
 			const std::string library = writeCfg("material_library.cfg",
-				"Environments = { \"" + withWaterFlora + "\", \"" + withoutWaterFlora + "\", \"" + weighted + "\", \"" + heavyWeighted + "\", \"" + footprint + "\" };\n");
+				"Environments = { \"" + withWaterFlora + "\", \"" + withoutWaterFlora + "\", \"" + weighted + "\", \"" + heavyWeighted + "\", \"" + footprint + "\", \"" + surfaceFootprint + "\" };\n");
 
 			CMaterialLibrary::instance().initialize(library.c_str());
 		}
@@ -889,6 +901,27 @@ TEST(DynworldWater, FloraFootprintCheckHonorsSlopeToleranceAndMissingGround)
 	wc.setSoilSurface(20, 20, std::numeric_limits<float>::quiet_NaN());
 	EXPECT_FALSE(CMapGenTestAccess::isFloraFootprintValid(gen, wc.data, mapWidth, 20, 20, 2.f));
 	EXPECT_TRUE(CMapGenTestAccess::isFloraFootprintValid(gen, wc.data, mapWidth, 20, 20, 0.f));
+
+	// Surface water plants: footprint is checked at the water level (0),
+	// ignoring bed height/slope below 0. A steep submerged bed passes in
+	// surface mode while the same bed still fails the land/bed check.
+	CWaterChunk wcSurface;
+	wcSurface.data.m_softFloorZMap.assign(ExtendedSide * ExtendedSide, -5.f);
+	wcSurface.setSoilSurface(20, 20, -5.f);
+	wcSurface.setSoilSurface(22, 20, -12.f);
+	EXPECT_FALSE(CMapGenTestAccess::isFloraFootprintValid(gen, wcSurface.data, mapWidth, 20, 20, 2.f, false));
+	EXPECT_TRUE(CMapGenTestAccess::isFloraFootprintValid(gen, wcSurface.data, mapWidth, 20, 20, 2.f, true));
+
+	// Terrain rising above the plane is still compared to the 1.6 voxel
+	// tolerance: 1.5 voxels passes, 2.5 rejects.
+	wcSurface.setSoilSurface(22, 20, 1.5f);
+	EXPECT_TRUE(CMapGenTestAccess::isFloraFootprintValid(gen, wcSurface.data, mapWidth, 20, 20, 2.f, true));
+	wcSurface.setSoilSurface(22, 20, 2.5f);
+	EXPECT_FALSE(CMapGenTestAccess::isFloraFootprintValid(gen, wcSurface.data, mapWidth, 20, 20, 2.f, true));
+
+	// Missing ground still rejects a surface hypothesis.
+	wcSurface.setSoilSurface(22, 20, std::numeric_limits<float>::quiet_NaN());
+	EXPECT_FALSE(CMapGenTestAccess::isFloraFootprintValid(gen, wcSurface.data, mapWidth, 20, 20, 2.f, true));
 }
 
 // The check is wired into generateTrees for both big and small flora: flat
@@ -951,5 +984,67 @@ TEST(DynworldWater, GenerateTreesRejectsSlopedFootprints)
 			}
 		EXPECT_EQ(planted, 0u);
 		EXPECT_FALSE(wc.data.m_hasObjects);
+	}
+}
+
+// Surface water plants stand on the shared water plane: generateTrees must
+// evaluate their footprint against level 0, so a steep submerged bed does not
+// reject them while shoreline terrain rising above the plane still does.
+TEST(DynworldWater, GenerateTreesSurfaceWaterFootprintIgnoresBedSlope)
+{
+	CMaterialLibrary& library = floraEnvironmentLibrary();
+	const CEnvironmentDefinition* envDef = library.getEnvironmentDef(5u);
+	ASSERT_NE(envDef, nullptr);
+	ASSERT_EQ(envDef->getWaterFlora().size(), 1u);
+	EXPECT_TRUE(envDef->getWaterFlora()[0].OnWaterSurface);
+	EXPECT_FLOAT_EQ(envDef->getWaterFlora()[0].FootprintRadius, 2.f);
+
+	auto countWaterPlants = [](const CWaterChunk& wc) {
+		uint count = 0;
+		for (sint32 x = 0; x < (sint32)Side; ++x)
+			for (sint32 y = 0; y < (sint32)Side; ++y)
+				for (sint32 z = 0; z < (sint32)Side; ++z)
+				{
+					const Voxel voxel = wc.chunk.getVoxel(x, y, z);
+					if (voxel.getType() == Voxel::Object && voxel.getSheetId() == 7001u)
+						++count;
+				}
+		return count;
+	};
+
+	// Steep lake bed (checkerboard -5 / -12 voxels): every candidate ring
+	// crosses a 7-voxel bed step, which is ignored in surface mode.
+	{
+		CWaterChunk wc;
+		wc.data.m_isEmpty = false;
+		wc.data.m_isFull = false;
+		for (sint32 x = 0; x < (sint32)Side; ++x)
+			for (sint32 y = 0; y < (sint32)Side; ++y)
+			{
+				wc.setSoilSurface(x, y, ((x + y) & 1) ? -5.f : -12.f);
+				wc.setBiome(x, y, 5);
+			}
+		CFloraDensityOverride density(envDef, 200.f, 0.f);
+		CMapGen gen;
+		CMapGenTestAccess::generateTrees(gen, wc.data);
+		EXPECT_GT(countWaterPlants(wc), 0u);
+	}
+
+	// Checkerboard dry land (+10) / flooded (-5): a surface plant's ring
+	// crosses terrain far above the water plane, so every candidate rejects.
+	{
+		CWaterChunk wc;
+		wc.data.m_isEmpty = false;
+		wc.data.m_isFull = false;
+		for (sint32 x = 0; x < (sint32)Side; ++x)
+			for (sint32 y = 0; y < (sint32)Side; ++y)
+			{
+				wc.setSoilSurface(x, y, ((x + y) & 1) ? -5.f : 10.f);
+				wc.setBiome(x, y, 5);
+			}
+		CFloraDensityOverride density(envDef, 200.f, 0.f);
+		CMapGen gen;
+		CMapGenTestAccess::generateTrees(gen, wc.data);
+		EXPECT_EQ(countWaterPlants(wc), 0u);
 	}
 }

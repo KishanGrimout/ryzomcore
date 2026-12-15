@@ -365,6 +365,29 @@
   `GenerateTreesRejectsSlopedFootprints`, `FloraFootprintAttrsAreParsed`,
   shipped cfg pins; affected dynworld tests green (water 14, env-definition
   10, mapgen/cache/sector/collision/voxel suites green).
+  **Follow-up remarks 2026-12-15 (review):**
+  - **DONE 2026-12-15** - Water surface plants (`onwater=surface`): check
+    their footprint at water level 0 (the shared
+    `DynWater::WaterLevelVoxel` plane) instead of the lake bed - do not
+    consider slope below 0, since floating plants are not rooted in the
+    submerged terrain. `isFloraFootprintValid` gained an
+    `onWaterSurface` flag: samples are clamped to the water level, terrain
+    rising above the plane is still checked against the 1.6-voxel
+    tolerance, missing ground still rejects. Wired in `generateTrees` as
+    `flooded && floraEntry->OnWaterSurface`. `s_ChunkSaveVersion` bumped
+    6→7 (changes which water plants are planted); tests
+    `FloraFootprintCheckHonorsSlopeToleranceAndMissingGround` (surface
+    assertions) and `GenerateTreesSurfaceWaterFootprintIgnoresBedSlope`.
+    Knowledge in `docs/DynFlora.md` §10.
+  - Shipped `footprint=` radii look too large; they should probably be
+    halved (Bounding Radius covers the whole plant volume/canopy, not just
+    the ground footprint). **NOT yet implemented.**
+  - Small footprints should skip the 8-point ring check (cheap/no meaningful
+    circle at tiny radii; avoids useless map samples). **NOT yet
+    implemented.**
+  - Tree generation looks slower than before; 4 ring samples may be enough
+    instead of 8 (or sample count should scale with footprint size).
+    **NOT yet implemented.**
 - **P7 — Flora list widening** (data only, D9): harvest the `.flora` plants
   per ecosystem, resolve them through the audit chain, propose the survivors
   per biome with source-`Density`-derived weights, review and ship the

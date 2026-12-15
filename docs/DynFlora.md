@@ -310,15 +310,26 @@ to mapgen:
   footprint) are evaluated on demand with `computeSoftFloorZFromNoise`
   (same formula as `cacheTerrainLevel`, shared `adjustSoilAmount`), so chunk
   borders neither reject nor clamp big trees.
+- **Surface water plants** (`onwater=surface`, flooded columns only): the
+  footprint is checked against the shared water plane
+  (`DynWater::WaterLevelVoxel`, voxel z 0) instead of the lake bed. Every
+  sample corner below the plane is clamped to the plane, so submerged bed
+  slope/depth is ignored while terrain rising above the plane is still
+  compared to the 1.6-voxel tolerance (a floating plant cannot overhang dry
+  shore). Missing/non-finite ground still rejects.
 - **Defaults / determinism**: radius 0 returns true before touching the maps,
   keeping unmodified cfgs byte-identical; the check runs after the single
   species RNG draw, so the per-attempt draw count and sequence are unchanged.
 - **Cache**: `CMapCacheManagerImpl::s_ChunkSaveVersion` bumped **5 → 6** (the
   shipped `footprint=` attrs reject steep candidates, changing planted
-  `Voxel::Object` cells).
+  `Voxel::Object` cells), then **6 → 7** for the surface-plant water-level
+  footprint rule (changes which water plants are planted).
 - **Tests**: `DynworldWater.FloraFootprintCheckHonorsSlopeToleranceAndMissingGround`
   (radius 0, flat pass, 1 voxel / 1.5 voxel pass, 2.5 voxel reject, NaN
-  sample/centre reject), `GenerateTreesRejectsSlopedFootprints` (flat plants,
-  checkerboard cliffs reject all big candidates), `FloraFootprintAttrsAreParsed`
-  (parse/default/invalid-entry), and the shipped-cfg pin in
-  `ShippedEnvironmentCfgsParseWithFloraData`.
+  sample/centre reject, surface mode ignores bed slope below 0 and still
+  rejects shore rise > 1.6 / NaN), `GenerateTreesRejectsSlopedFootprints`
+  (flat plants, checkerboard cliffs reject all big candidates),
+  `GenerateTreesSurfaceWaterFootprintIgnoresBedSlope` (steep submerged bed
+  plants surface water flora; checkerboard shore above the plane rejects
+  them), `FloraFootprintAttrsAreParsed` (parse/default/invalid-entry), and
+  the shipped-cfg pin in `ShippedEnvironmentCfgsParseWithFloraData`.

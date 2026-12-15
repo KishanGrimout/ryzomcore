@@ -792,16 +792,21 @@ float CMapGen::computeSoftFloorZFromNoise(sint globalX, sint globalY)
 // samples on a circle of the species' footprint radius around the candidate
 // column. A candidate is refused if any sample drops/rises more than the legacy
 // 0.8 m slope tolerance from the candidate column or if a sample has no ground.
-bool CMapGen::isFloraFootprintValid(const CBlockMakeData& data, uint mapWidth, sint posX, sint posY, float footprintRadius)
+// Surface water plants stand on the shared water plane, not on the submerged
+// bed, so their footprint is evaluated against DynWater::WaterLevelVoxel with
+// all bed heights below that level clamped to it (bed slope is ignored).
+bool CMapGen::isFloraFootprintValid(const CBlockMakeData& data, uint mapWidth, sint posX, sint posY, float footprintRadius, bool onWaterSurface)
 {
 	if (footprintRadius <= 0.f)
 		return true;
 
 	const sint border = (sint)g_AdditionnalBorder;
 	const sint width = (sint)data.m_region.getWidthInVoxels();
-	const float centreZ = data.m_softFloorZMap[(posX + border) + (posY + border) * (sint)mapWidth];
-	if (!std::isfinite(centreZ))
+	const float bedCentreZ = data.m_softFloorZMap[(posX + border) + (posY + border) * (sint)mapWidth];
+	if (!std::isfinite(bedCentreZ))
 		return false;
+	const float waterLevelZ = float(DynWater::WaterLevelVoxel);
+	const float centreZ = onWaterSurface ? waterLevelZ : bedCentreZ;
 
 	const float twoPi = 2.f * float(NLMISC::Pi);
 	for (uint i = 0; i < kFloraFootprintSampleCount; ++i)
@@ -840,6 +845,8 @@ bool CMapGen::isFloraFootprintValid(const CBlockMakeData& data, uint mapWidth, s
 				}
 				if (!std::isfinite(height))
 					return false; // missing ground
+				if (onWaterSurface)
+					height = std::max(height, waterLevelZ); // ignore submerged bed slope
 				corner[cy][cx] = height;
 			}
 		}
@@ -961,12 +968,13 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 		// Flooded columns never carry land flora: an environment that declares
 		// WaterFlora plants those instead, one that declares none plants
 		// nothing here (docs/DynWater.md).
-		const std::vector<CFloraEntry>& floraEntries = isFloodedColumn(soilSurfaceZ, DynWater::WaterLevelVoxel)
+		const bool flooded = isFloodedColumn(soilSurfaceZ, DynWater::WaterLevelVoxel);
+		const std::vector<CFloraEntry>& floraEntries = flooded
 			? envDef->getWaterFlora() : envDef->getBigFlora();
 
 		// Water flora depth gate (D8): only columns with enough water above
 		// the bed plant; the level is always the shared DynWater definition.
-		if (isFloodedColumn(soilSurfaceZ, DynWater::WaterLevelVoxel))
+		if (flooded)
 		{
 			const sint32 waterDepth = DynWater::WaterLevelVoxel - soilSurfaceZ;
 			if (envDef->getWaterFloraDepthMin() > waterDepth || waterDepth > envDef->getWaterFloraDepthMax())
@@ -977,7 +985,8 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 		if (floraEntry == nullptr)
 			continue;
 
-		if (!isFloraFootprintValid(data, mapWidth, posX, posY, floraEntry->FootprintRadius))
+		if (!isFloraFootprintValid(data, mapWidth, posX, posY, floraEntry->FootprintRadius,
+				flooded && floraEntry->OnWaterSurface))
 			continue;
 
 		treeVoxel.setSheetId(floraEntry->SheetId);
@@ -1017,7 +1026,7 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 		if (floraEntry == nullptr)
 			continue;
 
-		if (!isFloraFootprintValid(data, mapWidth, posX, posY, floraEntry->FootprintRadius))
+		if (!isFloraFootprintValid(data, mapWidth, posX, posY, floraEntry->FootprintRadius, false))
 			continue;
 
 		treeVoxel.setSheetId(floraEntry->SheetId);

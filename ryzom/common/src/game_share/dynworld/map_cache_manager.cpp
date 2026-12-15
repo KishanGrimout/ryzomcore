@@ -91,7 +91,9 @@ public:
 	// 6: P6 footprint/slope-aware placement (per-species footprint= attrs in
 	// the shipped env cfgs) rejects candidates on steep/void ground, changing
 	// the planted Voxel::Object cells.
-	static const uint8 s_ChunkSaveVersion = 6;
+	// 7: surface water plants evaluate their footprint at the water level
+	// (ignoring submerged bed slope), changing which water plants are planted.
+	static const uint8 s_ChunkSaveVersion = 7;
 
 	CMapCacheManagerImpl(const char* dbPath)
 		: m_db(dbPath)

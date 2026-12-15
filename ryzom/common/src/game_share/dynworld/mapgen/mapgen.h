@@ -122,7 +122,11 @@ class CMapGen
 	/// in the soft-floor map and rejects when any sample differs from the
 	/// candidate height by more than the legacy export.cpp 0.8 m tolerance or
 	/// has no ground. Radius <= 0 disables the check.
-	bool isFloraFootprintValid(const CBlockMakeData& data, uint mapWidth, sint posX, sint posY, float footprintRadius);
+	/// When `onWaterSurface` is true the check is made against the shared
+	/// water level (DynWater::WaterLevelVoxel) and ground below that level is
+	/// clamped to it: submerged bed slope is ignored while terrain rising
+	/// above the water plane is still checked against the slope tolerance.
+	bool isFloraFootprintValid(const CBlockMakeData& data, uint mapWidth, sint posX, sint posY, float footprintRadius, bool onWaterSurface);
 	int generateGround(CBlockMakeData& data);
 	void generateTrees(CBlockMakeData& data);
 	void generateCaves(CBlockMakeData& data, sint max_stone_y);
