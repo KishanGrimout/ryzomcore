@@ -270,7 +270,7 @@ bool CDynInstanceGroupUser::init(TGenericSectorId id, bool async)
 									scaleMin = entry->ScaleMin;
 									scaleMax = entry->ScaleMax;
 								}
-								if (entry->OnWaterSurface
+								if (entry->rootsOnWaterSurface()
 									// The generation convention (object cell = soil
 									// surface + 1) makes the flood test pure: the
 									// depth gate ran generation-side, the rooting

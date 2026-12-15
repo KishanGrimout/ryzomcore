@@ -3,7 +3,7 @@
 > **System doc.** What the dynworld environment cfgs' flora lists mean, how a sheet id
 > becomes a rendered plant, where every link of that chain lives on disk, the exact
 > failure signatures, and the asset audit of the shipped flora ids (2026-12-13).
-> Water-specific placement rule (`WaterFlora` on flooded columns): `docs/DynWater.md`.
+> Water-specific placement rule (unified lists with `onwater=` on flooded columns): `docs/DynWater.md`.
 > Client data search path: `docs/DynClientRuntime.md` §2.
 > Microvegetation (separate, NeL vegetable system): `docs/DynMicroVegetation.md`.
 
@@ -13,26 +13,30 @@
    parses the environment cfg:
    - `BigFlora` and `SmallFlora` are **mandatory** — they are read with `m_config.getVar()`
      (which throws `EUnknownVar`) inside the one big `try` that wraps the whole parse.
-   - `WaterFlora` is optional (own nested `try`), like `VegetBank`/`VegetAtlas`/
-     `VegetAtlasQuarter`.
+   - `MicroLife` is optional (own nested `try`), like `VegetBank`/`VegetAtlas`/
+     `VegetAtlasQuarter`; there is no separate `WaterFlora` list any more — water
+     species live in the unified `BigFlora`/`SmallFlora` lists with an `onwater=`
+     attribute (default `no`, see §10).
    - Trap: a missing/typo'd `BigFlora` or `SmallFlora` aborts **everything after it** in
      the parse — the later flora lists stay empty *and* the optional vars
-     (`WaterFlora`, `VegetBank`, `VegetAtlas`) are never read, so the biome also loses
-     its microvegetation bank/atlas. Log signature:
+     (`MicroLife`, `VegetBank`, `VegetAtlas`) are never read, so the biome also loses
+     its micro-life and microvegetation bank/atlas. Log signature:
      `EUnknownVar ... variable "BigFlora" not found in file ...`.
 2. `CMapGen::generateTrees` (`ryzom/common/src/game_share/dynworld/mapgen/mapgen.cpp`)
    samples a density noise per chunk and writes a `Voxel::Object` at
    `floor(softFloorZMap) + 1` carrying **only the sheet id**:
-   - big flora → `getBigFloraSheetIds()`, or `getWaterFloraSheetIds()` on a flooded
-     column (`isFloodedColumn`, see `docs/DynWater.md`);
-   - small flora → `getSmallFloraSheetIds()`, always skipped on flooded columns.
+   - big/small flora → `getBigFlora()` / `getSmallFlora()`, filtered per column by the
+     entry's `onwater` mode: dry columns pick `onwater=no` entries, flooded columns pick
+     `onwater=surface|bed` entries (`isFloodedColumn`, see `docs/DynWater.md`); a
+     flooded column with no matching water species is skipped;
    - The species pick honors the per-entry `w=` weight (uniform `range()` when all
      weights are equal, weighted roll otherwise; see §9) and does not check whether the
      id can be resolved, so an unresolvable id leaves an **empty spot** (it does not
      fall back to a sibling id). Removing a broken id therefore turns previously empty
      spots into plants of a working species.
    - The picked entry's `footprint=` radius (see §10) then gates the candidate on
-     the surrounding soft-floor height; radius 0 skips the check.
+     the surrounding soft-floor height and on spacing against already planted
+     neighbors; radii below 1 voxel skip the ring check.
 3. Client `CDynInstanceGroupUser::init` (`ryzom/client/src/dynworld/dyn_instance_group_user.cpp`)
    turns every `Object` voxel into an instance:
    `CSheetId(id)` → `SheetMngr.get()` must be a `CEntitySheet::PLANT` →
@@ -181,11 +185,12 @@ sheet carries four `CSeasonFXSheet` entries (one per season, `FXName` →
 `.ps` particle systems). The dynworld client spawns them as ambient
 micro-life:
 
-- **Config**: optional env-cfg `MicroLife = { "<id> w=1", ... };` list +
-  `MicroLifeThreshold` (0..1, default 0.5, stock noise-gate semantics).
-  Because the entries carry `w=` attributes, every entry must be quoted —
-  a bare-id list with attributes is a HARD cfg parse error that kills the
-  whole environment file (NeL list typing rule, § 1).
+- **Config**: optional env-cfg `MicroLife = { "<id> w=1 onwater=surface", ... };`
+  list + `MicroLifeThreshold` (0..1, default 0.5, stock noise-gate semantics).
+  Entries accept the same `onwater=no|surface|bed` tri-state as flora, default
+  `no` (dry land). Because the entries carry attributes, every entry must be
+  quoted — a bare-id list with attributes is a HARD cfg parse error that kills
+  the whole environment file (NeL list typing rule, § 1).
 - **Runtime**: `DYNWORLD::CDynMicroLifeManager`
   (`ryzom/client/src/dynworld/dyn_micro_life_manager.{h,cpp}`), hooked on
   the sector scene lifecycle in `dyn_landscapeig_manager.cpp` (enter on
@@ -193,11 +198,14 @@ micro-life:
   walks a 2-voxel candidate lattice, keeps candidates whose biome's
   environment declares a `MicroLife` list and whose coherent value noise
   (16 m lattice, hashed corners) exceeds the threshold (patchy stock-like
-  distribution), picks a species by weight from a per-cell hash, roots it on
-  `getGroundHeight` (iso surface), skips flooded columns unless the FX sheet
-  sets `AlignOnWater` (then roots at `DynWater::planeWorldZ()`), and feeds
-  the stock `CTimedFXManager::add(fxs, CurrSeason)` — the stock main loop
-  already updates that manager, so no shared file is touched.
+  distribution), filters entries by column flooding (`no` on dry columns,
+  `surface`/`bed` on flooded columns), picks a species by weight from a
+  per-cell hash, roots it on `getGroundHeight` plus the FX sheet's `ZOffset`
+  — except `onwater=surface` entries, which root at
+  `DynWater::planeWorldZ() + ZOffset`; the FX sheet's `AlignOnWater` flag no
+  longer drives placement — and feeds the stock
+  `CTimedFXManager::add(fxs, CurrSeason)` — the stock main loop already
+  updates that manager, so no shared file is touched.
 - **Determinism**: spawn positions, species picks, yaw and scale derive from
   hashes of (sector id, cell) — same voxel data ⇒ same micro-life on every
   client, nothing stored in chunks. Sub-cell offsets are deterministic per
@@ -213,9 +221,11 @@ micro-life:
   excluded in the cfg), jungle 27 (fx_ju-ghosta/ghostb dropped: sheet has
   empty season FX), lakes 11; prime_roots none (no legacy flora forms). All
   `w=1`: the legacy `MicroLifeWeight` is unset for these forms and the stock
-  manager defaults to 1.
+  manager defaults to 1. Water annotations (2026-12-15): desert 4 `surface`
+  (serpents/water serpents) + 1 `bed` (fishes 60976); forest 2 `surface`;
+  jungle 1 `surface`; lakes 3 `surface` + 2 `bed` (fish shoals 56368/56624).
 - **Debug**: `dyn_microlife` dumps every environment's threshold and
-  MicroLife list.
+  MicroLife list, tagging `surface`/`bed` entries.
 
 
 ## 8. Per-species scale (2026-12-14, DYNWORLD_FLORA_PARAMS_PLAN P4b)
@@ -231,9 +241,9 @@ from a handful of big-tree forms only.
   `fo_type_01_h` birch 0.5–2.5, forest `fo_type_03_l` spiketree 1.5–2.0,
   lacustre `tr_sailtree` 2.0–3.6. Desert and jungle forms all stay within
   0.5–1.2/1.5.
-- **Cfg**: every BigFlora/SmallFlora/WaterFlora entry now carries
-  `smin=X smax=Y` — the envelope (min/max) of the legacy forms referencing
-  that plant sheet — harvested by
+- **Cfg**: every BigFlora/SmallFlora entry (water species included after the
+  unified-list merge, §10) carries `smin=X smax=Y` — the envelope (min/max) of
+  the legacy forms referencing that plant sheet — harvested by
   `pipeline/client_dev/flora_widening/harvest_plant_scales.py` (handles
   `onwater=` tokens; entries are quoted as everywhere attributes are
   present, § 1).
@@ -246,7 +256,7 @@ from a handful of big-tree forms only.
   time from cfg + already-generated voxel data; only the weights are
   generation-side inputs baked into chunk voxels.
 - **Parse pinned by** `ShippedEnvironmentCfgsParseWithFloraData` (birch
-  11312 → 0.5/2.5, sailtree 33328 → 2/3.6 + `OnWaterSurface`, kelp 28720 →
+  11312 → 0.5/2.5, sailtree 33328 → 2/3.6 + `onwater=surface`, kelp 28720 →
   0.5/1.2, micro-life entries stay 0/0) and `FloraScaleAttrsAreParsed`
   (`smin=/smax=` parsing, bare-id fallback).
 
@@ -278,58 +288,92 @@ asserts both species appear and the heavier one dominates).
 before the fix baked the single-species output into their `Voxel::Object`
 cells and must be regenerated.
 
-## 10. Footprint / slope-aware placement (2026-12-15, DYNWORLD_FLORA_PARAMS_PLAN P6/D7)
+## 10. Footprint / slope-aware placement and unified water modes (2026-12-15, DYNWORLD_FLORA_PARAMS_PLAN P6/D7)
 
 The legacy world editor's `CExport::isWellPlaced` (`export.cpp`) rejects a
 flora candidate whose 8 ring samples around it differ in ground height from
 the centre by more than 0.8 m (`fabs(sample.z - center.z) > 0.8f`) or whose
 ground lookup fails (`getZFromXY` returns `-100000`). Dynworld ports that rule
-to mapgen:
+to mapgen, with the P6 follow-up simplifications below:
 
-- **Data**: every entry of the shipped `BigFlora`/`SmallFlora`/`WaterFlora`
-  lists carries `footprint=<voxels>` (optional attribute parsed by
-  `parseFloraAttribute`; `CFloraEntry::FootprintRadius`; default 0 = check
-  disabled). The value is `3D.Bounding Radius` of the legacy `.plant` form
+- **Data**: every entry of the shipped `BigFlora`/`SmallFlora` lists
+  (including water species after the unified-list merge) carries
+  `footprint=<voxels>` (optional attribute parsed by `parseFloraAttribute`;
+  `CFloraEntry::FootprintRadius`; default 0 = check disabled). The value is
+  `3D.Bounding Radius` of the legacy `.plant` form
   (`ryzomcore/leveldesign/game_elem/plant/ecosystem/<biome>/*.plant`) in
-  metres × 2 voxels/m, rounded to 3 decimals. All shipped entries resolve
-  (no shape-AABB fallback was needed).
+  metres × 2 voxels/m, **halved** (Bounding Radius covers the whole plant
+  volume/canopy, not just the ground footprint), rounded to 3 decimals. All
+  shipped entries resolve (no shape-AABB fallback was needed).
+- **Unified water modes**: there is no separate `WaterFlora` list/member/
+  getter any more. Every flora entry of `BigFlora`/`SmallFlora` (and
+  `MicroLife`, see §7) supports `onwater=no|surface|bed`, default `no`
+  (`EFloraWaterMode`; helpers `isWater()`, `matchesColumn(flooded)`,
+  `rootsOnWaterSurface()`). Dry columns pick only `no` entries; flooded
+  columns pick only `surface`/`bed` entries (land entries are never planted
+  underwater and water entries never on dry ground). The `WaterFloraDepth`
+  gate still applies to flooded columns for both big and small flora. The
+  shipped `lakes.cfg` `WaterFlora` entries were appended to `BigFlora`
+  (now 29 entries: 14 land `no`, 4 `surface` — 28720 kelp a, 28976 kelp b,
+  29744 champiflot, 33328 sailtree — and 11 `bed`, including wigweed 33840).
 - **Harvest** (`pipeline/client_dev/flora_widening/harvest_plant_footprints.py`,
   re-runnable; cfgs carry the full values so nothing lives only in script
-  output): desert 22 entries `0.8..22` voxels; forest 18 `1.6..20`; jungle 13
-  `1.6..30`; lakes 32 (incl. 15 WaterFlora) `1..44`; prime_roots 26
-  `0.8..30`; all `missing=[]`. Lists are fully quoted (NeL list typing rule,
-  §1). Pinned examples: desert baobab 48 → 13, forest birch 11312 → 4,
-  lakes sailtree 33328 → 7, kelp 28720 → 3.4.
+  output): desert 22 entries `0.4..11` voxels; forest 18 `0.8..10`; jungle 13
+  `0.8..15`; lakes 29 (14 land + 15 merged water) `0.5..22`; prime_roots 26
+  `0.4..15`; all `missing=[]`. Lists are fully quoted (NeL list typing rule,
+  §1). Pinned examples: desert baobab 48 → 6.5, forest birch 11312 → 2,
+  lakes sailtree 33328 → 3.5, kelp 28720 → 1.7.
 - **Check** (`CMapGen::isFloraFootprintValid`, called from `generateTrees`
-  after `pickFloraEntry` for big/small/water flora): 8 ring samples (same
-  layout as `isWellPlaced`) at radius `FootprintRadius` voxels, bilinearly
-  sampled in `m_softFloorZMap`; rejects when any sample differs from the
-  centre column's soft-floor height by more than 0.8 m = **1.6 voxels**, or
-  when the centre/sample has non-finite ground. Corners outside the cached
-  extended work map (`g_AdditionnalBorder = 5`, smaller than the largest
-  footprint) are evaluated on demand with `computeSoftFloorZFromNoise`
-  (same formula as `cacheTerrainLevel`, shared `adjustSoilAmount`), so chunk
-  borders neither reject nor clamp big trees.
+  after `pickFloraEntry` for big/small flora): **4 cardinal** ring samples
+  (0/90/180/270 degrees) at radius `FootprintRadius` voxels, bilinearly
+  sampled in `m_softFloorZMap` (tree generation was slower with the legacy
+  8 samples); rejects when any sample differs from the centre column's
+  soft-floor height by more than 0.8 m = **1.6 voxels**, or when the
+  centre/sample has non-finite ground. Radii **below 1 voxel** (0.5 m) skip
+  the ring check entirely: the circle is sub-voxel and meaningless, so the
+  check just wastes map samples. Corners outside the cached extended work
+  map (`g_AdditionnalBorder = 5`, smaller than the largest footprint) are
+  evaluated on demand with `computeSoftFloorZFromNoise` (same formula as
+  `cacheTerrainLevel`, shared `adjustSoilAmount`), so chunk borders neither
+  reject nor clamp big trees.
+- **Spacing / overlap**: `generateTrees` also keeps a chunk-local list of
+  already planted big/small plants with their `FootprintRadius`; a later
+  candidate is rejected when `dx² + dy² < (rCandidate + rOther)²` (strict
+  overlap; entries with combined radius ≤ 0 do not constrain each other).
+  This uses the same footprint radius as the slope check and applies across
+  big and small flora in the chunk; cross-chunk pairs are not checked.
 - **Surface water plants** (`onwater=surface`, flooded columns only): the
   footprint is checked against the shared water plane
   (`DynWater::WaterLevelVoxel`, voxel z 0) instead of the lake bed. Every
   sample corner below the plane is clamped to the plane, so submerged bed
   slope/depth is ignored while terrain rising above the plane is still
   compared to the 1.6-voxel tolerance (a floating plant cannot overhang dry
-  shore). Missing/non-finite ground still rejects.
-- **Defaults / determinism**: radius 0 returns true before touching the maps,
-  keeping unmodified cfgs byte-identical; the check runs after the single
-  species RNG draw, so the per-attempt draw count and sequence are unchanged.
+  shore). Missing/non-finite ground still rejects. The client still roots
+  `surface` entries at the plane (`rootsOnWaterSurface()`) and `bed`
+  entries on the lake bed.
+- **Defaults / determinism**: radius 0 returns true before touching the maps
+  and contributes no spacing radius; the check runs after the single species
+  RNG draw. The unified column filter consumes one draw when at least one
+  entry matches the column and none when no entry matches, preserving the
+  old per-column draw count.
 - **Cache**: `CMapCacheManagerImpl::s_ChunkSaveVersion` bumped **5 → 6** (the
   shipped `footprint=` attrs reject steep candidates, changing planted
-  `Voxel::Object` cells), then **6 → 7** for the surface-plant water-level
-  footprint rule (changes which water plants are planted).
+  `Voxel::Object` cells), **6 → 7** for the surface-plant water-level
+  footprint rule, and **7 → 8** for the P6 follow-ups (halved radii, 4
+  samples, sub-voxel skip, unified `onwater` lists, spacing check).
 - **Tests**: `DynworldWater.FloraFootprintCheckHonorsSlopeToleranceAndMissingGround`
   (radius 0, flat pass, 1 voxel / 1.5 voxel pass, 2.5 voxel reject, NaN
-  sample/centre reject, surface mode ignores bed slope below 0 and still
-  rejects shore rise > 1.6 / NaN), `GenerateTreesRejectsSlopedFootprints`
-  (flat plants, checkerboard cliffs reject all big candidates),
-  `GenerateTreesSurfaceWaterFootprintIgnoresBedSlope` (steep submerged bed
-  plants surface water flora; checkerboard shore above the plane rejects
-  them), `FloraFootprintAttrsAreParsed` (parse/default/invalid-entry), and
-  the shipped-cfg pin in `ShippedEnvironmentCfgsParseWithFloraData`.
+  sample/centre reject, sub-1 radius skip, surface mode ignores bed slope
+  below 0 and still rejects shore rise > 1.6 / NaN),
+  `GenerateTreesRejectsSlopedFootprints` (flat plants, repeating cliffs
+  reject all big candidates), `GenerateTreesSurfaceWaterFootprintIgnoresBedSlope`
+  (steep submerged bed plants surface water flora; dry/flooded steps above
+  the plane reject them), `GenerateTreesSpacingRejectsOverlappingFootprints`
+  (all planted big/small pairs are at least combined-radius apart),
+  `GenerateTreesPlantsWaterFloraOnFloodedColumns`,
+  `GenerateTreesSkipsFloodedColumnsWithoutWaterFlora`,
+  `GenerateTreesFiltersSmallFloraByWaterMode`,
+  `FloraEntriesDefaultToDryLand`, `FloraEntryAttributesAreParsed` (tri-state
+  parse/default/invalid-entry), and the shipped-cfg pins in
+  `ShippedEnvironmentCfgsParseWithFloraData` (lakes list sizes/modes, halved
+  footprint values, MicroLife mode counts).

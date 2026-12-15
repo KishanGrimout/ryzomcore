@@ -352,9 +352,10 @@
   signature: `Trashed data for chunk %u`).
   **DONE 2026-12-15** (knowledge in `docs/DynFlora.md` §10):
   `pipeline/client_dev/flora_widening/harvest_plant_footprints.py` wrote
-  `footprint=` on every shipped Big/Small/Water-flora entry (desert 22
-  `0.8..22` voxels, forest 18 `1.6..20`, jungle 13 `1.6..30`, lakes 32
-  `1..44`, prime_roots 26 `0.8..30`; all resolved, no fallback). Mapgen
+  `footprint=` on every shipped Big/Small/Water-flora entry (initial values
+  desert 22 `0.8..22` voxels, forest 18 `1.6..20`, jungle 13 `1.6..30`,
+  lakes 32 `1..44`, prime_roots 26 `0.8..30`; all resolved, no fallback;
+  later halved in the follow-ups below). Mapgen
   `isFloraFootprintValid` samples 8 ring points bilinearly in
   `m_softFloorZMap` at `FootprintRadius`, rejecting differences above the
   legacy 0.8 m = 1.6 voxel tolerance or missing (non-finite) ground;
@@ -379,26 +380,40 @@
     `FloraFootprintCheckHonorsSlopeToleranceAndMissingGround` (surface
     assertions) and `GenerateTreesSurfaceWaterFootprintIgnoresBedSlope`.
     Knowledge in `docs/DynFlora.md` §10.
-  - Shipped `footprint=` radii look too large; they should probably be
-    halved (Bounding Radius covers the whole plant volume/canopy, not just
-    the ground footprint). **NOT yet implemented.**
-  - Small footprints should skip the 8-point ring check (cheap/no meaningful
-    circle at tiny radii; avoids useless map samples). **NOT yet
-    implemented.**
-  - Tree generation looks slower than before; 4 ring samples may be enough
-    instead of 8 (or sample count should scale with footprint size).
-    **NOT yet implemented.**
-  - `WaterFlora` should be merged into the unified flora lists (no separate
-    `WaterFlora` list), and **all** flora entries should carry a tri-state
-    `onwater=no|surface|bed` attribute with default `no` (currently only
-    `surface|bed` exists and is meaningful only on the separate
-    `WaterFlora` list). **NOT yet implemented.**
-  - `MicroLife` entries should get the same `onwater=no|surface|bed`
-    parameter (default `no`): the micro-life FX set includes underwater
-    fishes and serpents swimming at the surface. **NOT yet implemented.**
-  - The per-species footprint radius should also be used to prevent placing
-    plants too close to each other (spacing/overlap check between
-    candidates, in addition to the slope check). **NOT yet implemented.**
+  - **DONE 2026-12-15** - Shipped `footprint=` radii halved (Bounding Radius
+    covers the whole plant volume/canopy, not just the ground footprint), then
+    rounded; script formula updated (`radius_m * 0.5 * 2 voxels/m`). Ranges
+    now desert `0.4..11`, forest `0.8..10`, jungle `0.8..15`, lakes `0.5..22`
+    (29 merged entries), prime_roots `0.4..15`.
+  - **DONE 2026-12-15** - Small footprints skip the ring check: radii below
+    1 voxel (`kFloraFootprintMinRadius`) return true immediately, avoiding
+    useless map samples for sub-voxel circles (0 remains fully disabled).
+  - **DONE 2026-12-15** - Tree generation ring samples reduced from 8 to 4
+    cardinal samples (`kFloraFootprintSampleCount = 4`).
+  - **DONE 2026-12-15** - `WaterFlora` merged into the unified
+    `BigFlora`/`SmallFlora` lists (list, members, getters and
+    `WaterFloraPutOnWater` removed); all flora entries carry tri-state
+    `onwater=no|surface|bed` with default `no` (`EFloraWaterMode`,
+    `isWater()`, `matchesColumn()`, `rootsOnWaterSurface()`). Dry columns
+    pick only `no`, flooded columns only `surface`/`bed`; `WaterFloraDepth`
+    applies to both big and small flooded loops. Lakes' 15 former water
+    entries appended to `BigFlora` with explicit modes (4 surface, 11 bed).
+  - **DONE 2026-12-15** - `MicroLife` entries carry the same
+    `onwater=no|surface|bed` (default `no`): column flooding filters eligible
+    entries; `surface` spawns at `DynWater::planeWorldZ() + ZOffset`,
+    `bed`/`no` at ground + `ZOffset`; FX-sheet `AlignOnWater` no longer drives
+    placement. Shipped annotations: desert 4 surface + 1 bed (fishes),
+    forest 2 surface, jungle 1 surface, lakes 3 surface + 2 bed (fishes).
+  - **DONE 2026-12-15** - Per-species footprint radius also prevents plants
+    being placed too close: chunk-local `placedFlora` list, rejects a
+    candidate when its footprint strictly overlaps an already planted
+    big/small entry (`dx^2 + dy^2 < (rCand + rOther)^2`), across both lists.
+  - All follow-ups together bumped `s_ChunkSaveVersion` 7→8. Tests updated
+    and extended: water suite 16 green (unified modes, small-flora water
+    filter, sub-voxel skip, spacing), environment-definition suite 10 green
+    (dry default, tri-state parse, merged lakes, halved pins, MicroLife
+    modes); client Release builds clean. Knowledge consolidated in
+    `docs/DynFlora.md` §10 and §7, `docs/DynWater.md`.
 - **P7 — Flora list widening** (data only, D9): harvest the `.flora` plants
   per ecosystem, resolve them through the audit chain, propose the survivors
   per biome with source-`Density`-derived weights, review and ship the

@@ -59,39 +59,47 @@ ended up standing at the bottom of lakes and the ocean.
 The placement rule now uses the same flood predicate as the fill
 (`isFloodedColumn()`, a thin wrapper over `getWaterFillRange()`, both in
 `mapgen.h`), checked after the existing `posZ` range test and before the flora-id
-pick:
+pick. There is no separate `WaterFlora` list: every entry of the unified
+`BigFlora`/`SmallFlora` lists carries `onwater=no|surface|bed` (default `no`,
+`EFloraWaterMode`), and columns select matching entries:
 
-| Column | Environment | Result |
+| Column | Entry mode | Result |
 |---|---|---|
-| flooded | declares `WaterFlora` | picks from `getWaterFloraSheetIds()` instead of `BigFlora` |
-| flooded | no `WaterFlora` | candidate skipped (no `Object` voxel) |
-| dry | any | unchanged `BigFlora` behavior |
+| flooded | `onwater=surface` or `bed` | eligible for the pick; `surface` roots at the shared water plane, `bed` on the lake bed |
+| flooded | `onwater=no` | never planted underwater |
+| dry | `onwater=no` | normal land placement |
+| dry | `onwater=surface` or `bed` | never planted on dry ground |
 
-- `WaterFlora` is parsed by `CEnvironmentDefinition` like the other flora lists
-  and exposed as `getWaterFloraSheetIds()`. The var is optional: an environment
-  without it keeps an empty list. `environments/lakes.cfg` is the shipped
-  environment that declares one (kelp, aquabole, sailtree, wigweed, champiflot,
-  aquafeather).
-- The shipped list was audited for real assets (2026-12-13): the ids
+- A flooded column with no matching `surface`/`bed` entry in its environment
+  simply plants nothing (no `Object` voxel). This applies to both big and small
+  flora; the `WaterFloraDepth` gate (voxels of water above the bed) also applies
+  to both flooded loops.
+- `environments/lakes.cfg` is the shipped environment with water species:
+  its former `WaterFlora` entries were merged into `BigFlora` with explicit
+  `onwater=surface|bed` (4 surface floaters, 11 bed-rooted including wigweed).
+  Desert/forest/jungle water species are annotated the same way where present;
+  MicroLife entries carry the same tri-state (`docs/DynFlora.md` §7).
+- The shipped water list was audited for real assets (2026-12-13): the ids
   `tr_s2_aquabole_a` (29232), `tr_s2_nenufly_b` (31536) and `tr_s2_sailtree_b`
   (33584) name plant sheets that the client data does not contain (runtime
   `Sheet Id … is unknown or not a plant sheet`), so they were removed and every
   flooded column now picks a loadable species. Full chain and the remaining
   cosmetic texture gap (`tr_s1_kelp_a_X` in the aquafeather shapes):
   `docs/DynFlora.md`.
-- The small-flora loop skips flooded columns unconditionally: water flora are big
-  plants and submerged grass is never wanted. Shipped `SmallFlora` lists are
-  empty, so this is a guard rail rather than a visible change.
 - Placement stays at `floor(softFloorZMap) + 1` (the lakebed), like land flora;
   `generateWater` preserves `Object` cells, so the two passes do not interact.
-- Dry columns keep the exact pre-existing code path and RNG call order; the
-  flooded branch only changes which sheet-id list is used (or skips the
-  candidate), so no global RNG-order invariant is claimed.
+  The client lifts `onwater=surface` instances to the shared water plane
+  (`rootsOnWaterSurface()`); `bed` entries stay on the lake bed.
+- Dry/flooded species selection consumes one RNG draw when at least one entry
+  matches the column and none when no entry matches; the footprint/spacing
+  checks run after the species draw. No global RNG-sequence guarantee is
+  claimed for cfgs whose unified list changes which entries are eligible.
 - Generated content changes, so `CMapCacheManagerImpl::s_ChunkSaveVersion` was
   bumped (1 → 2) — same law as the water pass — and chunks cached with underwater
   land flora are discarded and regenerated. The later flora sheet-id audit
   (removed unresolvable ids, `prime_roots` list now parsed) bumped it again
-  (2 → 3): `docs/DynFlora.md`.
+  (2 → 3), and the P6 footprint/unified-mode changes bumped it through 6/7/8:
+  `docs/DynFlora.md` §10.
 
 ## The single water plane
 
@@ -299,20 +307,24 @@ Outside a dyn session the command reports that no dyn continent is selected.
 ## Validation status
 
 - Unit tests (`ryzom_dynworld_water_test`): fill range, synthetic
-  chunk fill (dry/shoreline/deep), the underwater flora rule (flooded column with
-  `WaterFlora` plants only water ids, flooded column without it plants nothing,
-  dry columns keep BigFlora, flooded columns skip small flora), extraction never
-  yields a Liquid material, the LOD terrain-sample predicate, `isWaterPosition`
-  for deep water, shallow water, land, dry columns and the body-height gate
-  (within the entry drop = water, above it = land), and the
+  chunk fill (dry/shoreline/deep), the unified water-mode flora rule (flooded
+  columns plant only `onwater=surface|bed` entries, dry columns only
+  `onwater=no` entries, flooded columns without a matching entry plant nothing,
+  small flora filtered the same way), footprint/slope checks (4-sample ring,
+  sub-voxel skip, water-level surface rule) and footprint spacing,
+  extraction never yields a Liquid material, the LOD terrain-sample predicate,
+  `isWaterPosition` for deep water, shallow water, land, dry columns and the
+  body-height gate (within the entry drop = water, above it = land), and the
   shipped-environment terrain sampling above. Green.
 - Move-collision tests (`ryzom_dynworld_move_collision_test`, 30 tests) green,
   including the bank-entry pair: a one-metre bank step into water is allowed,
   a tall rim over a water-filled hole is refused (`WalkingIntoWaterFromATallRimIsRefused`,
   the rim-snap regression test).
-- `ryzom_dynworld_environment_definition_test` (2 tests): the base config load
-  plus the optional `WaterFlora` parse (declared list parsed in order, absent var
-  leaves it empty). Green.
+- `ryzom_dynworld_environment_definition_test` (10 tests): base config load,
+  unified dry-default and tri-state `onwater=no|surface|bed` parse for flora
+  and MicroLife, malformed entry rejection, placement/scale/footprint attrs
+  and shipped cfg pins (merged lakes list, halved footprints, MicroLife mode
+  counts). Green.
 - Build: `ryzom_client` (Release) relinked after the underwater flora change;
   the relinked client was run and confirmed working (2026-12-13).
 - First in-client run found the LOD downsampler manufacturing dense Liquid

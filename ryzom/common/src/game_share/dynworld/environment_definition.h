@@ -25,6 +25,23 @@
 #include "game_share/dynworld/mapgen/mapgen_params.h"
 
 /**
+ * Tri-state water placement/rooting mode shared by every flora list entry
+ * and by MicroLife (docs/DYNWORLD_FLORA_PARAMS_PLAN.md P6 follow-up):
+ *  - None: dry land only (default when no `onwater` attribute is present);
+ *  - Surface: flooded columns only, rooted at the shared water plane;
+ *  - Bed: flooded columns only, rooted on the lake bed (or, for MicroLife,
+ *    spawned underwater at the bed).
+ * There is no separate WaterFlora list any more: water plants live in the
+ * unified BigFlora/SmallFlora lists with this attribute.
+ */
+enum class EFloraWaterMode
+{
+	None = 0,
+	Surface,
+	Bed,
+};
+
+/**
  * One flora-list entry: sheet id plus the authored placement parameters
  * (docs/DYNWORLD_FLORA_PARAMS_PLAN.md, decisions D2/D8).
  *
@@ -34,31 +51,42 @@
  * `BigFlora = { "9520 w=0.6", "9008" }`:
  *  - `w=<float>`: species pick weight, legacy `floradensity.typ` scale
  *    (VeryRare 0.01 ... VeryDense 0.6; default 1 = uniform pick).
- *  - `onwater=<surface|bed>`: water flora only (WaterFlora list). `surface`
- *    roots the instance at the shared water plane (legacy `Put_On_Water`,
- *    export.cpp clamp), `bed` keeps the lakebed rooting. Default = the
- *    biome-level `WaterFloraPutOnWater` var.
+ *  - `onwater=<no|surface|bed>`: water placement mode (default `no`). `no`
+ *    plants the species on dry columns only; `surface`/`bed` plant it on
+ *    flooded columns only, rooted at the shared water plane (`surface`,
+ *    legacy `Put_On_Water`) or the lake bed (`bed`).
  *  - `footprint=<radius>`: footprint radius in voxels (2 voxels per metre),
- *    calibrated offline from the legacy `.plant` form's `3D.Bounding Radius`.
- *    When > 0, mapgen checks 8 ground samples on the footprint ring against
- *    the candidate column's soft-floor height and rejects the column when a
- *    sample differs by more than the legacy 0.8 m slope tolerance (or has no
- *    ground). 0 = no footprint check (pre-P6 behavior).
+ *    calibrated offline from the legacy `.plant` form's `3D.Bounding Radius`
+ *    and halved (the legacy radius covers the whole plant volume/canopy, not
+ *    just the ground footprint). When >= 1 voxel, mapgen checks 4 ground
+ *    samples on the footprint ring against the candidate column's soft-floor
+ *    height and rejects the column when a sample differs by more than the
+ *    legacy 0.8 m slope tolerance (or has no ground). The radius is also used
+ *    to reject candidates overlapping an already planted footprint. Radii
+ *    below 1 voxel skip the ring check; 0 disables the footprint entirely.
  */
 class CFloraEntry
 {
 public:
 	uint32 SheetId = 0;
 	float Weight = 1.f;
-	bool OnWaterSurface = false;
+	EFloraWaterMode WaterMode = EFloraWaterMode::None;
 	/// Per-species legacy scale range (envelope of the .flora forms that
 	/// reference the plant, docs/DynFlora.md 7). 0 = unset: the placement
 	/// then falls back to the biome FloraScaleMin/Max.
 	float ScaleMin = 0.f;
 	float ScaleMax = 0.f;
-	/// Per-species footprint / slope-check radius in voxels (D7/P6).
-	/// 0 = disabled: the candidate is placed without any footprint check.
+	/// Per-species footprint / slope-check / spacing radius in voxels
+	/// (D7/P6). 0 = disabled: the candidate is placed without any footprint
+	/// check and contributes no spacing radius.
 	float FootprintRadius = 0.f;
+
+	/// True when this entry is a water species (planted on flooded columns).
+	bool isWater() const { return WaterMode != EFloraWaterMode::None; }
+	/// True when the entry matches a dry or flooded column placement pass.
+	bool matchesColumn(bool flooded) const { return isWater() == flooded; }
+	/// True when a flooded placement roots at the water plane.
+	bool rootsOnWaterSurface() const { return WaterMode == EFloraWaterMode::Surface; }
 };
 
 class CEnvironmentDefinition
@@ -95,21 +123,18 @@ public:
 
 	/// \name Flora lists (D2/D8/D9).
 	/// The entries carry the authored parameters; the flat id accessors below
-	/// stay available (order preserved) for the existing callers.
+	/// stay available (order preserved) for the existing callers. Water
+	/// species are part of the same lists, selected per column by their
+	/// `onwater` mode.
 	// @{
 	const std::vector<CFloraEntry>& getBigFlora() const { return m_bigFlora; }
 	const std::vector<CFloraEntry>& getSmallFlora() const { return m_smallFlora; }
-	/// Big-plant candidates planted on flooded columns instead of the BigFlora
-	/// list (underwater flora: kelp, sailtree, aquabole, ...). Optional: empty
-	/// when the cfg declares none, and flooded columns then plant nothing.
-	const std::vector<CFloraEntry>& getWaterFlora() const { return m_waterFlora; }
 
 	const std::vector<uint32>& getBigFloraSheetIds() const { return m_bigFloraSheetIds; }
 	const std::vector<uint32>& getSmallFloraSheetIds() const { return m_smallFloraSheetIds; }
-	const std::vector<uint32>& getWaterFloraSheetIds() const { return m_waterFloraSheetIds; }
 
-	/// First flora entry carrying this sheet id, or nullptr. Searches the
-	/// water list, then big, then small (client-side per-instance lookup).
+	/// First flora entry carrying this sheet id, or nullptr. Searches big,
+	/// then small, then micro-life (client-side per-instance lookup).
 	const CFloraEntry* findFloraEntry(uint32 sheetId) const;
 	// @}
 
@@ -127,9 +152,6 @@ public:
 	/// column (D8).
 	sint32 getWaterFloraDepthMin() const { return m_waterFloraDepthMin; }
 	sint32 getWaterFloraDepthMax() const { return m_waterFloraDepthMax; }
-	/// Biome-level default rooting mode for water flora without an explicit
-	/// `onwater` attribute (D8; legacy per-sheet `Put_On_Water` equivalent).
-	bool getWaterFloraPutOnWater() const { return m_waterFloraPutOnWater; }
 	/// Ambient micro-life FX sources (D6/P5): plant sheets whose
 	/// current-season CSeasonFXSheet is handed to the stock CTimedFXManager.
 	/// Empty list = no micro-life in this biome (pre-plan behavior).
@@ -168,11 +190,9 @@ private:
 
 	std::vector<CFloraEntry> m_bigFlora;
 	std::vector<CFloraEntry> m_smallFlora;
-	std::vector<CFloraEntry> m_waterFlora;
 	std::vector<CFloraEntry> m_microLife;
 	std::vector<uint32> m_bigFloraSheetIds;
 	std::vector<uint32> m_smallFloraSheetIds;
-	std::vector<uint32> m_waterFloraSheetIds;
 	std::vector<uint32> m_microLifeSheetIds;
 
 	float m_bigFloraDensityMin = 0.f;
@@ -183,7 +203,6 @@ private:
 	float m_floraScaleMax = 1.f;
 	sint32 m_waterFloraDepthMin = 1;
 	sint32 m_waterFloraDepthMax = 0x7FFFFFFF;
-	bool m_waterFloraPutOnWater = false;
 	float m_microLifeThreshold = 0.5f;
 };
 

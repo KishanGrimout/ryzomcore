@@ -41,8 +41,9 @@ bool parseFloraAttribute(const std::string& key, const std::string& value, CFlor
 	}
 	else if (key == "onwater")
 	{
-		if (value == "surface") { entry.OnWaterSurface = true; return true; }
-		if (value == "bed") { entry.OnWaterSurface = false; return true; }
+		if (value == "no") { entry.WaterMode = EFloraWaterMode::None; return true; }
+		if (value == "surface") { entry.WaterMode = EFloraWaterMode::Surface; return true; }
+		if (value == "bed") { entry.WaterMode = EFloraWaterMode::Bed; return true; }
 	}
 	else if (key == "smin" || key == "smax")
 	{
@@ -75,8 +76,8 @@ bool parseFloraAttribute(const std::string& key, const std::string& value, CFlor
 void CEnvironmentDefinition::parseFloraList(const char* varName, std::vector<CFloraEntry>& entries, std::vector<uint32>& sheetIds)
 {
 	// A missing mandatory var throws out of initialize() on purpose (the
-	// legacy BigFlora/SmallFlora trap, docs/DynFlora.md 1); the caller wraps
-	// the optional WaterFlora list in its own try.
+	// legacy BigFlora/SmallFlora trap, docs/DynFlora.md 1); optional lists
+	// (MicroLife) are wrapped in their own try.
 	// NOTE: when any entry of the list carries attributes, EVERY entry must
 	// be quoted ("101", "202 w=0.5"). The NeL cfg parser types a list after
 	// its first element: a leading bare integer makes the var T_INT and each
@@ -163,16 +164,6 @@ void CEnvironmentDefinition::initialize(const char* defFilename)
 		parseFloraList("BigFlora", m_bigFlora, m_bigFloraSheetIds);
 		parseFloraList("SmallFlora", m_smallFlora, m_smallFloraSheetIds);
 
-		// Optional underwater flora list. Environments that declare none plant
-		// no big flora on flooded columns; flooded columns of an environment
-		// that declares one plant from this list instead of BigFlora
-		// (docs/DynWater.md).
-		try
-		{
-			parseFloraList("WaterFlora", m_waterFlora, m_waterFloraSheetIds);
-		}
-		catch (...) {}
-
 		// Optional placement parameters (docs/DYNWORLD_FLORA_PARAMS_PLAN.md
 		// D2/D8). Each parsed independently so a missing var skips nothing;
 		// the member defaults are the pre-plan hardcoded values.
@@ -209,12 +200,6 @@ void CEnvironmentDefinition::initialize(const char* defFilename)
 			CConfigFile::CVar& var = m_config.getVar("WaterFloraDepth");
 			m_waterFloraDepthMin = var.asInt(0);
 			m_waterFloraDepthMax = var.asInt(1);
-		}
-		catch (...) {}
-
-		try
-		{
-			m_waterFloraPutOnWater = m_config.getVar("WaterFloraPutOnWater").asInt() != 0;
 		}
 		catch (...) {}
 
@@ -260,9 +245,6 @@ void CEnvironmentDefinition::initialize(const char* defFilename)
 
 const CFloraEntry* CEnvironmentDefinition::findFloraEntry(uint32 sheetId) const
 {
-	for (const CFloraEntry& entry : m_waterFlora)
-		if (entry.SheetId == sheetId)
-			return &entry;
 	for (const CFloraEntry& entry : m_bigFlora)
 		if (entry.SheetId == sheetId)
 			return &entry;

@@ -93,7 +93,10 @@ public:
 	// the planted Voxel::Object cells.
 	// 7: surface water plants evaluate their footprint at the water level
 	// (ignoring submerged bed slope), changing which water plants are planted.
-	static const uint8 s_ChunkSaveVersion = 7;
+	// 8: P6 follow-ups — footprint radii halved, small footprints skip the
+	// ring check, 4 ring samples, unified flora lists with onwater=no|surface|bed
+	// and footprint-radius plant spacing (P6 follow-up), changing placement.
+	static const uint8 s_ChunkSaveVersion = 8;
 
 	CMapCacheManagerImpl(const char* dbPath)
 		: m_db(dbPath)

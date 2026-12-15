@@ -596,15 +596,14 @@ NLMISC_COMMAND(dyn_floraparams, "Dump the flora placement parameters and lists o
 		float bigMin, bigMax, smallMin, smallMax;
 		envDef->getBigFloraDensityRange(bigMin, bigMax);
 		envDef->getSmallFloraDensityRange(smallMin, smallMax);
-		nlinfo("ENV %u '%s': soil='%s' bigDensity=[%g,%g] smallDensity=[%g,%g] scale=[%g,%g] waterDepth=[%d,%d] waterPutOnWater=%d",
+		nlinfo("ENV %u '%s': soil='%s' bigDensity=[%g,%g] smallDensity=[%g,%g] scale=[%g,%g] waterDepth=[%d,%d]",
 			envId, envDef->getName(), envDef->getDefaultSoilName(),
 			bigMin, bigMax, smallMin, smallMax,
 			envDef->getFloraScaleMin(), envDef->getFloraScaleMax(),
-			envDef->getWaterFloraDepthMin(), envDef->getWaterFloraDepthMax(),
-			envDef->getWaterFloraPutOnWater() ? 1 : 0);
-		const char* listNames[3] = { "BigFlora", "SmallFlora", "WaterFlora" };
-		const std::vector<CFloraEntry>* lists[3] = { &envDef->getBigFlora(), &envDef->getSmallFlora(), &envDef->getWaterFlora() };
-		for (uint l = 0; l < 3; ++l)
+			envDef->getWaterFloraDepthMin(), envDef->getWaterFloraDepthMax());
+		const char* listNames[2] = { "BigFlora", "SmallFlora" };
+		const std::vector<CFloraEntry>* lists[2] = { &envDef->getBigFlora(), &envDef->getSmallFlora() };
+		for (uint l = 0; l < 2; ++l)
 		{
 			if (lists[l]->empty())
 			{
@@ -617,8 +616,10 @@ NLMISC_COMMAND(dyn_floraparams, "Dump the flora placement parameters and lists o
 				line += " " + std::to_string(entry.SheetId);
 				if (entry.Weight != 1.f)
 					line += "(w=" + std::to_string(entry.Weight) + ")";
-				if (l == 2)
-					line += entry.OnWaterSurface ? "[surface]" : "[bed]";
+				if (entry.WaterMode == EFloraWaterMode::Surface)
+					line += "[surface]";
+				else if (entry.WaterMode == EFloraWaterMode::Bed)
+					line += "[bed]";
 			}
 			nlinfo("%s", line.c_str());
 		}
@@ -657,6 +658,10 @@ NLMISC_COMMAND(dyn_microlife, "Dump the micro-life ambient FX data of every envi
 				line += " " + std::to_string(entry.SheetId);
 				if (entry.Weight != 1.f)
 					line += "(w=" + std::to_string(entry.Weight) + ")";
+				if (entry.WaterMode == EFloraWaterMode::Surface)
+					line += "[surface]";
+				else if (entry.WaterMode == EFloraWaterMode::Bed)
+					line += "[bed]";
 			}
 			nlinfo("%s", line.c_str());
 		}

@@ -61,8 +61,13 @@ namespace
 	/// 0.8 m, generate_primitive.cpp Z_THRESHOLD), converted to dynworld voxel
 	/// Z units: 2 voxels per metre => 1.6 voxels.
 	const float kFloraFootprintZThreshold = 0.8f * 2.f;
-	/// Same ring sample count as CExport::isWellPlaced.
-	const uint kFloraFootprintSampleCount = 8;
+	/// Ring sample count (P6 follow-up: 4 cardinal samples are enough and
+	/// halve the map-sampling cost of tree generation).
+	const uint kFloraFootprintSampleCount = 4;
+	/// Footprints smaller than one voxel (0.5 m) skip the ring check: the
+	/// circle is sub-voxel and samples only the candidate column's own
+	/// neighbourhood, so the check is meaningless and just wastes map samples.
+	const float kFloraFootprintMinRadius = 1.f;
 
 	/// Shared by cacheTerrainLevel and computeSoftFloorZFromNoise so the
 	/// cached and on-demand soft-floor formulas cannot drift apart.
@@ -788,16 +793,17 @@ float CMapGen::computeSoftFloorZFromNoise(sint globalX, sint globalY)
 }
 
 // Size-aware placement (docs/DYNWORLD_FLORA_PARAMS_PLAN.md D7/P6), modeled on
-// the legacy world-editor export check (CExport::isWellPlaced): 8 ground
+// the legacy world-editor export check (CExport::isWellPlaced): 4 ground
 // samples on a circle of the species' footprint radius around the candidate
 // column. A candidate is refused if any sample drops/rises more than the legacy
 // 0.8 m slope tolerance from the candidate column or if a sample has no ground.
+// Footprints below kFloraFootprintMinRadius skip the ring check entirely.
 // Surface water plants stand on the shared water plane, not on the submerged
 // bed, so their footprint is evaluated against DynWater::WaterLevelVoxel with
 // all bed heights below that level clamped to it (bed slope is ignored).
 bool CMapGen::isFloraFootprintValid(const CBlockMakeData& data, uint mapWidth, sint posX, sint posY, float footprintRadius, bool onWaterSurface)
 {
-	if (footprintRadius <= 0.f)
+	if (footprintRadius < kFloraFootprintMinRadius)
 		return true;
 
 	const sint border = (sint)g_AdditionnalBorder;
@@ -878,39 +884,63 @@ bool CMapGen::isFloraFootprintValid(const CBlockMakeData& data, uint mapWidth, s
  * (e.g. the forest weights w=102..461 scale to 1.4M). Weights are scaled by
  * 1024 with a floor of 1 so rare species (0.0001) still get picked.
  */
-static const CFloraEntry* pickFloraEntry(const std::vector<CFloraEntry>& entries, PseudoRandom& rand)
+static const CFloraEntry* pickFloraEntry(const std::vector<CFloraEntry>& entries, PseudoRandom& rand, bool flooded)
 {
-	if (entries.empty())
+	// Unified lists (P6 follow-up): entries are eligible for dry columns when
+	// their onwater mode is `no`, and for flooded columns when it is
+	// `surface` or `bed`. The weighted/uniform roll still consumes exactly one
+	// RNG draw when at least one entry is eligible, matching the old separate
+	// list behavior; a column with no eligible species consumes no draw.
+	uint32 eligibleCount = 0;
+	bool uniform = true;
+	uint64 totalWeight = 0;
+	uint64 firstWeight = 0;
+	for (const CFloraEntry& entry : entries)
+	{
+		if (!entry.matchesColumn(flooded))
+			continue;
+		const uint64 weight = std::max<uint64>(1, uint64(entry.Weight * 1024.f + 0.5f));
+		totalWeight += weight;
+		if (eligibleCount == 0)
+			firstWeight = weight;
+		else if (weight != firstWeight)
+			uniform = false;
+		++eligibleCount;
+	}
+	if (eligibleCount == 0)
 		return nullptr;
 
 	constexpr uint64 kRollBuckets = 32768; // PseudoRandom::next() range size
 
-	bool uniform = true;
-	uint64 totalWeight = 0;
-	uint64 firstWeight = 0;
-	for (size_t i = 0; i < entries.size(); ++i)
-	{
-		const uint64 weight = std::max<uint64>(1, uint64(entries[i].Weight * 1024.f + 0.5f));
-		totalWeight += weight;
-		if (i == 0)
-			firstWeight = weight;
-		else if (weight != firstWeight)
-			uniform = false;
-	}
-
 	if (uniform)
-		return &entries[rand.range(0, uint32(entries.size() - 1))];
+	{
+		uint32 target = rand.range(0, eligibleCount - 1);
+		for (const CFloraEntry& entry : entries)
+		{
+			if (!entry.matchesColumn(flooded))
+				continue;
+			if (target == 0)
+				return &entry;
+			--target;
+		}
+		return nullptr;
+	}
 
 	const uint64 roll = (uint64(rand.next()) * totalWeight) / kRollBuckets;
 	uint64 remaining = roll;
 	for (const CFloraEntry& entry : entries)
 	{
+		if (!entry.matchesColumn(flooded))
+			continue;
 		const uint64 weight = std::max<uint64>(1, uint64(entry.Weight * 1024.f + 0.5f));
 		if (remaining < weight)
 			return &entry;
 		remaining -= weight;
 	}
-	return &entries.back();
+	for (size_t i = entries.size(); i > 0; --i)
+		if (entries[i - 1].matchesColumn(flooded))
+			return &entries[i - 1];
+	return nullptr;
 }
 
 void CMapGen::generateTrees(CBlockMakeData& data)
@@ -948,6 +978,32 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 		centreEnvDef->getSmallFloraDensityRange(smallDensityMin, smallDensityMax);
 	}
 
+	// Per-species spacing/overlap check (P6 follow-up): remember the radius
+	// of every plant already written in this chunk so a later candidate whose
+	// footprint overlaps an earlier one is rejected. Chunk-local by design
+	// (cross-chunk candidates are not visited here).
+	struct CPlacedFlora
+	{
+		uint X;
+		uint Y;
+		float Radius;
+	};
+	std::vector<CPlacedFlora> placedFlora;
+	const auto isFloraSpacingValid = [&placedFlora](uint posX, uint posY, float radius)
+	{
+		for (const CPlacedFlora& other : placedFlora)
+		{
+			const float combined = radius + other.Radius;
+			if (combined <= 0.f)
+				continue;
+			const float dx = float(posX) - float(other.X);
+			const float dy = float(posY) - float(other.Y);
+			if (dx * dx + dy * dy < combined * combined)
+				return false;
+		}
+		return true;
+	};
+
 	float density = densityNoise.get(noiseX, noiseY) * (bigDensityMax - bigDensityMin) + bigDensityMin;
 	for (float i = 0; i < density; i += 1.f)
 	{
@@ -965,12 +1021,11 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 		Voxel::BiomeType bt = data.m_biomeMap[index];
 		const CEnvironmentDefinition* envDef = CMaterialLibrary::instance().getEnvironmentDef(bt);
 
-		// Flooded columns never carry land flora: an environment that declares
-		// WaterFlora plants those instead, one that declares none plants
-		// nothing here (docs/DynWater.md).
+		// Flooded columns select the species whose onwater mode is surface or
+		// bed; dry columns select the default (`no`) land species. An
+		// environment without water species simply plants nothing on flooded
+		// columns (docs/DynWater.md).
 		const bool flooded = isFloodedColumn(soilSurfaceZ, DynWater::WaterLevelVoxel);
-		const std::vector<CFloraEntry>& floraEntries = flooded
-			? envDef->getWaterFlora() : envDef->getBigFlora();
 
 		// Water flora depth gate (D8): only columns with enough water above
 		// the bed plant; the level is always the shared DynWater definition.
@@ -981,12 +1036,15 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 				continue;
 		}
 
-		const CFloraEntry* floraEntry = pickFloraEntry(floraEntries, rand);
+		const CFloraEntry* floraEntry = pickFloraEntry(envDef->getBigFlora(), rand, flooded);
 		if (floraEntry == nullptr)
 			continue;
 
-		if (!isFloraFootprintValid(data, mapWidth, posX, posY, floraEntry->FootprintRadius,
-				flooded && floraEntry->OnWaterSurface))
+		if (floraEntry->FootprintRadius >= kFloraFootprintMinRadius &&
+			!isFloraFootprintValid(data, mapWidth, posX, posY, floraEntry->FootprintRadius,
+				flooded && floraEntry->rootsOnWaterSurface()))
+			continue;
+		if (!isFloraSpacingValid(posX, posY, floraEntry->FootprintRadius))
 			continue;
 
 		treeVoxel.setSheetId(floraEntry->SheetId);
@@ -994,6 +1052,7 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 		data.m_chunk.setVoxel(posX, posY, posZ - data.m_region.getLowerZ(), treeVoxel);
 
 		data.m_hasObjects = true;
+		placedFlora.push_back({ posX, posY, floraEntry->FootprintRadius });
 	}
 
 	densityNoise.setSeed(seed * 2);
@@ -1011,22 +1070,31 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 		if (posZ < data.m_region.getLowerZ() || posZ > data.m_region.getUpperZ())
 			continue;
 
-		// Flooded columns plant no small flora either: water flora are big
-		// plants, and submerged grass is never wanted (docs/DynWater.md).
-		if (isFloodedColumn(soilSurfaceZ, DynWater::WaterLevelVoxel))
-			continue;
-
+		// Small flora follows the same per-column water-mode filter as big
+		// flora: land species (onwater=no) on dry columns, water species
+		// (onwater=surface|bed) on flooded columns.
+		const bool flooded = isFloodedColumn(soilSurfaceZ, DynWater::WaterLevelVoxel);
 		Voxel::BiomeType bt = data.m_biomeMap[index];
 		const CEnvironmentDefinition* envDef = CMaterialLibrary::instance().getEnvironmentDef(bt);
+		if (flooded)
+		{
+			const sint32 waterDepth = DynWater::WaterLevelVoxel - soilSurfaceZ;
+			if (envDef->getWaterFloraDepthMin() > waterDepth || waterDepth > envDef->getWaterFloraDepthMax())
+				continue;
+		}
 		const std::vector<CFloraEntry>& floraEntries = envDef->getSmallFlora();
 		if (floraEntries.empty())
 			continue;
 
-		const CFloraEntry* floraEntry = pickFloraEntry(floraEntries, rand);
+		const CFloraEntry* floraEntry = pickFloraEntry(floraEntries, rand, flooded);
 		if (floraEntry == nullptr)
 			continue;
 
-		if (!isFloraFootprintValid(data, mapWidth, posX, posY, floraEntry->FootprintRadius, false))
+		if (floraEntry->FootprintRadius >= kFloraFootprintMinRadius &&
+			!isFloraFootprintValid(data, mapWidth, posX, posY, floraEntry->FootprintRadius,
+				flooded && floraEntry->rootsOnWaterSurface()))
+			continue;
+		if (!isFloraSpacingValid(posX, posY, floraEntry->FootprintRadius))
 			continue;
 
 		treeVoxel.setSheetId(floraEntry->SheetId);
@@ -1034,6 +1102,7 @@ void CMapGen::generateTrees(CBlockMakeData& data)
 		data.m_chunk.setVoxel(posX, posY, posZ - data.m_region.getLowerZ(), treeVoxel);
 
 		data.m_hasObjects = true;
+		placedFlora.push_back({ posX, posY, floraEntry->FootprintRadius });
 	}
 }
 

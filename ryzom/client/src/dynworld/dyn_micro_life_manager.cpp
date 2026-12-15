@@ -182,6 +182,11 @@ void CDynMicroLifeManager::onSectorEnter(TGenericSectorId sectorId)
 				continue;
 			const std::vector<CFloraEntry>& entries = envDef->getMicroLife();
 
+			// Columns select the micro-life entries carrying the matching
+			// onwater mode: dry columns take `no` entries, flooded columns
+			// take `surface`/`bed` entries (docs/DynFlora.md 10).
+			const bool flooded = isFloodedColumn(soilVoxelZ, DynWater::WaterLevelVoxel);
+
 			// Noise gate (stock CMicroLifeManager semantics): spawn only
 			// where the coherent noise exceeds the environment threshold,
 			// so micro-life appears in patches.
@@ -192,7 +197,10 @@ void CDynMicroLifeManager::onSectorEnter(TGenericSectorId sectorId)
 			// Weighted species pick, deterministic per cell.
 			float totalWeight = 0.f;
 			for (const CFloraEntry& entry : entries)
-				totalWeight += std::max(1.f, entry.Weight);
+			{
+				if (entry.matchesColumn(flooded))
+					totalWeight += std::max(1.f, entry.Weight);
+			}
 			if (totalWeight <= 0.f)
 				continue;
 			const float pick = microLifeHashFraction(microLifeHash(vx, vy, MicroLifePickSalt ^ sectorId));
@@ -200,6 +208,8 @@ void CDynMicroLifeManager::onSectorEnter(TGenericSectorId sectorId)
 			const CFloraEntry* picked = nullptr;
 			for (const CFloraEntry& entry : entries)
 			{
+				if (!entry.matchesColumn(flooded))
+					continue;
 				roll -= std::max(1.f, entry.Weight);
 				if (roll < 0)
 				{
@@ -225,25 +235,18 @@ void CDynMicroLifeManager::onSectorEnter(TGenericSectorId sectorId)
 			if (!CDynContinent::MAP->getGroundHeight(TLoadingSector::InvalidId, cellCenter, groundZ))
 				continue;
 
-			// Flooded column: skip, unless the FX asks to align on water
-			// (then it floats on the shared dyn water plane). The soil
-			// surface voxel found by the environment scan feeds the shared
-			// flood rule (docs/DynWater.md).
-			if (isFloodedColumn(soilVoxelZ, DynWater::WaterLevelVoxel))
-			{
-				if (!sfs.AlignOnWater)
-					continue;
+			// Rooting follows the entry's onwater mode (the soil surface
+			// voxel found by the environment scan feeds the shared flood
+			// rule, docs/DynWater.md): `surface` floats on the shared dyn
+			// water plane, `bed` and dry `no` entries stay on the ground.
+			if (picked->WaterMode == EFloraWaterMode::Surface)
 				groundZ = DynWater::planeWorldZ();
-			}
 
 			CTimedFX newFX;
 #if !FINAL_VERSION
 			newFX.FromIG = false; // generated dynamically (stock debug flag)
 #endif
 			newFX.SpawnPosition = CVector(worldX, worldY, groundZ + sfs.ZOffset);
-
-			if (sfs.AlignOnWater)
-				newFX.SpawnPosition.z = DynWater::planeWorldZ() + sfs.ZOffset;
 
 			// Rotation: no landscape normal in the voxel world - keep it
 			// simple and only apply the around-K yaw when the sheet allows

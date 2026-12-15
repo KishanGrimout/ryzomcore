@@ -51,59 +51,50 @@ TEST(DynworldEnvironmentDefinitionTest, LoadsEnvironmentConfig)
     EXPECT_EQ(environment.getDefaultSoilId(), 55u);
 }
 
-// WaterFlora is an optional var: declared lists are parsed, an environment
-// without it keeps an empty list (flooded columns then plant nothing).
-TEST(DynworldEnvironmentDefinitionTest, WaterFloraIsOptional)
+// Unified flora lists (P6 follow-up): there is no separate WaterFlora var
+// any more. Entries without `onwater` default to dry land (`no`), and an
+// environment with no water species keeps working as before.
+TEST(DynworldEnvironmentDefinitionTest, FloraEntriesDefaultToDryLand)
 {
-    const auto fileName = std::string("ryzom_environment_water_flora_")
+    const auto fileName = std::string("ryzom_environment_dry_flora_")
         + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
         + ".cfg";
     const auto filePath = std::filesystem::temp_directory_path() / fileName;
+    std::ofstream configFile(filePath);
+    ASSERT_TRUE(configFile.is_open());
+    configFile << "Name = \"Dry Flora Environment\";\n"
+        << "Id = 4;\n"
+        << "DefaultSoil = \"Sand\";\n"
+        << "Seed = 7;\n"
+        << "WaterLevel = 0;\n"
+        << "BigFlora = { 11, 22 };\n"
+        << "SmallFlora = { 303 };\n";
+    configFile.close();
 
-    const auto writeConfig = [&filePath](bool withWaterFlora)
-    {
-        std::ofstream configFile(filePath);
-        EXPECT_TRUE(configFile.is_open());
-        configFile << "Name = \"Water Flora Environment\";\n"
-            << "Id = 4;\n"
-            << "DefaultSoil = \"Sand\";\n"
-            << "Seed = 7;\n"
-            << "WaterLevel = 0;\n"
-            << "BigFlora = { 11, 22 };\n"
-            << "SmallFlora = { };\n";
-        if (withWaterFlora)
-            configFile << "WaterFlora = { 101, 202, 303 };\n";
-        configFile.close();
-    };
-
-    // Declared: parsed in order.
-    writeConfig(true);
-    CEnvironmentDefinition withFlora;
-    withFlora.initialize(filePath.string().c_str());
-    ASSERT_EQ(withFlora.getWaterFloraSheetIds().size(), 3u);
-    EXPECT_EQ(withFlora.getWaterFloraSheetIds()[0], 101u);
-    EXPECT_EQ(withFlora.getWaterFloraSheetIds()[1], 202u);
-    EXPECT_EQ(withFlora.getWaterFloraSheetIds()[2], 303u);
-    // The land lists are unaffected.
-    ASSERT_EQ(withFlora.getBigFloraSheetIds().size(), 2u);
-    EXPECT_TRUE(withFlora.getSmallFloraSheetIds().empty());
-
-    // Absent: empty, and the rest of the config still loads.
-    writeConfig(false);
-    CEnvironmentDefinition withoutFlora;
-    withoutFlora.initialize(filePath.string().c_str());
-    EXPECT_TRUE(withoutFlora.getWaterFloraSheetIds().empty());
-    EXPECT_STREQ(withoutFlora.getName(), "Water Flora Environment");
-    ASSERT_EQ(withoutFlora.getBigFloraSheetIds().size(), 2u);
-
+    CEnvironmentDefinition environment;
+    environment.initialize(filePath.string().c_str());
     std::filesystem::remove(filePath);
+
+    ASSERT_EQ(environment.getBigFloraSheetIds().size(), 2u);
+    EXPECT_EQ(environment.getBigFloraSheetIds()[0], 11u);
+    EXPECT_EQ(environment.getBigFloraSheetIds()[1], 22u);
+    for (const CFloraEntry& entry : environment.getBigFlora())
+    {
+        EXPECT_EQ(entry.WaterMode, EFloraWaterMode::None);
+        EXPECT_FALSE(entry.isWater());
+        EXPECT_FALSE(entry.rootsOnWaterSurface());
+        EXPECT_TRUE(entry.matchesColumn(false));
+        EXPECT_FALSE(entry.matchesColumn(true));
+    }
+    ASSERT_EQ(environment.getSmallFlora().size(), 1u);
+    EXPECT_EQ(environment.getSmallFlora()[0].WaterMode, EFloraWaterMode::None);
 }
 
 // Flora list entries may carry key=value attributes (docs/
 // DYNWORLD_FLORA_PARAMS_PLAN.md D2/D8): w= species pick weight, onwater=
-// water rooting mode. Bare ids keep the defaults, a malformed entry is
-// skipped (it would plant an empty spot), and the flat id accessors keep the
-// cfg order.
+// water placement mode (no|surface|bed, default no). Bare ids keep the
+// defaults, a malformed entry is skipped (it would plant an empty spot), and
+// the flat id accessors keep the cfg order.
 TEST(DynworldEnvironmentDefinitionTest, FloraEntryAttributesAreParsed)
 {
     const auto fileName = std::string("ryzom_environment_flora_attrs_")
@@ -121,9 +112,9 @@ TEST(DynworldEnvironmentDefinitionTest, FloraEntryAttributesAreParsed)
         << "DefaultSoil = \"Sand\";\n"
         << "Seed = 1;\n"
         << "WaterLevel = 0;\n"
-        << "BigFlora = { \"101\", \"202 w=0.5\", \"303 w=2\" };\n"
-        << "SmallFlora = { };\n"
-        << "WaterFlora = { \"7001 onwater=surface\", \"7002\", \"7003 w=3 onwater=bed\" };\n";
+        << "BigFlora = { \"101\", \"202 w=0.5 onwater=no\", \"303 w=2 onwater=bed\" };\n"
+        << "SmallFlora = { \"404 onwater=surface\" };\n"
+        << "MicroLife = { \"505 onwater=bed\", \"506\" };\n";
     configFile.close();
 
     CEnvironmentDefinition environment;
@@ -138,22 +129,35 @@ TEST(DynworldEnvironmentDefinitionTest, FloraEntryAttributesAreParsed)
     EXPECT_FLOAT_EQ(environment.getBigFlora()[0].Weight, 1.f);
     EXPECT_FLOAT_EQ(environment.getBigFlora()[1].Weight, 0.5f);
     EXPECT_FLOAT_EQ(environment.getBigFlora()[2].Weight, 2.f);
-    EXPECT_FALSE(environment.getBigFlora()[0].OnWaterSurface);
+    EXPECT_EQ(environment.getBigFlora()[0].WaterMode, EFloraWaterMode::None);
+    EXPECT_EQ(environment.getBigFlora()[1].WaterMode, EFloraWaterMode::None);
+    EXPECT_EQ(environment.getBigFlora()[2].WaterMode, EFloraWaterMode::Bed);
+    EXPECT_TRUE(environment.getBigFlora()[2].isWater());
+    EXPECT_TRUE(environment.getBigFlora()[2].matchesColumn(true));
+    EXPECT_FALSE(environment.getBigFlora()[2].matchesColumn(false));
+    EXPECT_FALSE(environment.getBigFlora()[2].rootsOnWaterSurface());
 
-    // Water flora: per-species rooting modes.
-    ASSERT_EQ(environment.getWaterFlora().size(), 3u);
-    EXPECT_TRUE(environment.getWaterFlora()[0].OnWaterSurface);
-    EXPECT_FALSE(environment.getWaterFlora()[1].OnWaterSurface);
-    EXPECT_FALSE(environment.getWaterFlora()[2].OnWaterSurface);
-    EXPECT_FLOAT_EQ(environment.getWaterFlora()[2].Weight, 3.f);
+    // Small flora: surface water species live in the same unified list.
+    ASSERT_EQ(environment.getSmallFlora().size(), 1u);
+    EXPECT_EQ(environment.getSmallFlora()[0].WaterMode, EFloraWaterMode::Surface);
+    EXPECT_TRUE(environment.getSmallFlora()[0].rootsOnWaterSurface());
+    EXPECT_TRUE(environment.getSmallFlora()[0].matchesColumn(true));
 
-    // Lookup by sheet id, water list first.
-    const CFloraEntry* surface = environment.findFloraEntry(7001u);
+    // MicroLife: same tri-state, bare id stays dry land.
+    ASSERT_EQ(environment.getMicroLife().size(), 2u);
+    EXPECT_EQ(environment.getMicroLife()[0].WaterMode, EFloraWaterMode::Bed);
+    EXPECT_EQ(environment.getMicroLife()[1].WaterMode, EFloraWaterMode::None);
+
+    // Lookup by sheet id across the unified lists.
+    const CFloraEntry* surface = environment.findFloraEntry(404u);
     ASSERT_NE(surface, nullptr);
-    EXPECT_TRUE(surface->OnWaterSurface);
+    EXPECT_TRUE(surface->rootsOnWaterSurface());
     const CFloraEntry* land = environment.findFloraEntry(101u);
     ASSERT_NE(land, nullptr);
-    EXPECT_FALSE(land->OnWaterSurface);
+    EXPECT_EQ(land->WaterMode, EFloraWaterMode::None);
+    const CFloraEntry* waterBug = environment.findFloraEntry(505u);
+    ASSERT_NE(waterBug, nullptr);
+    EXPECT_EQ(waterBug->WaterMode, EFloraWaterMode::Bed);
     EXPECT_EQ(environment.findFloraEntry(999u), nullptr);
 
     // A malformed entry is refused, not planted as an empty spot.
@@ -164,7 +168,7 @@ TEST(DynworldEnvironmentDefinitionTest, FloraEntryAttributesAreParsed)
         << "DefaultSoil = \"Sand\";\n"
         << "Seed = 1;\n"
         << "WaterLevel = 0;\n"
-        << "BigFlora = { \"101\", \"notanid w=1\", \"202\" };\n"
+        << "BigFlora = { \"101\", \"notanid w=1\", \"202\", \"303 onwater=oops\" };\n"
         << "SmallFlora = { };\n";
     badFile.close();
     CEnvironmentDefinition badEnvironment;
@@ -209,7 +213,10 @@ TEST(DynworldEnvironmentDefinitionTest, FloraPlacementDefaultsReproduceLegacyBeh
     EXPECT_FLOAT_EQ(environment.getFloraScaleMax(), 1.f);
     EXPECT_EQ(environment.getWaterFloraDepthMin(), 1);
     EXPECT_EQ(environment.getWaterFloraDepthMax(), std::numeric_limits<sint32>::max());
-    EXPECT_FALSE(environment.getWaterFloraPutOnWater());
+    ASSERT_EQ(environment.getBigFlora().size(), 1u);
+    EXPECT_EQ(environment.getBigFlora()[0].WaterMode, EFloraWaterMode::None);
+    ASSERT_EQ(environment.getSmallFlora().size(), 1u);
+    EXPECT_EQ(environment.getSmallFlora()[0].WaterMode, EFloraWaterMode::None);
 }
 
 // The optional placement vars are each parsed independently (a missing one
@@ -237,8 +244,7 @@ TEST(DynworldEnvironmentDefinitionTest, FloraPlacementVarsAreParsed)
                 << "SmallFloraDensity = { 2, 9 };\n"
                 << "FloraScaleMin = 0.5;\n"
                 << "FloraScaleMax = 1.5;\n"
-                << "WaterFloraDepth = { 3, 10 };\n"
-                << "WaterFloraPutOnWater = 1;\n";
+                << "WaterFloraDepth = { 3, 10 };\n";
         configFile.close();
     };
 
@@ -256,7 +262,6 @@ TEST(DynworldEnvironmentDefinitionTest, FloraPlacementVarsAreParsed)
     EXPECT_FLOAT_EQ(withVars.getFloraScaleMax(), 1.5f);
     EXPECT_EQ(withVars.getWaterFloraDepthMin(), 3);
     EXPECT_EQ(withVars.getWaterFloraDepthMax(), 10);
-    EXPECT_TRUE(withVars.getWaterFloraPutOnWater());
 
     writeConfig(false);
     CEnvironmentDefinition withoutVars;
@@ -267,7 +272,8 @@ TEST(DynworldEnvironmentDefinitionTest, FloraPlacementVarsAreParsed)
     EXPECT_FLOAT_EQ(bigMax, 5.f);
     EXPECT_FLOAT_EQ(smallMin, 5.f);
     EXPECT_FLOAT_EQ(smallMax, 20.f);
-    EXPECT_TRUE(withoutVars.getWaterFloraSheetIds().empty());
+    EXPECT_EQ(withoutVars.getBigFlora().size(), 1u);
+    EXPECT_EQ(withoutVars.getSmallFlora().size(), 1u);
 
     std::filesystem::remove(filePath);
 }
@@ -300,7 +306,7 @@ TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsParseWithFloraData
         { "desert.cfg", { 22, 0 } },
         { "forest.cfg", { 11, 7 } },
         { "jungle.cfg", { 9, 4 } },
-        { "lakes.cfg", { 14, 3 } },
+        { "lakes.cfg", { 29, 3 } }, // 14 land + 15 water merged into BigFlora
         { "prime_roots.cfg", { 26, 0 } },
     };
     for (const auto& [cfg, counts] : bigSmall)
@@ -324,25 +330,35 @@ TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsParseWithFloraData
         }
     }
 
-    // lakes: widened WaterFlora with the legacy Put_On_Water floaters.
+    // lakes: the former WaterFlora entries are merged into BigFlora with an
+    // explicit onwater mode (surface = legacy Put_On_Water floaters, bed =
+    // lake-bed rooted), while the land entries keep the default dry mode.
     CEnvironmentDefinition lakes;
     lakes.initialize((envDir + "/lakes.cfg").c_str());
-    EXPECT_EQ(lakes.getWaterFloraSheetIds().size(), 15u);
-    size_t surfaceCount = 0;
-    for (const CFloraEntry& entry : lakes.getWaterFlora())
+    size_t lakeSurfaceCount = 0, lakeBedCount = 0, lakeLandCount = 0;
+    for (const CFloraEntry& entry : lakes.getBigFlora())
     {
         EXPECT_NE(entry.SheetId, 0u);
-        EXPECT_GT(entry.FootprintRadius, 0.f) << "WaterFlora without footprint";
-        if (entry.OnWaterSurface)
-            ++surfaceCount;
+        EXPECT_GT(entry.FootprintRadius, 0.f) << "merged lake flora without footprint";
+        if (entry.WaterMode == EFloraWaterMode::Surface)
+            ++lakeSurfaceCount;
+        else if (entry.WaterMode == EFloraWaterMode::Bed)
+            ++lakeBedCount;
+        else
+            ++lakeLandCount;
     }
-    EXPECT_EQ(surfaceCount, 4u); // kelp a/b, champiflot, sailtree (wigweed is bed-rooted)
+    EXPECT_EQ(lakeSurfaceCount, 4u); // kelp a/b, champiflot, sailtree
+    EXPECT_EQ(lakeBedCount, 11u);    // wigweed + aquabole/aquafeather/nenufly/trumpet...
+    EXPECT_EQ(lakeLandCount, 14u);
     const CFloraEntry* kelp = lakes.findFloraEntry(28720u);
     ASSERT_NE(kelp, nullptr);
-    EXPECT_TRUE(kelp->OnWaterSurface);
+    EXPECT_EQ(kelp->WaterMode, EFloraWaterMode::Surface);
     const CFloraEntry* trumpet = lakes.findFloraEntry(46896u);
     ASSERT_NE(trumpet, nullptr);
-    EXPECT_FALSE(trumpet->OnWaterSurface);
+    EXPECT_EQ(trumpet->WaterMode, EFloraWaterMode::Bed);
+    const CFloraEntry* wigweed = lakes.findFloraEntry(33840u);
+    ASSERT_NE(wigweed, nullptr);
+    EXPECT_EQ(wigweed->WaterMode, EFloraWaterMode::Bed);
 
     // per-biome legacy scale ranges
     EXPECT_FLOAT_EQ(lakes.getFloraScaleMin(), 0.5f);
@@ -363,7 +379,7 @@ TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsParseWithFloraData
     EXPECT_FLOAT_EQ(birch->ScaleMax, 2.5f);
     const CFloraEntry* sailtree = lakes.findFloraEntry(33328u);
     ASSERT_NE(sailtree, nullptr);
-    EXPECT_TRUE(sailtree->OnWaterSurface);
+    EXPECT_EQ(sailtree->WaterMode, EFloraWaterMode::Surface);
     EXPECT_FLOAT_EQ(sailtree->ScaleMin, 2.f);
     EXPECT_FLOAT_EQ(sailtree->ScaleMax, 3.6f);
     ASSERT_NE(kelp, nullptr);
@@ -375,43 +391,85 @@ TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsParseWithFloraData
     EXPECT_FLOAT_EQ(bareEntry->ScaleMax, 0.f);
 
     // P6/D7: per-species footprint radius in voxels, calibrated from the
-    // legacy .plant forms' 3D.Bounding Radius (2 voxels per metre). Pin a few
-    // representative values across biomes/lists: desert baobab 6.5 m -> 13,
-    // forest birch 2 m -> 4, lakes sailtree 3.5 m -> 7, kelp 1.7 m -> 3.4.
+    // legacy .plant forms' 3D.Bounding Radius (2 voxels per metre), halved
+    // because the legacy radius covers the whole plant volume/canopy rather
+    // than just the ground footprint (P6 follow-up). Pin a few representative
+    // values across biomes/lists: desert baobab 6.5 m -> 3.25 m -> 6.5 voxels,
+    // forest birch 2 m -> 1 m -> 2, lakes sailtree 3.5 m -> 1.75 m -> 3.5,
+    // kelp 1.7 m -> 0.85 m -> 1.7.
     const CFloraEntry* baobab = nullptr;
     {
         CEnvironmentDefinition desert;
         desert.initialize((envDir + "/desert.cfg").c_str());
         baobab = desert.findFloraEntry(48u);
         ASSERT_NE(baobab, nullptr);
-        EXPECT_FLOAT_EQ(baobab->FootprintRadius, 13.f);
+        EXPECT_FLOAT_EQ(baobab->FootprintRadius, 6.5f);
     }
-    EXPECT_FLOAT_EQ(birch->FootprintRadius, 4.f);
-    EXPECT_FLOAT_EQ(sailtree->FootprintRadius, 7.f);
-    EXPECT_FLOAT_EQ(kelp->FootprintRadius, 3.4f);
+    EXPECT_FLOAT_EQ(birch->FootprintRadius, 2.f);
+    EXPECT_FLOAT_EQ(sailtree->FootprintRadius, 3.5f);
+    EXPECT_FLOAT_EQ(kelp->FootprintRadius, 1.7f);
 
     // P5/D6: per-biome micro-life ambient FX lists (legacy FX-density
     // plants, all with a verified non-empty season FX in
     // plant.packed_sheets; fx_ju-ghosta/ghostb dropped there). Weights are
     // the stock default 1 (no MicroLifeWeight in the legacy forms).
-    const std::map<std::string, size_t> microLifeCounts = {
-        { "desert.cfg", 20 },
-        { "forest.cfg", 32 }, // curated: geyser + goo sub-biome FX excluded (commented out)
-        { "jungle.cfg", 27 },
-        { "lakes.cfg", 11 },
-        { "prime_roots.cfg", 0 },
+    struct CMicroLifePins
+    {
+        size_t Total;
+        size_t Surface;
+        size_t Bed;
     };
-    for (const auto& [cfg, count] : microLifeCounts)
+    const std::map<std::string, CMicroLifePins> microLifeCounts = {
+        { "desert.cfg", { 20, 4, 1 } }, // serpents/water serpents surface, fishes bed
+        { "forest.cfg", { 32, 2, 0 } }, // curated: geyser + goo sub-biome FX excluded (commented out)
+        { "jungle.cfg", { 27, 1, 0 } },
+        { "lakes.cfg", { 11, 3, 2 } },  // serpents surface, fish shoals bed
+        { "prime_roots.cfg", { 0, 0, 0 } },
+    };
+    for (const auto& [cfg, pins] : microLifeCounts)
     {
         CEnvironmentDefinition env;
         env.initialize((envDir + "/" + cfg).c_str());
-        EXPECT_EQ(env.getMicroLifeSheetIds().size(), count) << cfg;
+        EXPECT_EQ(env.getMicroLifeSheetIds().size(), pins.Total) << cfg;
         EXPECT_FLOAT_EQ(env.getMicroLifeThreshold(), 0.5f) << cfg;
+        size_t surfaceCount = 0, bedCount = 0;
         for (const CFloraEntry& entry : env.getMicroLife())
         {
             EXPECT_NE(entry.SheetId, 0u) << cfg << ": unresolved MicroLife entry";
             EXPECT_GE(entry.Weight, 1.f) << cfg << ": micro-life weight below 1";
+            if (entry.WaterMode == EFloraWaterMode::Surface)
+                ++surfaceCount;
+            else if (entry.WaterMode == EFloraWaterMode::Bed)
+                ++bedCount;
         }
+        EXPECT_EQ(surfaceCount, pins.Surface) << cfg;
+        EXPECT_EQ(bedCount, pins.Bed) << cfg;
+    }
+    {
+        CEnvironmentDefinition desert;
+        desert.initialize((envDir + "/desert.cfg").c_str());
+        const CFloraEntry* fishes = desert.findFloraEntry(60976u);
+        ASSERT_NE(fishes, nullptr);
+        EXPECT_EQ(fishes->WaterMode, EFloraWaterMode::Bed);
+        const CFloraEntry* serpent = desert.findFloraEntry(7984u);
+        ASSERT_NE(serpent, nullptr);
+        EXPECT_EQ(serpent->WaterMode, EFloraWaterMode::Surface);
+        const CFloraEntry* waterSerpent = desert.findFloraEntry(52016u);
+        ASSERT_NE(waterSerpent, nullptr);
+        EXPECT_EQ(waterSerpent->WaterMode, EFloraWaterMode::Surface);
+        const CFloraEntry* landBug = desert.findFloraEntry(51760u);
+        ASSERT_NE(landBug, nullptr);
+        EXPECT_EQ(landBug->WaterMode, EFloraWaterMode::None);
+    }
+    {
+        CEnvironmentDefinition lakes;
+        lakes.initialize((envDir + "/lakes.cfg").c_str());
+        const CFloraEntry* fish = lakes.findFloraEntry(56368u);
+        ASSERT_NE(fish, nullptr);
+        EXPECT_EQ(fish->WaterMode, EFloraWaterMode::Bed);
+        const CFloraEntry* cricket = lakes.findFloraEntry(61232u);
+        ASSERT_NE(cricket, nullptr);
+        EXPECT_EQ(cricket->WaterMode, EFloraWaterMode::None);
     }
 }
 
@@ -461,7 +519,7 @@ TEST(DynworldEnvironmentDefinitionTest, MicroLifeVarsAreParsed)
         << "WaterLevel = 0;\n"
         << "BigFlora = { 101 };\n"
         << "SmallFlora = { 202 };\n"
-        << "MicroLife = { \"707 w=2\", \"808\" };\n"
+        << "MicroLife = { \"707 w=2 onwater=bed\", \"808 onwater=surface\", \"909\" };\n"
         << "MicroLifeThreshold = 0.75;\n";
     configFile.close();
 
@@ -469,18 +527,24 @@ TEST(DynworldEnvironmentDefinitionTest, MicroLifeVarsAreParsed)
     environment.initialize(filePath.string().c_str());
     std::filesystem::remove(filePath);
 
-    ASSERT_EQ(environment.getMicroLifeSheetIds().size(), 2u);
+    ASSERT_EQ(environment.getMicroLifeSheetIds().size(), 3u);
     EXPECT_EQ(environment.getMicroLifeSheetIds()[0], 707u);
     EXPECT_EQ(environment.getMicroLifeSheetIds()[1], 808u);
-    ASSERT_EQ(environment.getMicroLife().size(), 2u);
+    EXPECT_EQ(environment.getMicroLifeSheetIds()[2], 909u);
+    ASSERT_EQ(environment.getMicroLife().size(), 3u);
     EXPECT_FLOAT_EQ(environment.getMicroLife()[0].Weight, 2.f);
     EXPECT_FLOAT_EQ(environment.getMicroLife()[1].Weight, 1.f);
+    EXPECT_FLOAT_EQ(environment.getMicroLife()[2].Weight, 1.f);
+    EXPECT_EQ(environment.getMicroLife()[0].WaterMode, EFloraWaterMode::Bed);
+    EXPECT_EQ(environment.getMicroLife()[1].WaterMode, EFloraWaterMode::Surface);
+    EXPECT_EQ(environment.getMicroLife()[2].WaterMode, EFloraWaterMode::None);
     EXPECT_FLOAT_EQ(environment.getMicroLifeThreshold(), 0.75f);
 
     // micro-life ids are reachable through the shared lookup
     const CFloraEntry* entry = environment.findFloraEntry(808u);
     ASSERT_NE(entry, nullptr);
     EXPECT_FLOAT_EQ(entry->Weight, 1.f);
+    EXPECT_EQ(entry->WaterMode, EFloraWaterMode::Surface);
 }
 
 // smin/smax on a flora entry carries the per-species legacy form-scale
