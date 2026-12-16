@@ -227,6 +227,111 @@ micro-life:
 - **Debug**: `dyn_microlife` dumps every environment's threshold and
   MicroLife list, tagging `surface`/`bed` entries.
 
+### 7.1 "Fish outside the water" — fish FX behavior vs placement (2026-12-16)
+
+Observed in Lakes near voxel (43831, -68606): fish FX visible outside the
+water. Investigation conclusion — the fish **are** the entries named for it
+(lakes `MicroLife` 56368/56624, `FX_tr-fishes`/`FX_tr-fishesb.plant`, both
+`onwater=bed`); placement gating is correct, but two effects make the fish
+read as out of the water near the shore:
+
+1. **The FX itself is a leaping-fish system, by legacy design.** `Tr-Fishes.ps`
+   / `Tr-FishesB.ps` (legacy `SFX/environment`) emit `FishPart` ribbon fish
+   from a `CPSEmitterRectangle` with a `CPSSpring` + `CPSBrownianForce`: the
+   fish arc above the FX origin and fall back (FishesB adds `bulles` bubbles
+   with `CPSZonePlane` surface interaction). Legacy used them in
+   `tr_aquafaune_water_fx.flora` — fish jumping out of lakes is the intended
+   look. The plant sheets carry `ZOffset = 0`, so the origin is the bed.
+2. **Micro-life has no water-depth gate.** Flora flooded placements respect
+   `WaterFloraDepth = { Min, Max }` (D8, mapgen), but `CDynMicroLifeManager`
+   only checks `isFloodedColumn` — 1 water voxel (0.25–0.5 m) is enough. At
+   the shore rim the fish origin sits 0.25–0.5 m under the plane and the
+   leap arc is therefore mostly **above** the surface, over the shallow water
+   and the beach. In deeper water the same arc stays submerged and reads
+   correctly.
+
+Secondary placement quirk (same manager): the flood/environment gate is
+evaluated at the **cell-center column** `(vx, vy)` while the spawn point is
+jittered up to ±0.75 m (`MicroLifeOffsetSalt` sub-cell offset) — a cell whose
+center column is flooded can root its FX on dry beach ground. `bed` entries
+root at `getGroundHeight` (4-column bilinear blend), which can also sit above
+the water plane right at a steep shore.
+
+Possible follow-ups if the shore visual is deemed wrong: gate `bed` micro-life
+entries on a minimum water depth (reuse the `WaterFloraDepth.Min` semantics or
+a micro-life-specific constant), and/or evaluate the flood gate at the jittered
+spawn position instead of the cell center.
+
+### 7.2 Coordinate audit of `CDynMicroLifeManager::onSectorEnter` (2026-12-16)
+
+Follow-up after fish were also seen **far from shore** (mid-lake, near voxel
+(43831, -68606, 5) ≈ 2.5 m above the water plane): full audit of the spawn
+math — **no placement bug, no world/voxel confusion**:
+
+- Region bounds are global voxel coords (`CSector::getRegion`, multiples of
+  `SideSizeInVoxels = 128`); `VoxelSize = 0.5` (`CSector<6>`,
+  `VoxelSizeShift = 1`). `(voxel + 0.5) * VoxelSize` is the same
+  voxel→world convention as the flora placement (`dyn_instance_group_user.cpp`),
+  which renders correctly.
+- `getGroundHeight(InvalidId, ...)` treats its input as global world meters
+  (`getDoubleGlobalPosition` returns `estimated` unchanged for `InvalidId`) —
+  the manager passes global world coords, correct.
+- Water voxels carry **density 0** (mapgen `fillWater`) and the ground field
+  (`getGroundFieldDensity` = raw density) ignores them, so `getGroundHeight`
+  descends through the water column and crosses at the **real bed** — `bed`
+  rooting is the bed, not the water surface.
+- `CTimedFX::SpawnPosition` is absolute world (identity-matrix translate in
+  `getInstanceMatrix`, same as the stock callers: tile-corner barycenters and
+  IG instance positions). The only horizontal offset is the deterministic
+  ±0.75 m sub-cell jitter.
+
+⇒ Mid-lake fish above the surface are the FX's own motion: the spring-driven
+leap arcs 1–4 m above the bed origin (the `Tr-Fishes.ps` float gradient tops
+at ≈ 4.35 m), so with the origin on the bed a few meters down, the fish spend
+the top of their arc in the air over open water. Verify in-game with the stock
+`dumpFXInfo` / `dumpFXToAdd` client commands: each spawned `tr-fishes*.ps`
+prints its `SpawnPosition` — compare it against the bed height at that spot
+(`dyn_microlife` lists the active sector groups).
+
+### 7.3 Fish on dry land: micro-life runs on underground IG z-layers (2026-12-16, supersedes § 7.2's "no placement bug" conclusion)
+
+`/dumpFXToRemove` showed `tr-fishes*.ps` origins at z = 5.9–15.7 m on columns
+that the cache proves are **dry hillside** (no water voxels, surface at
+voxels 13–25; decoded with `docs/scripts/read_sector.py`, format in
+`docs/DynVoxelSectorData.md`). The spawn math itself is sound (§ 7.2 audit);
+the gate is fed the wrong region:
+
+1. `CDynLandscapeIGManager::refreshZonesAround` (dyn_landscapeig_manager.cpp)
+   builds a box of half-size `g_igFar = 300 m` on **all three axes** and
+   `CMapBase::selectSectors` (map.hpp) enumerates sector ids for z as well:
+   with the player at sector z = 0, IG sectors for z ≈ −5…+4 are generated —
+   including the fully underground z = −1 slab (voxels z −128…−1).
+2. Every generated IG hooks micro-life (`onSectorEnter(id)`,
+   dyn_landscapeig_manager.cpp ~342), whatever its z layer.
+3. For the z = −1 sector the column scan starts at `region.getUpperZ()` =
+   voxel −1 and `soilVoxelZ` defaults to `region.getLowerZ()` = −128
+   (dyn_micro_life_manager.cpp ~175-176). On a dry hill column the first
+   voxel at −1 is Raw (hill interior) → `soilVoxelZ = −1` →
+   `isFloodedColumn(−1, 0)` = flooded → wet entries picked on dry land. The
+   "first Raw from above = surface" assumption only holds when the scan
+   starts above the terrain; underground regions violate it.
+4. `getGroundHeight(cellCenter.z = −0.25 m)` starts inside solid rock and
+   climbs to the hill surface — FX origins exactly at the hill height,
+   matching the dumped z values. Lake columns get fish from **both** the
+   z = 0 and z = −1 sectors (roughly doubled density).
+
+Independent bug found along the way: the candidate lattice
+`cellsPerSide = TLoadingSector::SideSizeInVoxels / MicroLifeCellVoxels` = 16
+(dyn_micro_life_manager.cpp ~153) is offset from the TIGSector region lower
+corner (128 voxels wide) — micro-life covers only 32×32 m of each 64×64 m IG
+sector, a quarter of the area.
+
+Proposed fix (pending): in `CDynMicroLifeManager::onSectorEnter`, skip
+sectors whose region does not contain the water-plane voxel
+(`region.getLowerZ() <= DynWater::WaterLevelVoxel <= region.getUpperZ()`),
+and compute `cellsPerSide` from `TIGSector::SideSizeInVoxels`.
+
+
 
 ## 8. Per-species scale (2026-12-14, DYNWORLD_FLORA_PARAMS_PLAN P4b)
 
