@@ -323,13 +323,35 @@ the gate is fed the wrong region:
 Independent bug found along the way: the candidate lattice
 `cellsPerSide = TLoadingSector::SideSizeInVoxels / MicroLifeCellVoxels` = 16
 (dyn_micro_life_manager.cpp ~153) is offset from the TIGSector region lower
-corner (128 voxels wide) — micro-life covers only 32×32 m of each 64×64 m IG
+corner (128 voxels wide) — micro-life covered only 32×32 m of each 64×64 m IG
 sector, a quarter of the area.
 
-Proposed fix (pending): in `CDynMicroLifeManager::onSectorEnter`, skip
-sectors whose region does not contain the water-plane voxel
-(`region.getLowerZ() <= DynWater::WaterLevelVoxel <= region.getUpperZ()`),
-and compute `cellsPerSide` from `TIGSector::SideSizeInVoxels`.
+Fix (2026-12-16, implemented in `CDynMicroLifeManager`):
+
+- **Column ownership test** in `lookupColumnEnvironment`: the column is
+  discarded when its scan-start voxel (`region.getUpperZ()`) is not Air. The
+  scan's "first Raw from above = soil surface" assumption only holds when it
+  starts above the terrain; underground layers start inside solid ground
+  (hill misfire) or water (lake doubling). With the test, every column is
+  owned by exactly one layer — the one whose region contains the air column
+  above the surface, at any altitude (a 100 m ground is handled by the
+  z = 1 layer, whose scan starts in air at voxel 255). Layers entirely above
+  the terrain already return nullptr ("no Raw found") and were never
+  spawning; flora placement is unaffected (it anchors on explicit `Object`
+  voxels written by mapgen just above real soil, never on a region-top scan).
+- **Lattice size**: `cellsPerSide` now derives from
+  `TIGSector::SideSizeInVoxels` (128 / 4 = 32 cells per side), covering the
+  full 64×64 m sector. Candidate count per group goes 256 → 1024; the
+  owning layer's column scans (air descent to the surface) are the same
+  length as before, and non-owning layers now cost one voxel read per
+  column instead of a full descent.
+
+SectorMetadata `IsFull`/`IsEmpty` chunk states were considered and rejected
+as the gate (they are per 64³ TLoadingSector chunk, not per TIGSector
+region, and water is deliberately transparent to them — mapgen.cpp
+`generateWater`: an all-water chunk is flagged `IsEmpty`). They remain
+usable as descent fast-paths only.
+
 
 
 

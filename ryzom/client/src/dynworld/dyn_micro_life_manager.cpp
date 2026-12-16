@@ -95,11 +95,27 @@ float microLifeNoise(float x, float y, float cellSize, uint64 salt)
  * dyn_instance_group_user.cpp). Returns nullptr when the column holds no
  * soil inside the region; outSoilVoxelZ then receives the soil surface voxel
  * z for the shared flood rule.
+ *
+ * Ownership test: the scan must START IN OPEN AIR. The micro-life groups are
+ * hooked per generated IG sector (dyn_landscapeig_manager.cpp), and IG
+ * sectors are selected as a 3D cube around the player, so underground z
+ * layers run this too (TIGSector z = -1 covers voxels -128..-1). For such a
+ * region the first Raw voxel is the interior of the ground, not a soil
+ * surface: the flood rule would then read a dry hill column as a deep
+ * submerged bed (fish FX rooted at the hill top, docs/DynFlora.md 7.3), and
+ * a lake column would spawn a duplicate of the z = 0 layer's group. Skipping
+ * columns whose start voxel is not Air hands every column to exactly one
+ * layer - the one whose region contains the air column above the surface,
+ * whatever the terrain altitude (a 100 m ground is owned by the z = 1
+ * layer, whose scan starts in air at voxel 255). "No Raw found" already
+ * returns nullptr below, which discards the higher layers that see only air.
  */
 const CEnvironmentDefinition* lookupColumnEnvironment(TVoxelPos pos, const TRegion& region, sint32& outSoilVoxelZ)
 {
 	if (CDynContinent::MAP == nullptr)
 		return nullptr;
+	if (CDynContinent::MAP->getVoxelAt(pos).getType() != Voxel::Air)
+		return nullptr; // scan would start inside solid ground or water
 	for (pos.z = std::max(pos.z, (sint32)region.getLowerZ()); pos.z >= (sint32)region.getLowerZ(); --pos.z)
 	{
 		Voxel v = CDynContinent::MAP->getVoxelAt(pos);
@@ -150,7 +166,12 @@ void CDynMicroLifeManager::onSectorEnter(TGenericSectorId sectorId)
 	// MicroLifeCellVoxels cell of the sector, at the cell center plus a
 	// deterministic sub-cell offset (derived from the cell coordinates, so
 	// every client computes the same position - not a per-frame jitter).
-	const uint32 cellsPerSide = TLoadingSector::SideSizeInVoxels / MicroLifeCellVoxels;
+	// The lattice is expressed relative to the TIGSector region (the sector
+	// this group belongs to), so the cell count must derive from the same
+	// sector type: TIGSector spans 128 voxels per side, TLoadingSector only
+	// 64 - the old 64-voxel lattice covered a quarter of the sector area
+	// (docs/DynFlora.md 7.3).
+	const uint32 cellsPerSide = CDynLandscapeIGManager::TIGSector::SideSizeInVoxels / MicroLifeCellVoxels;
 
 	static std::vector<CTimedFX> fxToSpawn; // static for fast alloc, like the stock manager
 	fxToSpawn.clear();
