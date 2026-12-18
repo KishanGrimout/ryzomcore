@@ -33,6 +33,7 @@
 #include "nel/3d/tile_vegetable_desc.h"
 #include "nel/3d/point_light.h"
 #include "nel/3d/water_reflection_manager.h"
+#include "nel/3d/shadow_map.h"
 #include "nel/misc/fast_floor.h"
 #include "nel/misc/path.h"
 #include "nel/misc/file.h"
@@ -977,6 +978,44 @@ bool CDynLandscape::ensureVegetShapeAtlasRemap(const std::string& shapeName, Vox
 }
 
 // ****************************************************************************
+void CDynLandscape::ensureVegetShapeDistanceFade(const std::string& shapeName) const
+{
+	if (_VegetableManager == nullptr)
+		return;
+
+	// One-shot per shape name (the manager caches shapes by name; the record
+	// must survive clear() like the atlas remap record).
+	if (m_vegetShapeFadeForced.insert(shapeName).second)
+	{
+		CVegetableShape* shape = _VegetableManager->getVegetableShape(shapeName);
+		if (shape == nullptr)
+		{
+			// Missing shape file: retry on the next IG creation of this name.
+			m_vegetShapeFadeForced.erase(shapeName);
+			return;
+		}
+
+		// Legacy ecosystems authored the .veget AlphaBlend flag inconsistently:
+		// every in-use Fyros (desert) tileset carries it and fades over the
+		// stock ZSort pass, while most Tryker (lakes) shore/swamp shapes do not
+		// — those compile into the opaque pass and pop in/out at the 10 m band
+		// edges (docs/DynMicroVegetation.md). The dyn landscape always fades
+		// its microvegetation: force the flag on the manager's cached shape so
+		// every instance compiles into the ZSort pass with the per-vertex
+		// blend distance. The ZSort pass keeps the 0.5 alpha test, so cutout
+		// edges are preserved. Only force where the stock pass model can fade
+		// at all (CVegetableShape::build: 2Sided and unlit or
+		// precomputed-lighting — otherwise the ZSort pass is unreachable);
+		// anything else keeps the authored behavior.
+		if (!shape->AlphaBlend && shape->DoubleSided && (!shape->Lighted || shape->PreComputeLighting))
+		{
+			shape->AlphaBlend = true;
+			nlinfo("3D: dynlandscape: forced distance fade on shape '%s' (legacy .veget data has AlphaBlend off)", shapeName.c_str());
+		}
+	}
+}
+
+// ****************************************************************************
 void CDynVegetableBlock::init(CRegionMesh& mesh, CVegetableManager& vegetManager, const CVector& sectorCenter,
 	const CDynLandscape& landscape)
 {
@@ -1073,10 +1112,15 @@ void CDynVegetableBlock::createIgForDistType(TBucketEntry& entry, uint distType,
 
 	// Remap every shape's Tex0 into the merged atlas BEFORE compiling the
 	// first instance of it (Tex0 is copied into the vegetable VBs at compile
-	// time). No-op (idempotent) for shapes already remapped.
+	// time), and force the distance-fade pass on shapes whose legacy .veget
+	// data lacks the AlphaBlend flag. Both no-op (idempotent) for shapes
+	// already handled.
 	nlassert(_Landscape != nullptr);
 	for (const CVegetable& veget : vegetableList)
+	{
 		_Landscape->ensureVegetShapeAtlasRemap(veget.ShapeName, entry.Biome);
+		_Landscape->ensureVegetShapeDistanceFade(veget.ShapeName);
+	}
 
 	// First, for each vegetable, generate the number of instances to create
 	// and their relative UV positions (bucket = the generating "patch"; runs
@@ -1494,6 +1538,7 @@ void CDynLandscape::vegetTest(const CVector& pos, const CVector& normal, const s
 	// Remap the probe shape into its merged-atlas quarter before the IG
 	// compiles (defaults to jungle biome when the caller passes nothing).
 	ensureVegetShapeAtlasRemap(shapeName, biome);
+	ensureVegetShapeDistanceFade(shapeName);
 
 	CVegetableShape* shape = _VegetableManager->getVegetableShape(shapeName);
 	if (shape == nullptr)
@@ -1660,6 +1705,13 @@ void CDynLandscape::endRegionDraw()
 
 void CDynLandscape::render(const CVector &refineCenter, const CVector &frontVector, const CPlane pyramid[NL3D_TESSBLOCK_NUM_CLIP_PLANE], bool doTileAddPass /*= false*/, bool doVegetables /*= true*/)
 {
+	// The stock shadow manager projects its maps after the landscape pass
+	// (renderProject); reset the receiver counters for this frame. Reflection
+	// passes re-render the scene and skip renderProject, so they must not wipe
+	// the counters of the main pass.
+	if (!NL3D::CWaterReflectionManager::isAnyRenderingReflection())
+		m_ShadowStats.reset();
+
 	if (g_rebuildShaders)
 	{
 		g_rebuildShaders = false;
@@ -2110,6 +2162,129 @@ void CDynLandscape::renderTransitions(const CPlane* pyramid, sint nbPlanes)
 			}
 		}
 	}
+}
+
+// ***************************************************************************
+void CDynLandscape::receiveShadowMapDyn(IDriver* drv, CShadowMap* shadowMap,
+	const CVector& casterPos, const CMaterial& shadowMat)
+{
+	if (drv == nullptr || shadowMap == nullptr || shadowMap->getTexture() == nullptr)
+		return;
+
+	// Defensive: renderProject() is skipped during reflection passes, but the
+	// overlay must never leak into one (docs/DynShadows.md).
+	if (CWaterReflectionManager::isAnyRenderingReflection())
+		return;
+
+	// Shadow world bounds and world projection basis, built exactly as
+	// CShadowMapManager::renderProject() does for a receiver.
+	CAABBox shadowWorldBB = shadowMap->LocalBoundingBox;
+	shadowWorldBB.setCenter(shadowWorldBB.getCenter() + casterPos);
+
+	CMatrix worldProjMat = shadowMap->LocalProjectionMatrix;
+	worldProjMat.setPos(worldProjMat.getPos() + casterPos);
+	CMatrix wsTextMat = worldProjMat;
+	wsTextMat.invert();
+
+	// World clip planes. Stock CShadowPolyReceiver keeps the back side of
+	// plane * translate(-casterPos); the driver keeps dot(plane, point) >= 0,
+	// so pass the negated plane (see setClipPlane / gl_ClipDistance).
+	std::vector<CPlane> worldClipPlanes;
+	worldClipPlanes.resize(std::min((uint)shadowMap->LocalClipPlanes.size(), (uint)6));
+	CMatrix casterOffset;
+	casterOffset.setPos(-casterPos);
+	for (uint i = 0; i < worldClipPlanes.size(); ++i)
+		worldClipPlanes[i] = (shadowMap->LocalClipPlanes[i] * casterOffset).inverted();
+
+	// Copy the stock material (shadow texture, clamp texture, color/fade,
+	// blend/alpha/depth state) and apply the stock landscape receiver z bias.
+	m_ShadowMat = shadowMat;
+	if (!m_ShadowMat.isUserTexMatEnabled(0))
+		m_ShadowMat.enableUserTexMat(0, true);
+	if (!m_ShadowMat.isUserTexMatEnabled(1))
+		m_ShadowMat.enableUserTexMat(1, true);
+	m_ShadowMat.setZBias(-0.02f);
+
+	for (uint i = 0; i < worldClipPlanes.size(); ++i)
+	{
+		drv->setClipPlane(i, worldClipPlanes[i]);
+		drv->enableClipPlane(i, true);
+	}
+
+	CShadowMapProjector projector;
+	projector.setWorldSpaceTextMat(wsTextMat);
+
+	++m_ShadowStats.ShadowCount;
+	if (worldClipPlanes.size() > m_ShadowStats.ClipPlaneCount)
+		m_ShadowStats.ClipPlaneCount = (uint32)worldClipPlanes.size();
+
+	for (uint lod = 0; lod < LOD_COUNT; ++lod)
+	{
+		const float lodFactor = pow(2.f, float(lod));
+		const float scale = CSectorLod::getVoxelSize(lod) * lodFactor;
+		const float sideSize = CSectorLod::getSideSize(lod);
+
+		for (TRegionModelContainer::const_iterator it = m_regionsList[lod].begin(); it != m_regionsList[lod].end(); ++it)
+		{
+			CRegionMesh* mesh = static_cast<CRegionMesh*>(it->second.getPtr());
+			// Skip sector transitions: the fading previous/next pair overlaps,
+			// so drawing both would double-darken.
+			if (mesh == nullptr || mesh->m_displayFactor < 1.f)
+				continue;
+
+			CVectorI posI;
+			CSectorLod::idToPos(lod, it->first, posI);
+			CVector posF(posI.x * sideSize, posI.y * sideSize, posI.z * sideSize);
+
+			CMatrix mtx;
+			mtx.identity();
+			mtx.translate(posF);
+			mtx.setScale(scale);
+
+			// Only draw resident meshes overlapping the caster's shadow bounds.
+			const CAABBox worldBv = CAABBox::transformAABBox(mtx, mesh->m_bv);
+			if (!worldBv.intersect(shadowWorldBB))
+				continue;
+
+			++m_ShadowStats.MeshCount;
+
+			projector.applyToMaterial(mtx, m_ShadowMat);
+			drv->setupModelMatrix(mtx);
+
+			for (CRegionSubMesh* submesh : mesh->m_submeshes)
+			{
+				if (submesh == nullptr || submesh->m_materialType == g_discardMaterial)
+					continue;
+				const uint32 indexCount = submesh->m_ib.getNumIndexes();
+				if (submesh->m_vb.getNumVertices() == 0 || indexCount < 3)
+					continue;
+
+				drv->activeVertexBuffer(submesh->m_vb);
+				drv->activeIndexBuffer(submesh->m_ib);
+				drv->renderTriangles(m_ShadowMat, 0, indexCount / 3);
+
+				++m_ShadowStats.DrawCount;
+				m_ShadowStats.TriangleCount += indexCount / 3;
+			}
+		}
+	}
+
+	// Restore the baseline: disable the planes we enabled, drop the caster
+	// texture references and leave the model matrix as endRegionDraw() does.
+	for (uint i = 0; i < worldClipPlanes.size(); ++i)
+		drv->enableClipPlane(i, false);
+	m_ShadowMat.setTexture(0, nullptr);
+	m_ShadowMat.setTexture(1, nullptr);
+	drv->setupModelMatrix(CMatrix::Identity);
+}
+
+// ***************************************************************************
+void CDynLandscape::logShadowStats() const
+{
+	nlinfo("DYNSHADOW: reflection=%d lastShadows=%u meshes=%u draws=%u tris=%u clipPlanes=%u",
+		(int)CWaterReflectionManager::isAnyRenderingReflection(),
+		m_ShadowStats.ShadowCount, m_ShadowStats.MeshCount, m_ShadowStats.DrawCount,
+		m_ShadowStats.TriangleCount, m_ShadowStats.ClipPlaneCount);
 }
 
 void CDynLandscape::setDriver(NL3D::IDriver *drv)

@@ -695,6 +695,11 @@ sint CMapGen::generateGround(CBlockMakeData& data)
 					else if (currentVoxel == &groundVoxel)
 					{
 						data.m_isEmpty = false;
+
+						if (currentVoxel->getDensity() != Voxel::MaxDensity)
+						{
+							data.m_isFull = false;
+						}
 					}
 
 					data.m_chunk.setVoxel(mx, my, mz, *currentVoxel);

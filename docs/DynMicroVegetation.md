@@ -402,3 +402,61 @@ season-postfixed desc lists, jungle unchanged) is expected but still
 pending user check.
 
 
+
+### 2026-12-17 — lakes: microvegetation pops at band edges (no distance fade)
+
+User report: fade works in jungle/forest and desert, but on lakeshores the
+microvegetation pops in/out at a hard edge consistent with the camera
+distance (the same ring symptom as the close-pop bug, but steady — visible
+standing still too).
+
+Not a code regression: the whole fade path (band walk, IG creation,
+`CVegetableManager` ZSort pass, blend-layer VP alpha) is byte-identical to
+the 2026-11-14/15 validated state; `vegetation_placement.cpp`, the env-cfg
+vegetable data and all vegetable system files are unchanged since. Root
+cause is in the **legacy lacustre (Tryker) `.veget` data**: whether a plant
+shape fades is decided per shape by the `AlphaBlend` flag baked in its
+`.veget` file (`CVegetableShape::serial`, byte offset 20 after the
+`NEL__VEGETABLE__` header; `instanceZSort = shape->AlphaBlend` in
+`CVegetableManager::generateInstance` decides the opaque pass vs the ZSort
+fade pass — a non-blending shape renders opaque and is created/deleted at
+the 10 m band edges with no fade).
+
+Flag audit (byte 20 of every `pipeline/install/<eco>_vegetables/*.veget`,
+spring tilesets — one-liner:
+`xxd -p -s 20 -l 1 <file>`):
+
+| Ecosystem | AlphaBlend=1 / total |
+|---|---|
+| desert (Fy) | 19/25 — every in-use tileset 100% |
+| jungle | 33/35 |
+| prime_roots | 21/21 |
+| **lacustre (TR)** | **22/45** |
+
+Per lacustre tileset (`*_sp.vegetset` references): `tryker_marais` 1/8,
+`tryker_paroiemarine` 1/5, `tryker_fondmarin` 4/9, `tryker_plage` 7/9 —
+the shore/swamp tilesets the lakes biome resolves for SawDust soil are
+majority non-blending (swamp plants `TR_Swampplant_A/B`, `TR_Branch_A/B/C`,
+`TR_Carnivore`, `TR_Tuba`, beach `TR_Alga_A/B`, `TR_Rozo_A/B`,
+`TR_Compostel`, `TR_Seastar`, `TR_Tortelloni`, `TR_cucumber`,
+`TR_Bivalve`...). A minority (`TR_Herb_A/B`, `TR_Fantom`, `TR_Crabeye`,
+`TR_Palm`...) does fade — hence the mixed look. The lacustre bank was only
+wired in the 2026-11-14 merged-atlas round and its in-engine check was
+never done (desert/jungle were signed off, lakes/roots not); the water/lake
+content (2026-12-12+) is what first made the biome visible/playable, which
+is why the issue *appears* recent.
+
+Fix (chosen 2026-12-17): adapt in code — stock data is never touched. New
+dynworld-side one-shot `CDynLandscape::ensureVegetShapeDistanceFade(shape)`
+(`dyn_landscape.h/.cpp`): looks the name-keyed `CVegetableShape` up in the
+vegetable manager cache (the same pointer `CVegetable::registerToManager`
+caches, so the flag change propagates to every pass decision and
+`reserveIgAddInstances` at IG-creation time) and forces `AlphaBlend = true`
+only when the ZSort pass guard allows it (`!AlphaBlend && DoubleSided &&
+(!Lighted || PreComputeLighting)`). Called for every shape name at
+`createIgForDistType` time (next to the atlas remap) and from the
+`vegetTest` probe; one-shot per shape via a mutable record set that survives
+`clear()`, with a retry on nullptr cache miss. The ZSort pass keeps its 0.5
+alpha test, so cutout edges are preserved and only the distance fade is
+gained. Rejected alternative: patching the flag in the deployment-local
+lacustre `.veget` files — stock data stays untouched.

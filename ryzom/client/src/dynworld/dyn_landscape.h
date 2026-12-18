@@ -19,10 +19,13 @@
 
 #include "nel/misc/smart_ptr.h"
 #include "nel/3d/landscape.h"
+#include "nel/3d/material.h"
 #include "nel/3d/vegetable_def.h"
 
 #include "game_share/dynworld/map_sector.h"
 
+#include <map>
+#include <set>
 #include <vector>
 
 class IRegionMesh;
@@ -38,6 +41,7 @@ namespace NL3D
 	class CVegetableInstanceGroup;
 	class CTileVegetableDesc;
 	class CTileBank;
+	class CShadowMap;
 }
 
 struct CVegetBucket;
@@ -167,6 +171,19 @@ public:
 	virtual float getCameraCollision(const NLMISC::CVector &start, const NLMISC::CVector &end, float radius, bool cone) override;
 	virtual float getRayCollision(const NLMISC::CVector &start, const NLMISC::CVector &end) override;
 
+	/// Dynworld-owned receiver for the stock projected shadow maps. Called by
+	/// CDynLandscapeModel::receiveShadowMap() with the material the stock
+	/// CShadowMapManager prepared for this caster (shadow texture, clamp
+	/// texture, color/fade) and the caster position. Draws the resident region
+	/// meshes with the stock material semantics, a per-mesh projection matrix
+	/// and the shadow-volume clip planes (see docs/DynShadows.md).
+	void receiveShadowMapDyn(NL3D::IDriver* drv, NL3D::CShadowMap* shadowMap,
+		const NLMISC::CVector& casterPos, const NL3D::CMaterial& shadowMat);
+
+	/// Debug probe: log the shadow receiver state and the counters of the last
+	/// main pass (run via the "dyn_shadow" command).
+	void logShadowStats() const;
+
 	void clearGeneratedMeshes();
 
 	/// per-frame vegetable block sync against
@@ -246,6 +263,17 @@ public:
 	/// mutation is the actual effect.)
 	bool ensureVegetShapeAtlasRemap(const std::string& shapeName, Voxel::BiomeType biome) const;
 
+	/// Force the stock-cached .veget shape into the ZSort fade pass (the
+	/// per-instance pass decision reads the cached shape's AlphaBlend flag at
+	/// IG creation time). Legacy ecosystems authored that flag inconsistently
+	/// (Fyros desert shapes all fade, most Tryker lakes shore shapes don't —
+	/// the non-blending ones pop in/out at the 10 m band edges); the dyn
+	/// landscape always fades its microvegetation. Idempotent per shape name;
+	/// only shapes the stock pass model can fade at all (2Sided and unlit or
+	/// precomputed-lighting) are forced. (const: same cache rule as the atlas
+	/// remap.)
+	void ensureVegetShapeDistanceFade(const std::string& shapeName) const;
+
 	TRegionModelContainer m_regionsList[LOD_COUNT];
 	TTransitionContainer m_transitionsList;
 
@@ -287,6 +315,12 @@ private:
 	/// CDynLandscape::clear() as well.
 	mutable std::map<std::string, uint8> m_vegetShapeAtlasQuarter;
 
+	/// Shape names whose AlphaBlend flag was already forced on the manager's
+	/// cached CVegetableShape (see ensureVegetShapeDistanceFade). Mutable:
+	/// ensureVegetShapeDistanceFade is const (the actual mutation is the
+	/// manager-owned shape data).
+	mutable std::set<std::string> m_vegetShapeFadeForced;
+
 	/// True once loadDynVegetableAtlas() installed the merged 2x2 atlas.
 	/// ensureVegetShapeAtlasRemap must not compress UVs into quarters while
 	/// the bound texture is a single full-range ecosystem atlas (stock
@@ -300,6 +334,26 @@ private:
 	NL3D::CVertexProgram* m_VP;
 	NL3D::CPixelProgram* m_PP;
 	NL3D::CMaterial m_Mat;
+
+	/// Material the stock shadow manager prepared for the current caster,
+	/// copied and re-projected per region mesh (stock material semantics; the
+	/// stock receiver z bias is applied for the dyn draws).
+	NL3D::CMaterial m_ShadowMat;
+
+	/// Per-frame shadow receiver diagnostics: reset at the start of each main
+	/// render pass, accumulated by receiveShadowMapDyn().
+	struct TShadowStats
+	{
+		uint32	ShadowCount;
+		uint32	MeshCount;
+		uint32	DrawCount;
+		uint32	TriangleCount;
+		uint32	ClipPlaneCount;
+		TShadowStats()
+			: ShadowCount(0), MeshCount(0), DrawCount(0), TriangleCount(0), ClipPlaneCount(0) { }
+		void reset() { ShadowCount = 0; MeshCount = 0; DrawCount = 0; TriangleCount = 0; ClipPlaneCount = 0; }
+	};
+	TShadowStats m_ShadowStats;
 
 	/// Set by beginRegionDraw(): the matching endRegionDraw() must unbind the
 	/// shared params UBO from those stages.

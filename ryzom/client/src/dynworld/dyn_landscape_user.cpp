@@ -251,6 +251,7 @@ CDynLandscapeUser::CDynLandscapeUser(NL3D::UScene *scene)
 // ***************************************************************************
 CDynLandscapeUser::~CDynLandscapeUser()
 {
+	m_igManager.getFloraShadowSelector().releaseAll();
 	m_map->unregisterVoxelListener(this);
 }
 
@@ -562,6 +563,13 @@ void CDynLandscapeUser::logVegetStats() const
 	dynLandscape->logVegetStats();
 }
 
+// ****************************************************************************
+void CDynLandscapeUser::logShadowStats() const
+{
+	CDynLandscape* dynLandscape = static_cast<CDynLandscape*>(&_Landscape->getLandscape());
+	dynLandscape->logShadowStats();
+}
+
 // probe commands — registered from here to avoid pulling
 // the dynworld headers into commands.cpp (they drag nel/3d/animation.h, which
 // collides with the client's own CAnimation there).
@@ -772,6 +780,81 @@ NLMISC_COMMAND(dyn_vegetstats, "Log microvegetation render state + last-frame fa
 		return true;
 	}
 	dynLandscape->logVegetStats();
+	return true;
+}
+
+// ****************************************************************************
+// Bounded flora shadow caster selector probe/control.
+NLMISC_COMMAND(dyn_shadowflora, "Inspect/configure bounded flora shadow casting", "[state|on|off|max <n>|dist <m>]")
+{
+	extern ULandscape *Landscape;
+	CDynLandscapeUser* dynLandscape = dynamic_cast<CDynLandscapeUser*>(Landscape);
+	if (dynLandscape == nullptr)
+	{
+		nlinfo("DYNSHADOWFLORA: no dyn landscape (not in a dyn world session)");
+		return true;
+	}
+	CDynFloraShadowSelector &selector = dynLandscape->getFloraShadowSelector();
+
+	if (args.empty() || args[0] == "state")
+	{
+		selector.logState();
+		return true;
+	}
+	if (args[0] == "on" || args[0] == "off")
+	{
+		selector.setEnabled(args[0] == "on");
+		return true;
+	}
+	if (args[0] == "max" && args.size() >= 2)
+	{
+		uint maxCasters = 0;
+		if (!fromString(args[1], maxCasters) || maxCasters > 32)
+		{
+			nlinfo("DYNSHADOWFLORA: usage: dyn_shadowflora max <0..32> (current: %u)", selector.getMaxCasters());
+			return false;
+		}
+		selector.setMaxCasters(maxCasters);
+		return true;
+	}
+	if (args[0] == "dist" && args.size() >= 2)
+	{
+		float radius = 0.f;
+		if (!fromString(args[1], radius) || radius < 1.f)
+		{
+			nlinfo("DYNSHADOWFLORA: usage: dyn_shadowflora dist <m>=1 (current: %.1f)", selector.getRadius());
+			return false;
+		}
+		selector.setRadius(radius);
+		return true;
+	}
+
+	nlinfo("DYNSHADOWFLORA: usage: dyn_shadowflora [state|on|off|max <n>|dist <m>]");
+	return false;
+}
+
+// ****************************************************************************
+// Shadow receiver probe (docs/DynShadows.md): reports the receiver
+// registration state and the counters accumulated by the last main pass. The
+// stock shadow manager runs its projection step after the landscape pass, so
+// the numbers describe the shadows that were just drawn on the dyn terrain.
+NLMISC_COMMAND(dyn_shadow, "Log dyn landscape shadow receiver state and last-frame counters", "[state]")
+{
+	if (!args.empty() && args[0] != "state")
+	{
+		nlinfo("DYNSHADOW: usage: dyn_shadow [state]");
+		return false;
+	}
+	extern ULandscape *Landscape;
+	CDynLandscapeUser* dynLandscape = dynamic_cast<CDynLandscapeUser*>(Landscape);
+	if (dynLandscape == nullptr)
+	{
+		nlinfo("DYNSHADOW: no dyn landscape (not in a dyn world session)");
+		return true;
+	}
+	nlinfo("DYNSHADOW: receive=%d cfgShadows=%d",
+		(int)dynLandscape->canReceiveShadowMap(), (int)ClientCfg.Shadows);
+	dynLandscape->logShadowStats();
 	return true;
 }
 
@@ -1183,6 +1266,8 @@ void CDynLandscapeUser::refreshLodSectors(const CVector& pos, float radius, uint
 
 	// Update IG manager
 	m_igManager.refreshZonesAround(pos, g_igFar);
+	// Bounded flora shadows follow the view position on a throttled schedule.
+	m_igManager.updateFloraShadow(pos);
 }
 
 // ****************************************************************************
@@ -1770,6 +1855,7 @@ void CDynLandscapeUser::removeAllZones()
 	}
 
 	// Then do a full clear
+	m_igManager.getFloraShadowSelector().releaseAll();
 	_Landscape->getLandscape().clear();
 	_ZoneManager.clear();
 }
@@ -1968,6 +2054,7 @@ void		CDynLandscapeUser::postfixTileVegetableDesc (const char *postfix)
 void		CDynLandscapeUser::enableReceiveShadowMap(bool state)
 {
 	_Landscape->enableReceiveShadowMap(state);
+	m_igManager.getFloraShadowSelector().setReceiveAllowed(state && canReceiveShadowMap());
 }
 
 // ***************************************************************************

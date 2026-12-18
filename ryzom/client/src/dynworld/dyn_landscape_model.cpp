@@ -253,8 +253,10 @@ void	CDynLandscapeModel::traverseRender()
 	// No-Op. But delay the clip and render to the end of Opaque Rendering. For VBLock optim
 	renderTRav.addRenderLandscape(this);
 
-	// If the landscape receive shadow, then add it.
-	if(canReceiveShadowMap())
+	// If the landscape receive shadow, then add it. Not during water
+	// reflection renders: the stock shadow projection is skipped there, so the
+	// receiver must not register either.
+	if (canReceiveShadowMap() && !getOwnerScene()->getWaterReflectionManager().isRenderingReflection())
 		renderTRav.getShadowMapManager().addShadowReceiver(this);
 }
 
@@ -286,10 +288,10 @@ void		CDynLandscapeModel::receiveShadowMap(CShadowMap *shadowMap, const CVector 
 {
 	IDriver	*drv= getOwnerScene()->getRenderTrav().getDriver();
 
-	// Setup the matrix. The same than one used for render (ie PZB included)
-	drv->setupModelMatrix(_RenderWorldMatrix);
-
-	// render.
-	Landscape->receiveShadowMap(drv, shadowMap, casterPos, shadowMat, Landscape->getPZBModelPosition());
+	// Dyn terrain geometry is not drawn through the stock tessellation: the
+	// stock CLandscape receiver's _ShadowPolyReceiver is always empty here.
+	// The dyn landscape draws its resident region meshes directly, computing
+	// the per-mesh projection and clip volume itself.
+	static_cast<CDynLandscape*>(Landscape)->receiveShadowMapDyn(drv, shadowMap, casterPos, shadowMat);
 }
 

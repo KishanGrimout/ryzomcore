@@ -161,6 +161,11 @@ CDynLandscapeIGManager::CDynLandscapeIGManager()
 // ***************************************************************************
 CDynLandscapeIGManager::~CDynLandscapeIGManager()
 {
+	// Casters are still owned by the IG transforms; disable them before the
+	// IG map entries go away so the stock shadow manager never sees stale
+	// caster pointers.
+	_FloraShadow.releaseAll();
+
 	// reset should have been called.
 	if(_Scene != NULL)
 		nlwarning ("CDynLandscapeIGManager not reseted");
@@ -336,6 +341,7 @@ UInstanceGroup *CDynLandscapeIGManager::loadZoneIG(TGenericSectorId id, uint sel
 				igElement->Ig->addToScene(*_Scene);
 				igElement->AddedToScene = true;
 				m_generatedSectors.insert(id);
+				_FloraShadow.invalidate();
 
 				// Micro-life ambient FX follow the sector visibility
 				// (docs/DYNWORLD_FLORA_PARAMS_PLAN.md D6).
@@ -391,6 +397,10 @@ void	CDynLandscapeIGManager::unloadZoneIG(TGenericSectorId id)
 		// if really added to the scene.
 		if( it->second.AddedToScene )
 		{
+			// Release selected flora casters while the IG transforms are
+			// still alive and in the scene.
+			_FloraShadow.releaseFromGroup(it->second.Ig);
+
 			// remove from the scene.
 			it->second.Ig->removeFromScene(*_Scene);
 			it->second.AddedToScene= false;
@@ -443,6 +453,8 @@ UInstanceGroup	*CDynLandscapeIGManager::getIG(TGenericSectorId id) const
 // ***************************************************************************
 void	CDynLandscapeIGManager::reset()
 {
+	_FloraShadow.releaseAll();
+
 	while( _ZoneInstanceGroupMap.begin() != _ZoneInstanceGroupMap.end() )
 	{
 		TGenericSectorId id = _ZoneInstanceGroupMap.begin()->first;
@@ -514,6 +526,22 @@ void	CDynLandscapeIGManager::reloadAllIgs(uint selectedTexture)
 	}
 }
 
+
+// ***************************************************************************
+void CDynLandscapeIGManager::updateFloraShadow(const NLMISC::CVector &viewPos)
+{
+	if (!_FloraShadow.isUpdateDue(viewPos))
+		return;
+
+	std::vector<UInstanceGroup *> activeGroups;
+	activeGroups.reserve(_ZoneInstanceGroupMap.size());
+	for (auto &entry : _ZoneInstanceGroupMap)
+	{
+		if (entry.second.AddedToScene && entry.second.Ig != nullptr)
+			activeGroups.push_back(entry.second.Ig);
+	}
+	_FloraShadow.update(viewPos, activeGroups);
+}
 
 // ***************************************************************************
 void CDynLandscapeIGManager::getAllIG(std::vector<UInstanceGroup *> &dest) const

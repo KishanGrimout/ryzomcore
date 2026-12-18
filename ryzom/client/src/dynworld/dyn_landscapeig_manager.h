@@ -18,9 +18,11 @@
 #define CL_DYN_LANDSCAPEIG_MANAGER_H
 
 #include "nel/misc/types_nl.h"
+#include "nel/misc/vector.h"
 
 #include "game_share/dynworld/map_sector.h"
 #include "game_share/dynworld/map_deferred_command_manager.h"
+#include "dynworld/dyn_flora_shadow.h"
 
 #include <vector>
 #include <map>
@@ -107,6 +109,12 @@ public:
 	/// get a list of the ig, with their names
 	void			getAllIGWithNames(std::vector<std::pair<NL3D::UInstanceGroup *, TGenericSectorId> > &dest) const;
 
+	/// Bounded stock-shadow-map caster selection for the active dyn flora IGs.
+	CDynFloraShadowSelector	&getFloraShadowSelector() { return _FloraShadow; }
+	const CDynFloraShadowSelector	&getFloraShadowSelector() const { return _FloraShadow; }
+	/// Refresh the flora shadow caster selection when due for \a viewPos.
+	void			updateFloraShadow(const NLMISC::CVector &viewPos);
+
 
 private:
 	NL3D::UScene			*_Scene;
@@ -134,6 +142,7 @@ private:
 	typedef	TZoneInstanceGroupMap::const_iterator					ConstItZoneInstanceGroupMap;
 	TZoneInstanceGroupMap			_ZoneInstanceGroupMap;
 	TShapeMap						_ShapeAdded;
+	CDynFloraShadowSelector			_FloraShadow;
 
 	typedef std::set<TGenericSectorId> TSectorsContainer;
 	TSectorsContainer m_generatedSectors;

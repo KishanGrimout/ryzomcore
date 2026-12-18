@@ -279,6 +279,10 @@ public:
 	void dumpVegetableData() const;
 	/// Debug probe: forwards to CDynLandscape::logVegetStats.
 	void logVegetStats() const;
+	/// Debug probe: forwards to CDynLandscape::logShadowStats.
+	void logShadowStats() const;
+	/// Bounded flora shadow-caster selector owned by the dyn IG manager.
+	CDynFloraShadowSelector& getFloraShadowSelector() { return m_igManager.getFloraShadowSelector(); }
 	/// Debug probe: forwards to CDynLandscape::vegetTest.
 	/// `biome` selects the merged-atlas quarter for the shape UV remap
 	/// (defaults to jungle).
