@@ -669,8 +669,16 @@ sint CMapGen::generateGround(CBlockMakeData& data)
 						const CEnvironmentDefinition *envDef = CMaterialLibrary::instance().getEnvironmentDef(bt);
 						groundVoxel.setBiome(bt);
 						soilVoxel.setBiome(bt);
-						uint defaultSoildId = envDef->getDefaultSoilId();
-						soilVoxel.setMaterial(defaultSoildId);
+						if (coordZ <= DynWater::WaterLevelVoxel+1)
+						{
+							uint defaultMudId = envDef->getDefaultMudId();
+							soilVoxel.setMaterial(defaultMudId);
+						}
+						else
+						{
+							uint defaultSoildId = envDef->getDefaultSoilId();
+							soilVoxel.setMaterial(defaultSoildId);
+						}
 
 						if (coordZ > surface_z_int && coordZ <= soil_surface_z_int)
 						{

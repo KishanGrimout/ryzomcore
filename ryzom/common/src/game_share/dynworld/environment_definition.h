@@ -101,6 +101,9 @@ public:
 	uint getDefaultSoilId() const { return m_defaultSoilId; }
 	void setDefaultSoilId(uint id) { m_defaultSoilId = id; }
 
+	uint getDefaultMudId() const { return m_defaultMudId; }
+	void setDefaultMudId(uint id) { m_defaultMudId = id; }
+
 	/// \name Client-side microvegetation data references (dyn landscape).
 	/// Optional: empty/-1 when the cfg declares none, and the environment
 	/// then plants nothing.
@@ -178,6 +181,7 @@ private:
 	uint m_id;
 	std::string m_defaultSoilName;
 	uint m_defaultSoilId;
+	uint m_defaultMudId;
 
 	std::string m_vegetBankFile;
 	std::string m_vegetAtlasName;

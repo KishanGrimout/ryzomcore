@@ -85,6 +85,14 @@ void CMaterialLibrary::initialize(const char* libraryDef)
 		uint soilId = getMaterialId(env.getDefaultSoilName());
 		env.setDefaultSoilId(soilId);
 	}
+
+	// Resolve default environment mud material IDs
+	uint mudId = getMaterialId("Mud");
+	for (uint i = 0; i < m_environments.size(); ++i)
+	{
+		CEnvironmentDefinition& env = m_environments[i];
+		env.setDefaultMudId(mudId);
+	}
 }
 
 void CMaterialLibrary::bindMaterials(const CTileBank& tileBank)

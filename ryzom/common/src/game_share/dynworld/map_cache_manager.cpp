@@ -96,7 +96,8 @@ public:
 	// 8: P6 follow-ups — footprint radii halved, small footprints skip the
 	// ring check, 4 ring samples, unified flora lists with onwater=no|surface|bed
 	// and footprint-radius plant spacing (P6 follow-up), changing placement.
-	static const uint8 s_ChunkSaveVersion = 8;
+	// 9+10: Generate mud instead of soil for flooded columns, changing the Voxel::Material of the soil layer.
+	static const uint8 s_ChunkSaveVersion = 10;
 
 	CMapCacheManagerImpl(const char* dbPath)
 		: m_db(dbPath)
