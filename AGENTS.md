@@ -85,6 +85,7 @@ Plan/handoff docs:
 | `docs/DYNWORLD_UNDERWATER_FLORA_PLAN.md` | no big flora under the water plane, `WaterFlora` environments excepted (decisions D1–D6, phases P0–P4, acceptance criteria; **closed 2026-12-13**; knowledge in `docs/DynWater.md`, asset audit in `docs/DynFlora.md`) |
 | `docs/DYNWORLD_FLORA_PARAMS_PLAN.md` | data-driven flora placement from the legacy `.flora` sheet semantics — weighted species pick, per-biome density, client-side scale/rotation (issue #9), micro-life ambient FX, optional size-aware placement, water-flora surface/bed mode + depth gate on the shared water level, flora list widening from `.flora` plant references (decisions D1–D9, phases P0–P7, acceptance criteria) |
 | `docs/DYNWORLD_SHADOWS_PLAN.md` | dynamic stock shadow maps projected onto dyn terrain — **v1 closed 2026-12-18** (receiver + bounded CMesh flora casters; knowledge in `docs/DynShadows.md`); v2 active plan: dyn-owned MultiLOD flora casters (§8) |
+| `docs/DYNWORLD_FLORA_PACS_COLLISION_PLAN.md` | GitHub issue #27 — replace the Voxel::Object blanket-solid plant collision with PACS collision of the plant's real `.pacs_prim` shape + voxel-centric destruction access (decisions D1–D9, phases P0–P5, acceptance criteria) |
 
 Deployment-local (stay where they are, linked from here):
 
