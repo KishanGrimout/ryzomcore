@@ -42,6 +42,22 @@ enum class EFloraWaterMode
 };
 
 /**
+ * Microvegetation surface categories (dyn landscape): each environment cfg
+ * may whitelist the `.veget` shapes planted per category
+ * (`VegetAboveWater`, `VegetUnderWater`, `VegetFalaise`).
+ *  - AboveWater: dry soil/default-soil facets above the shared water plane;
+ *  - UnderWater: submerged soil/mud facets below the water plane;
+ *  - Falaise: steep cliff faces (mapgen `Wood` ground faces and steep soil).
+ */
+enum class EVegetSurfaceCategory : uint8
+{
+	AboveWater = 0,
+	UnderWater = 1,
+	Falaise = 2,
+	Count = 3,
+};
+
+/**
  * One flora-list entry: sheet id plus the authored placement parameters
  * (docs/DYNWORLD_FLORA_PARAMS_PLAN.md, decisions D2/D8).
  *
@@ -119,6 +135,25 @@ public:
 	sint getVegetAtlasQuarter() const { return m_vegetAtlasQuarter; }
 	// @}
 
+	/// \name Client-side microvegetation species whitelists (dyn landscape).
+	/// Optional: when none of the three vars is declared the legacy
+	/// unfiltered behavior applies (every species of the resolved desc is
+	/// planted on every plantable facet). When any var is declared, each
+	/// surface category only plants the listed shapes; an absent or empty
+	/// whitelist plants nothing for that category. Matching is
+	/// case-insensitive and accepts the shape name with or without the
+	/// ".veget" suffix.
+	/// The whitelist category is selected water-state first: a submerged
+	/// facet (flat OR steep) uses VegetUnderWater, a dry steep facet
+	/// VegetFalaise, a dry flat facet VegetAboveWater — so a submerged cliff
+	/// plants underwater species even though its desc resolved through the
+	/// falaise (side-texture) lists.
+	// @{
+	bool hasVegetSpeciesFilters() const { return m_hasVegetSpeciesFilters; }
+	const std::vector<std::string>& getVegetSpeciesFilter(EVegetSurfaceCategory category) const;
+	bool allowsVegetSpecies(EVegetSurfaceCategory category, const std::string& shapeName) const;
+	// @}
+
 	const CMapgenParams& getMapgenParams() const { return m_mapgenParams; }
 
 	float getMinGroundHeight() const;
@@ -186,6 +221,10 @@ private:
 	std::string m_vegetBankFile;
 	std::string m_vegetAtlasName;
 	sint m_vegetAtlasQuarter = -1;
+	bool m_hasVegetSpeciesFilters = false;
+	std::vector<std::string> m_vegetAboveWater;
+	std::vector<std::string> m_vegetUnderWater;
+	std::vector<std::string> m_vegetFalaise;
 
 	CMapgenParams m_mapgenParams;
 

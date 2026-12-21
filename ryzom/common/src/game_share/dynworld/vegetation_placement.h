@@ -27,8 +27,9 @@
 // Invariants:
 // - No NL3D call and no singleton/manager state inside computeVegetPlacements
 //   (it reads only its arguments): safe to run on the mesh-extraction worker
-//   thread. buildSoftSoilTable is the exception and must run on the main
-//   thread (it reads the immutable-after-init CMaterialLibrary).
+//   thread. buildVegetSurfaceTable/buildSoftSoilTable are the exceptions and
+//   must run on the main thread (they read the immutable-after-init
+//   CMaterialLibrary).
 // - Deterministic: identical (mesh, soil table, origin, scale) inputs produce
 //   bit-identical placement sets, so re-plants after voxel edits do not
 //   reshuffle vegetation on unchanged surface (edit regions only change the
@@ -40,6 +41,7 @@
 #define VEGETATION_PLACEMENT_HEADER
 
 #include "game_share/dynworld/polyvox_defs.h"
+#include "game_share/dynworld/environment_definition.h"
 
 #include "nel/misc/vector.h"
 #include "nel/misc/vector_2f.h"
@@ -58,6 +60,35 @@ const uint VegetMaxBiomeCount = 8;
 
 /// Soil-table entry meaning "this biome hosts no plantable material".
 const uint8 VegetNoSoil = 0xFF;
+
+/// Maximum number of non-soil cliff materials captured in the surface table.
+const uint VegetMaxCliffMaterialCount = 4;
+
+/// Per-biome plantable surface table, built on the main thread from the
+/// material library (CMaterialLibrary is main-thread-owned) and captured by
+/// the mesh worker command as plain data.
+struct CVegetSurfaceTable
+{
+	/// Default soil material id per biome (mapgen's DefaultSoil).
+	uint8 SoilIds[VegetMaxBiomeCount];
+	/// Default mud material id per biome (mapgen's underwater/shore Mud).
+	uint8 MudIds[VegetMaxBiomeCount];
+	/// Cliff-face materials (mapgen's exposed ground material, e.g. Wood).
+	uint8 CliffMaterialIds[VegetMaxCliffMaterialCount];
+	uint8 CliffMaterialCount;
+
+	CVegetSurfaceTable()
+		: CliffMaterialCount(0)
+	{
+		for (uint i = 0; i < VegetMaxBiomeCount; ++i)
+		{
+			SoilIds[i] = VegetNoSoil;
+			MudIds[i] = VegetNoSoil;
+		}
+		for (uint i = 0; i < VegetMaxCliffMaterialCount; ++i)
+			CliffMaterialIds[i] = VegetNoSoil;
+	}
+};
 
 /// One plantable-surface bucket: the geometry data the commit phase needs to
 /// plant with CVegetable::generateGroup (Center is the noise/density seed,
@@ -86,17 +117,24 @@ struct CVegetBucket
 	std::vector<NLMISC::CVector> TriCorners;
 };
 
-/// All plantable buckets of one (biome, material) soft-soil surface.
+/// All plantable buckets of one (biome, material, surface category, water
+/// state) surface. The category selects the environment cfg species
+/// whitelist (VegetAboveWater / VegetUnderWater / VegetFalaise); UnderWater
+/// is the stock CVegetable water state for the bucket's instances (true for
+/// submerged facets, including submerged cliff faces).
 struct CVegetSurfaceGroup
 {
 	Voxel::BiomeType Biome;
 	Voxel::MaterialType Material;
+	EVegetSurfaceCategory Category;
+	bool UnderWater;
 	/// Ordered by (cellX, cellY).
 	std::vector<CVegetBucket> Buckets;
 };
 
 /// The complete placement geometry of one decoded mesh. Ordered by
-/// (biome, material); only filter-passing groups are present.
+/// (surface category, water state, biome, material); only filter-passing
+/// groups are present.
 struct CDynVegetPlacementSet
 {
 	std::vector<CVegetSurfaceGroup> Groups;
@@ -112,16 +150,27 @@ struct CDynVegetPlacementSet
 /// immutable after initialize().
 void buildSoftSoilTable(uint8 (&soilIds)[VegetMaxBiomeCount]);
 
+/// Build the full plantable surface table (default soil + mud per biome and
+/// the cliff-face materials) from the material library. MAIN THREAD ONLY.
+void buildVegetSurfaceTable(CVegetSurfaceTable& table);
+
 /// Compute the placement geometry set of a decoded marching-cubes mesh.
 /// A triangle is plantable iff all three corners share the same (biome,
-/// material) pair, the voxel type is Raw, and the material equals the
-/// biome's soft-soil table entry (all-3-corners rule: boundary facets between
-/// soil and rock/water host no vegetation and cannot be double-planted).
+/// material) pair, the voxel type is Raw, and the material is plantable for
+/// the biome: the default soil or mud material (flat: split dry/submerged by
+/// the facet centroid against DynWater::planeWorldZ(); steep: Falaise), or a
+/// cliff material (Falaise when steep). All-3-corners rule: boundary facets
+/// between soil and rock/water host no vegetation and cannot be double-planted.
 /// \param mesh decoded mesh (sector-local voxel units, as extracted)
-/// \param soilIds per-biome soft-soil table (see buildSoftSoilTable)
+/// \param table per-biome surface table (see buildVegetSurfaceTable)
 /// \param worldOrigin world position of the mesh origin (sector origin)
 /// \param scale voxel size of the mesh LOD (mesh-local unit -> world meters)
 /// \param out cleared and filled; WORKER-SAFE (pure data, no singletons)
+void computeVegetPlacements(const TDecodedMesh& mesh, const CVegetSurfaceTable& table,
+	const NLMISC::CVector& worldOrigin, float scale, CDynVegetPlacementSet& out);
+
+/// Legacy soil-only overload (no mud/cliff materials). Kept for callers/tests
+/// that only build the soft-soil table.
 void computeVegetPlacements(const TDecodedMesh& mesh, const uint8 (&soilIds)[VegetMaxBiomeCount],
 	const NLMISC::CVector& worldOrigin, float scale, CDynVegetPlacementSet& out);
 

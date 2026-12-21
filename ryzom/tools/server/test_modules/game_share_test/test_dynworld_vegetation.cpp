@@ -485,3 +485,174 @@ TEST(DynworldVegetGenerateGroupTest, InstanceCountScalesWithAreaAndDensity)
 	OptFastFloorEnd();
 	EXPECT_EQ(total, 32u);
 }
+
+// ****************************************************************************
+// Surface classification (water state + faleise category), table-based overload
+
+namespace
+{
+
+// test material ids for the extended surface table
+const Voxel::MaterialType MudMaterial = 7;
+const Voxel::MaterialType CliffMaterial = 3;
+
+// surface table: biome 0 plants on SoilMaterial (dry soil), MudMaterial
+// (underwater/shore mud) and CliffMaterial (mapgen ground/cliff faces)
+CVegetSurfaceTable makeSurfaceTable()
+{
+	CVegetSurfaceTable table;
+	table.SoilIds[0] = SoilMaterial;
+	table.MudIds[0] = MudMaterial;
+	table.CliffMaterialIds[0] = CliffMaterial;
+	table.CliffMaterialCount = 1;
+	return table;
+}
+
+/// A vertical wall quad in the XZ plane at y=0, spanning z0..z1, all corners
+/// carrying the same voxel (face normal horizontal -> steep facet).
+void addWall(TDecodedMesh& mesh, float x0, float x1, float z0, float z1, const Voxel& voxel)
+{
+	const uint32 i00 = mesh.addVertex(makeDecodedVertex(x0, 0.f, z0, voxel));
+	const uint32 i10 = mesh.addVertex(makeDecodedVertex(x1, 0.f, z0, voxel));
+	const uint32 i11 = mesh.addVertex(makeDecodedVertex(x1, 0.f, z1, voxel));
+	const uint32 i01 = mesh.addVertex(makeDecodedVertex(x0, 0.f, z1, voxel));
+	mesh.addTriangle(i00, i10, i11);
+	mesh.addTriangle(i00, i11, i01);
+}
+
+} // namespace
+
+TEST(DynworldVegetationPlacementTest, DryFlatSoilIsAboveWaterCategory)
+{
+	TDecodedMesh mesh;
+	addSoilSurface(mesh, 2, makeRawVoxel(0, SoilMaterial), 1.f); // above the 0.25 m water plane
+	CVegetSurfaceTable table = makeSurfaceTable();
+
+	CDynVegetPlacementSet set;
+	computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+
+	ASSERT_EQ(set.Groups.size(), 1u);
+	EXPECT_EQ(set.Groups[0].Category, EVegetSurfaceCategory::AboveWater);
+	EXPECT_FALSE(set.Groups[0].UnderWater);
+}
+
+TEST(DynworldVegetationPlacementTest, SubmergedFlatSoilIsUnderWaterCategory)
+{
+	TDecodedMesh mesh;
+	addSoilSurface(mesh, 2, makeRawVoxel(0, SoilMaterial), -1.f); // below the water plane
+	CVegetSurfaceTable table = makeSurfaceTable();
+
+	CDynVegetPlacementSet set;
+	computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+
+	ASSERT_EQ(set.Groups.size(), 1u);
+	EXPECT_EQ(set.Groups[0].Category, EVegetSurfaceCategory::UnderWater);
+	EXPECT_TRUE(set.Groups[0].UnderWater);
+}
+
+TEST(DynworldVegetationPlacementTest, ShorelineConventionZ0IsSubmerged)
+{
+	// the water plane sits half a voxel above sample 0 (0.25 m): a flat
+	// facet at z=0 is below the plane and classifies as submerged
+	TDecodedMesh mesh;
+	addSoilSurface(mesh, 2, makeRawVoxel(0, SoilMaterial), 0.f);
+	CVegetSurfaceTable table = makeSurfaceTable();
+
+	CDynVegetPlacementSet set;
+	computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+
+	ASSERT_EQ(set.Groups.size(), 1u);
+	EXPECT_EQ(set.Groups[0].Category, EVegetSurfaceCategory::UnderWater);
+	EXPECT_TRUE(set.Groups[0].UnderWater);
+}
+
+TEST(DynworldVegetationPlacementTest, SteepSoilFacetIsFalaiseCategory)
+{
+	TDecodedMesh mesh;
+	addWall(mesh, 0.f, 2.f, 1.f, 3.f, makeRawVoxel(0, SoilMaterial)); // dry steep soil face
+	CVegetSurfaceTable table = makeSurfaceTable();
+
+	CDynVegetPlacementSet set;
+	computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+
+	ASSERT_EQ(set.Groups.size(), 1u);
+	EXPECT_EQ(set.Groups[0].Category, EVegetSurfaceCategory::Falaise);
+	EXPECT_FALSE(set.Groups[0].UnderWater); // wall centroid z=2, above the plane
+	EXPECT_NEAR(totalArea(set), 4.f, 1e-4f);
+}
+
+TEST(DynworldVegetationPlacementTest, SubmergedSteepFacetIsFalaiseAndUnderWater)
+{
+	TDecodedMesh mesh;
+	addWall(mesh, 0.f, 2.f, -3.f, -1.f, makeRawVoxel(0, SoilMaterial)); // submerged steep face
+	CVegetSurfaceTable table = makeSurfaceTable();
+
+	CDynVegetPlacementSet set;
+	computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+
+	ASSERT_EQ(set.Groups.size(), 1u);
+	EXPECT_EQ(set.Groups[0].Category, EVegetSurfaceCategory::Falaise);
+	EXPECT_TRUE(set.Groups[0].UnderWater); // the water state stays submerged
+}
+
+TEST(DynworldVegetationPlacementTest, MudMaterialAdmitted)
+{
+	TDecodedMesh mesh;
+	addSoilSurface(mesh, 2, makeRawVoxel(0, MudMaterial), -1.f); // submerged mud
+	CVegetSurfaceTable table = makeSurfaceTable();
+
+	CDynVegetPlacementSet set;
+	computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+
+	ASSERT_EQ(set.Groups.size(), 1u);
+	EXPECT_EQ(set.Groups[0].Material, MudMaterial);
+	EXPECT_EQ(set.Groups[0].Category, EVegetSurfaceCategory::UnderWater);
+	EXPECT_NEAR(totalArea(set), 4.f, 1e-4f);
+}
+
+TEST(DynworldVegetationPlacementTest, CliffMaterialAdmittedWhenSteepExcludedWhenFlat)
+{
+	// steep cliff face: plantable (falaise category)
+	{
+		TDecodedMesh mesh;
+		addWall(mesh, 0.f, 2.f, 1.f, 3.f, makeRawVoxel(0, CliffMaterial));
+		CVegetSurfaceTable table = makeSurfaceTable();
+
+		CDynVegetPlacementSet set;
+		computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+
+		ASSERT_EQ(set.Groups.size(), 1u);
+		EXPECT_EQ(set.Groups[0].Material, CliffMaterial);
+		EXPECT_EQ(set.Groups[0].Category, EVegetSurfaceCategory::Falaise);
+	}
+	// flat cliff top: not a cliff face, stays unplanted
+	{
+		TDecodedMesh mesh;
+		addSoilSurface(mesh, 2, makeRawVoxel(0, CliffMaterial), 1.f);
+		CVegetSurfaceTable table = makeSurfaceTable();
+
+		CDynVegetPlacementSet set;
+		computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+		EXPECT_TRUE(set.empty());
+	}
+}
+
+TEST(DynworldVegetationPlacementTest, LegacyOverloadStaysSoilOnly)
+{
+	// the legacy soilIds overload admits no mud/cliff material, whatever the
+	// facet orientation (kept for callers that only build the soft-soil table)
+	uint8 soilIds[VegetMaxBiomeCount];
+	makeSoilTable(soilIds);
+
+	TDecodedMesh mudMesh;
+	addSoilSurface(mudMesh, 2, makeRawVoxel(0, MudMaterial), -1.f);
+	CDynVegetPlacementSet mudSet;
+	computeVegetPlacements(mudMesh, soilIds, CVector::Null, 1.f, mudSet);
+	EXPECT_TRUE(mudSet.empty());
+
+	TDecodedMesh cliffMesh;
+	addWall(cliffMesh, 0.f, 2.f, 1.f, 3.f, makeRawVoxel(0, CliffMaterial));
+	CDynVegetPlacementSet cliffSet;
+	computeVegetPlacements(cliffMesh, soilIds, CVector::Null, 1.f, cliffSet);
+	EXPECT_TRUE(cliffSet.empty());
+}

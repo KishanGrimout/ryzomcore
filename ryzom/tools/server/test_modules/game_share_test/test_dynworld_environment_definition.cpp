@@ -3,6 +3,7 @@
 #include <game_share/dynworld/environment_definition.h>
 
 #include <chrono>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -292,6 +293,7 @@ TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsParseWithFloraData
              "../../../ryzom/common/data_leveldesign/dynworld/environments",
              "ryzom/common/data_leveldesign/dynworld/environments",
              "../ryzom/common/data_leveldesign/dynworld/environments",
+             "../../../../../../ryzom/common/data_leveldesign/dynworld/environments", // ctest working directory (build/ryzom/tools/server/test_modules/game_share_test)
          })
     {
         if (std::filesystem::exists(candidate + "/desert.cfg"))
@@ -423,7 +425,7 @@ TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsParseWithFloraData
         { "desert.cfg", { 20, 4, 1 } }, // serpents/water serpents surface, fishes bed
         { "forest.cfg", { 32, 2, 0 } }, // curated: geyser + goo sub-biome FX excluded (commented out)
         { "jungle.cfg", { 27, 1, 0 } },
-        { "lakes.cfg", { 11, 3, 2 } },  // serpents surface, fish shoals bed
+        { "lakes.cfg", { 11, 2, 3 } },  // serpents surface (la_serpent_sub moved to bed in 9bf9be96e), fish shoals bed
         { "prime_roots.cfg", { 0, 0, 0 } },
     };
     for (const auto& [cfg, pins] : microLifeCounts)
@@ -636,4 +638,142 @@ TEST(DynworldEnvironmentDefinitionTest, FloraFootprintAttrsAreParsed)
     EXPECT_EQ(badEnvironment.getBigFloraSheetIds()[0], 909u);
     ASSERT_NE(badEnvironment.findFloraEntry(909u), nullptr);
     EXPECT_FLOAT_EQ(badEnvironment.findFloraEntry(909u)->FootprintRadius, 3.f);
+}
+
+// Microvegetation species whitelists (VegetAboveWater/VegetUnderWater/
+// VegetFalaise) are optional: with no Veget* var the environment keeps the
+// legacy unfiltered behavior (every species allowed on every category).
+TEST(DynworldEnvironmentDefinitionTest, VegetSpeciesFiltersAreOptional)
+{
+    const auto fileName = std::string("ryzom_environment_veget_optional_")
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        + ".cfg";
+    const auto filePath = std::filesystem::temp_directory_path() / fileName;
+    std::ofstream configFile(filePath);
+    ASSERT_TRUE(configFile.is_open());
+    configFile << "Name = \"No Veget Filters Environment\";\n"
+        << "Id = 13;\n"
+        << "DefaultSoil = \"Sand\";\n"
+        << "Seed = 1;\n"
+        << "WaterLevel = 0;\n"
+        << "BigFlora = { 101 };\n"
+        << "SmallFlora = { 202 };\n";
+    configFile.close();
+
+    CEnvironmentDefinition environment;
+    environment.initialize(filePath.string().c_str());
+    std::filesystem::remove(filePath);
+
+    EXPECT_FALSE(environment.hasVegetSpeciesFilters());
+    for (EVegetSurfaceCategory category : { EVegetSurfaceCategory::AboveWater,
+             EVegetSurfaceCategory::UnderWater, EVegetSurfaceCategory::Falaise })
+    {
+        EXPECT_TRUE(environment.getVegetSpeciesFilter(category).empty());
+        // unfiltered: anything is allowed, with or without the .veget suffix
+        EXPECT_TRUE(environment.allowsVegetSpecies(category, "Any_Shape.veget"));
+        EXPECT_TRUE(environment.allowsVegetSpecies(category, "any_shape"));
+    }
+}
+
+// A declared Veget* var enables whitelist mode for the whole environment:
+// each category only plants its own list, an absent or empty list plants
+// nothing for that category, and matching is case-insensitive with an
+// optional .veget suffix.
+TEST(DynworldEnvironmentDefinitionTest, VegetSpeciesFiltersAreParsed)
+{
+    const auto fileName = std::string("ryzom_environment_veget_filters_")
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        + ".cfg";
+    const auto filePath = std::filesystem::temp_directory_path() / fileName;
+    std::ofstream configFile(filePath);
+    ASSERT_TRUE(configFile.is_open());
+    configFile << "Name = \"Veget Filters Environment\";\n"
+        << "Id = 14;\n"
+        << "DefaultSoil = \"Sand\";\n"
+        << "Seed = 1;\n"
+        << "WaterLevel = 0;\n"
+        << "BigFlora = { 101 };\n"
+        << "SmallFlora = { 202 };\n"
+        << "VegetAboveWater = { \"Foo_A.veget\", \"BarB\" };\n"
+        << "VegetUnderWater = { };\n"
+        << "VegetFalaise = { \"Baz\" };\n";
+    configFile.close();
+
+    CEnvironmentDefinition environment;
+    environment.initialize(filePath.string().c_str());
+    std::filesystem::remove(filePath);
+
+    ASSERT_TRUE(environment.hasVegetSpeciesFilters());
+    ASSERT_EQ(environment.getVegetSpeciesFilter(EVegetSurfaceCategory::AboveWater).size(), 2u);
+    EXPECT_TRUE(environment.getVegetSpeciesFilter(EVegetSurfaceCategory::UnderWater).empty());
+    ASSERT_EQ(environment.getVegetSpeciesFilter(EVegetSurfaceCategory::Falaise).size(), 1u);
+
+    // above-water: listed shapes allowed, case- and suffix-insensitive
+    EXPECT_TRUE(environment.allowsVegetSpecies(EVegetSurfaceCategory::AboveWater, "Foo_A.veget"));
+    EXPECT_TRUE(environment.allowsVegetSpecies(EVegetSurfaceCategory::AboveWater, "foo_a"));
+    EXPECT_TRUE(environment.allowsVegetSpecies(EVegetSurfaceCategory::AboveWater, "BARB.VEGET"));
+    EXPECT_FALSE(environment.allowsVegetSpecies(EVegetSurfaceCategory::AboveWater, "Other.veget"));
+    // the lists are per-category: a above-water shape is not allowed underwater
+    EXPECT_FALSE(environment.allowsVegetSpecies(EVegetSurfaceCategory::UnderWater, "Foo_A.veget"));
+    // empty whitelist plants nothing for the category
+    EXPECT_FALSE(environment.allowsVegetSpecies(EVegetSurfaceCategory::UnderWater, "Anything.veget"));
+    // falaise has its own list
+    EXPECT_TRUE(environment.allowsVegetSpecies(EVegetSurfaceCategory::Falaise, "baz.veget"));
+    EXPECT_FALSE(environment.allowsVegetSpecies(EVegetSurfaceCategory::Falaise, "Foo_A.veget"));
+}
+
+// The shipped environments/*.cfg carry the per-category species whitelists
+// (docs/DynMicroVegetation.md). Parse each one and pin the list sizes and the
+// key above/underwater split of the shared lakes Tryker_Plage desc.
+TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsHaveVegetSpeciesFilters)
+{
+    // same cwd probing as ShippedEnvironmentCfgsParseWithFloraData
+    std::string envDir;
+    for (const std::string& candidate : {
+             "../../../ryzom/common/data_leveldesign/dynworld/environments",
+             "ryzom/common/data_leveldesign/dynworld/environments",
+             "../ryzom/common/data_leveldesign/dynworld/environments",
+             "../../../../../../ryzom/common/data_leveldesign/dynworld/environments", // ctest working directory (build/ryzom/tools/server/test_modules/game_share_test)
+         })
+    {
+        if (std::filesystem::exists(candidate + "/desert.cfg"))
+        {
+            envDir = candidate;
+            break;
+        }
+    }
+    ASSERT_FALSE(envDir.empty()) << "shipped environments dir not found from cwd";
+
+    // cfg -> { aboveWater, underWater, falaise } list sizes
+    const std::map<std::string, std::array<size_t, 3>> pins = {
+        { "forest.cfg", { 19, 8, 8 } },
+        { "jungle.cfg", { 19, 8, 8 } },
+        { "desert.cfg", { 6, 4, 6 } },
+        { "lakes.cfg", { 6, 17, 6 } },
+        { "prime_roots.cfg", { 14, 18, 13 } },
+    };
+    for (const auto& [cfg, counts] : pins)
+    {
+        CEnvironmentDefinition env;
+        env.initialize((envDir + "/" + cfg).c_str());
+        ASSERT_TRUE(env.hasVegetSpeciesFilters()) << cfg;
+        EXPECT_EQ(env.getVegetSpeciesFilter(EVegetSurfaceCategory::AboveWater).size(), counts[0]) << cfg;
+        EXPECT_EQ(env.getVegetSpeciesFilter(EVegetSurfaceCategory::UnderWater).size(), counts[1]) << cfg;
+        EXPECT_EQ(env.getVegetSpeciesFilter(EVegetSurfaceCategory::Falaise).size(), counts[2]) << cfg;
+    }
+
+    // lakes: the shared Tryker_Plage desc splits by water state — the marine
+    // shapes are underwater-only, the land shapes above-water-only.
+    CEnvironmentDefinition lakes;
+    lakes.initialize((envDir + "/lakes.cfg").c_str());
+    EXPECT_TRUE(lakes.allowsVegetSpecies(EVegetSurfaceCategory::UnderWater, "TR_Alga_A.veget"));
+    EXPECT_FALSE(lakes.allowsVegetSpecies(EVegetSurfaceCategory::AboveWater, "TR_Alga_A.veget"));
+    EXPECT_TRUE(lakes.allowsVegetSpecies(EVegetSurfaceCategory::AboveWater, "TR_Palm.veget"));
+    EXPECT_FALSE(lakes.allowsVegetSpecies(EVegetSurfaceCategory::UnderWater, "TR_Palm.veget"));
+
+    // forest: the falaise list carries the cliff species of the jungle bank
+    CEnvironmentDefinition forest;
+    forest.initialize((envDir + "/forest.cfg").c_str());
+    EXPECT_TRUE(forest.allowsVegetSpecies(EVegetSurfaceCategory::Falaise, "Ju_LianeSolA.veget"));
+    EXPECT_FALSE(forest.allowsVegetSpecies(EVegetSurfaceCategory::Falaise, "Ju_FleurA.veget"));
 }

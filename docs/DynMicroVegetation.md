@@ -40,15 +40,32 @@ plants (`dyn_landscape_user.cpp:66-68`).
 
 ## Key rules and invariants
 
-### Soft-soil rule
+### Plantable-surface rule (soil + mud + cliff, water-state/falaise split)
 
 A facet is plantable **iff** all three corners are `Raw`, share one
-`(material, biome)`, and `soilIds[biome] == material`
-(`vegetation_placement.cpp:127`). The table is built by
-`buildSoftSoilTable` from each environment's `DefaultSoil`
-(`code\ryzom\common\data_leveldesign\dynworld\environments\*.cfg`):
-forest/jungle/prime_roots → `Humus`, desert/lakes → `SawDust`. Everything else
-(rock, sand-top, water tops, mixed-facet boundaries) stays bare.
+`(material, biome)`, and the material is plantable for the biome
+(`vegetation_placement.cpp`): the biome's default soil, its default mud, or
+a cliff-face material (`Wood`/`Bark`, the mapgen ground materials).
+`buildVegetSurfaceTable` fills the per-biome table from the material library
+(main thread only, captured by the mesh worker command); the legacy
+`buildSoftSoilTable` + soil-only `computeVegetPlacements` overload remains
+for tests and old callers. Everything else (rock, water tops, mixed-facet
+boundaries) stays bare.
+
+Each plantable facet is then classified into a surface group by
+**(steepness, water state)**:
+
+- steep (`|normal.z| < 0.7`, the renderer's ~45.6° side-texture threshold,
+  `region_mesh.cpp`) → `Falaise` category;
+- flat → `AboveWater` or `UnderWater` by the facet centroid against
+  `DynWater::planeWorldZ()` (0.25 m = half a voxel above sample 0, so a
+  facet at z=0 classifies as submerged);
+- flat cliff-material facets are **not** plantable (a cliff top is not a
+  cliff face).
+
+Groups are keyed by (category, water state, biome, material) and clustered
+into 2 m cells as before; see "Water-state split and falaise whitelists"
+below for how the groups are planted.
 
 ### Vegetable data source per biome (environment-cfg banks)
 
@@ -92,6 +109,121 @@ vegetables,vegetable_sets}` (added to `PreDataPath` in
 (`m_vegetSideBanks`, keyed by biome id) and must outlive the vegetable
 blocks (entries store desc pointers into them); reload releases the blocks
 first.
+
+### Lakes SawDust data source and water-state mix (2026-12-20)
+
+At this revision (2026-12-20) microvegetation had **no water-state split**: the placement
+engine groups facets by `(biome, material)` only
+(`vegetation_placement.cpp`), `resolveVegetDescForGroup` returns one desc per
+`(biome, material)` group, and `CDynVegetableBlock::createIgForDistType`
+creates every species from each dist-type list with
+`CVegetable::AboveWater` / `CVegetableUV8()` unconditionally
+(`dyn_landscape.cpp`). Dry shore facets and submerged lakebed facets therefore
+share the same `.vegetset`, and submerged instances are also placed in the
+above-water ZSort layer.
+
+Concrete chain for the lakes (`lakes.cfg` -> `saw_dust.cfg` ->
+`lacustre.smallbank` -> `.vegetset` -> `.veget`):
+
+1. `code/ryzom/common/data_leveldesign/dynworld/environments/lakes.cfg`:
+   `DefaultSoil = "SawDust"`, `VegetBank = "lacustre.smallbank"`,
+   `VegetAtlas = "microveget_tryker.dds"`, `VegetAtlasQuarter = 2`.
+2. `.../materials/saw_dust.cfg`: `Env:Lakes` texture base names in order:
+   `y-sable-marin`, `y-plages` (raw `Type = "Raw"` soil material).
+3. `pipeline/install/lacustre_bank/lacustre.smallbank` (12 tilesets, 2324
+   tiles): name-prefix resolution against the bank's tile diffuse names.
+   - `y-sable-marin`: 10 tiles (index 1615-1624) match the prefix but **no
+     tileset references them** (`getTileXRef` leaves `tileSetId = -1`), so the
+     resolver's bounds check skips them.
+   - `y-plages`: 70 tiles (index 865-934, transitions/tile128/tile256) belong
+     to tileset 1, whose vegetable desc file is `Tryker_Plage.vegetset`. It is
+     the first owned tile with a non-empty desc, so **all lakes SawDust
+     surfaces resolve to `Tryker_Plage.vegetset`**.
+4. `pipeline/install/lacustre_vegetable_sets/tryker_plage.vegetset` (base and
+   `_sp`/`_su`/`_au`/`_wi` files all carry the identical shape list):
+   `TR_Egg`, `TR_Palm`, `TR_Crabeye`, `TR_Fantom`, `TR_Oursin`,
+   `TR_Alga_A`, `TR_Herb_B`, `TR_Alga_B`, `TR_Bivalve`, `TR_Seastar`,
+   `TR_Compostel`, `TR_Tortelloni`, `TR_Herb_A`, `TR_cucumber`,
+   `TR_rozo_A`, `TR_Rozo_B` (the serialized list contains duplicate shape
+   entries). This shore/beach set deliberately mixes land shapes (palm,
+   herbs, rozo, fantom) with clearly marine-named shapes (algae, bivalve,
+   seastar, cucumber, `TR_Oursin`, `TR_Compostel`, `TR_Tortelloni`,
+   `TR_Egg`, `TR_Crabeye`), which is why lakes visibly mix ground and
+   underwater vegetation both above and below the water plane.
+5. Shapes: `pipeline/install/lacustre_vegetables/TR_*.veget`; atlas:
+   `pipeline/install/lacustre_maps/microveget_tryker*.dds` (merged-atlas
+   quarter 2).
+
+The full lacustre family -> tileset desc map (bank order is not the order of
+this table; one tileset per texture family in this bank) is: `y-racines` ->
+`Tryker_Racines`, `y-plages` -> `Tryker_Plage`, `y-constructible` -> empty
+desc, `y-fondmarin2plages` / `y-fondsmarin` / `y-mousse_marine` ->
+`Tryker_FondMarin`, `y-marecages` -> `Tryker_Marais`, `y-parois-marines` /
+`y-iles-marine` -> `Tryker_ParoieMarine`, `y-bassesiles` ->
+`Tryker_VegetHaute`, `y-moussey` -> `Tryker_HerbeMousse`, `y-iles` ->
+`Tryker_Falaise`; `y-sable-marin` is unreferenced (no tileset). Of these,
+only `Tryker_Plage` is selected for lakes `SawDust` today. Shape content:
+`Tryker_Racines` = mushrooms/lichens/leaves, `Tryker_Marais` = swamp
+plants/branches/carnivore/tuba, `Tryker_FondMarin` and
+`Tryker_ParoieMarine` = marine-only, `Tryker_HerbeMousse` / `Tryker_Falaise`
+= moss/flowers/herbs, `Tryker_VegetHaute` = trees.
+
+Implemented since (2026-12-21): the per-category species whitelists described
+below — see "Water-state split and falaise whitelists (2026-12-21)".
+
+### Water-state split and falaise whitelists (implemented 2026-12-21)
+
+The microvegetation commit now splits every surface group by water state and
+steepness and filters the planted species through per-environment cfg
+whitelists, all in repo-tracked `environments/*.cfg` (no stock NeL/data file
+is modified):
+
+- **Cfg schema** — each environment may declare `VegetAboveWater`,
+  `VegetUnderWater` and `VegetFalaise` shape lists. Presence of **any** of
+  the three vars enables whitelist mode for that environment: each category
+  only plants the listed shapes, and an absent or empty list plants nothing
+  for that category. With **no** var at all the legacy unfiltered behavior
+  applies. Matching is case-insensitive and tolerates the optional `.veget`
+  suffix (`CEnvironmentDefinition::allowsVegetSpecies`).
+- **Whitelist category is selected water-state first**: a submerged facet
+  (flat **or** steep) uses `VegetUnderWater`, a dry steep facet
+  `VegetFalaise`, a dry flat facet `VegetAboveWater`. A submerged cliff
+  therefore plants underwater species even though its desc resolved through
+  the falaise side-texture lists.
+- **Desc resolution mirrors the renderer**
+  (`CDynLandscape::resolveVegetDescForGroup(biome, material, category)`):
+  falaise (steep) facets scan the material's `m_texturesSides` first, flat
+  facets `m_textures` first, with `m_texturesTop` as last fallback — so the
+  vegetable desc comes from the same texture family the facet renders with.
+  The tile match is now case-insensitive with bindSet's next-char `'\0'`/`-`
+  guard, which fixes the Roots `pr-*` vs `PR-*` case mismatch (Wood/Bark
+  previously resolved no desc) and nested base names (`f-desert` vs
+  `f-desertalternatif`).
+- **Commit** (`CDynVegetableBlock`): entries carry the group's category,
+  water state and environment def. `createIgForDistType` filters each
+  dist-type species list through the whitelist and plants submerged groups
+  with `CVegetable::UnderWater` (above-water ZSort layer otherwise).
+  Groups whose desc offers no allowed species are skipped entirely (no sort
+  block, no commit budget); the `update()` band budget counts only bands
+  with at least one allowed species.
+- **Shipped lists** (list sizes above/underwater/falaise): forest 19/8/8,
+  jungle 19/8/8 (jungle bank: Humus→ForetSol/top + Terre/sides, Mud→Marais,
+  Wood→PlateauFalaise/top + FalaiseCrevasse/sides), desert 6/4/6 (SawDust→
+  Fyros_Desert, Mud→DesertOasis, Wood→Fyros_Falaise), lakes 6/17/6 (the
+  shared Tryker_Plage desc splits into land species above water and marine
+  species underwater, plus FondMarin/ParoieMarine underwater; dry Wood
+  cliffs resolve to the all-marine ParoieMarine desc so they stay bare),
+  prime_roots 14/18/13 (Humus→moussespongieuse/top + moussesol/sides,
+  Wood/Bark→souche; Mud has no Roots texture set so submerged flat facets
+  stay bare). All lists are the union of the species of the descs each
+  category can resolve for that biome — trim them in the cfg to taste.
+- **Tests**: `test_dynworld_environment_definition.cpp`
+  (`VegetSpeciesFiltersAreOptional`/`AreParsed`,
+  `ShippedEnvironmentCfgsHaveVegetSpeciesFilters` pins the list sizes and
+  the lakes land/marine split) and `test_dynworld_vegetation.cpp`
+  (water-state/falaise classification, mud/cliff admission, legacy
+  overload stays soil-only).
+
 ### Merged microveget atlas (one stage-1 texture for all biomes)
 
 Vegetable shapes carry Tex0 UVs of **their ecosystem's atlas** (each
@@ -460,3 +592,19 @@ only when the ZSort pass guard allows it (`!AlphaBlend && DoubleSided &&
 alpha test, so cutout edges are preserved and only the distance fade is
 gained. Rejected alternative: patching the flag in the deployment-local
 lacustre `.veget` files — stock data stays untouched.
+
+### 2026-12-21 — water-state split + falaise whitelists (issue follow-up)
+
+Per-category species whitelists (`VegetAboveWater`/`VegetUnderWater`/
+`VegetFalaise`) implemented in the environment cfgs, the placement
+classification (soil + mud + cliff materials, water-state/falaise groups) and
+the commit phase (species filtering + `CVegetable::UnderWater` for submerged
+groups); desc resolution now scans side/top texture lists case-insensitively
+with the bindSet prefix guard (Roots `pr-*`/`PR-*` fix). Design and list
+sources: § "Water-state split and falaise whitelists" above. Validation:
+all 14 dynworld ctest suites green (Release, `redist\nel_tools_win_x64` on
+PATH); client `ryzom_client` builds clean. Also fixed two pre-existing test
+rot issues in `test_dynworld_environment_definition.cpp`: the stale lakes
+MicroLife surface/bed pins (cfg moved `la_serpent_sub` to bed in 9bf9be96e)
+and the shipped-cfg dir probing under ctest (added the ctest working
+directory candidate).

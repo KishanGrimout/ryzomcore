@@ -18,16 +18,24 @@
 
 #include "material_library.h"
 #include "environment_definition.h"
+#include "game_share/dynworld/dyn_water_defs.h"
 
+#include <cmath>
 #include <map>
 
 using namespace NLMISC;
 
 // ****************************************************************************
-void buildSoftSoilTable(uint8 (&soilIds)[VegetMaxBiomeCount])
+void buildVegetSurfaceTable(CVegetSurfaceTable& table)
 {
 	for (uint i = 0; i < VegetMaxBiomeCount; ++i)
-		soilIds[i] = VegetNoSoil;
+	{
+		table.SoilIds[i] = VegetNoSoil;
+		table.MudIds[i] = VegetNoSoil;
+	}
+	for (uint i = 0; i < VegetMaxCliffMaterialCount; ++i)
+		table.CliffMaterialIds[i] = VegetNoSoil;
+	table.CliffMaterialCount = 0;
 
 	const CMaterialLibrary& library = CMaterialLibrary::instance();
 	const uint maxEnvId = library.getMaxEnvironmentId();
@@ -40,8 +48,35 @@ void buildSoftSoilTable(uint8 (&soilIds)[VegetMaxBiomeCount])
 		const CEnvironmentDefinition* envDef = library.getEnvironmentDef(envId);
 		if (envDef == nullptr)
 			continue;
-		soilIds[envId] = (uint8)envDef->getDefaultSoilId();
+		table.SoilIds[envId] = (uint8)envDef->getDefaultSoilId();
+		table.MudIds[envId] = (uint8)envDef->getDefaultMudId();
 	}
+
+	// Cliff-face materials: mapgen exposes the ground layer on steep faces
+	// (Wood); Bark carries the same cliff-face texture families.
+	const char* cliffMaterialNames[] = { "Wood", "Bark" };
+	for (const char* name : cliffMaterialNames)
+	{
+		const uint matId = library.getMaterialId(name);
+		if (matId == (uint)-1 || matId >= VegetNoSoil)
+			continue;
+		bool duplicate = false;
+		for (uint i = 0; i < table.CliffMaterialCount; ++i)
+			if (table.CliffMaterialIds[i] == (uint8)matId)
+				duplicate = true;
+		if (duplicate || table.CliffMaterialCount >= VegetMaxCliffMaterialCount)
+			continue;
+		table.CliffMaterialIds[table.CliffMaterialCount++] = (uint8)matId;
+	}
+}
+
+// ****************************************************************************
+void buildSoftSoilTable(uint8 (&soilIds)[VegetMaxBiomeCount])
+{
+	CVegetSurfaceTable table;
+	buildVegetSurfaceTable(table);
+	for (uint i = 0; i < VegetMaxBiomeCount; ++i)
+		soilIds[i] = table.SoilIds[i];
 }
 
 // ****************************************************************************
@@ -86,7 +121,7 @@ inline void crossProduct(const CVector& a, const CVector& b, CVector& out)
 } // namespace
 
 // ****************************************************************************
-void computeVegetPlacements(const TDecodedMesh& mesh, const uint8 (&soilIds)[VegetMaxBiomeCount],
+void computeVegetPlacements(const TDecodedMesh& mesh, const CVegetSurfaceTable& table,
 	const CVector& worldOrigin, float scale, CDynVegetPlacementSet& out)
 {
 	out.clear();
@@ -96,7 +131,7 @@ void computeVegetPlacements(const TDecodedMesh& mesh, const uint8 (&soilIds)[Veg
 		return;
 
 	// ordered maps keep group/bucket/triangle ordering deterministic
-	std::map<uint16, TGroupAccum> groupAccums;
+	std::map<uint32, TGroupAccum> groupAccums;
 
 	for (sint idx = 0; idx + 2 < nbIndices; idx += 3)
 	{
@@ -121,7 +156,19 @@ void computeVegetPlacements(const TDecodedMesh& mesh, const uint8 (&soilIds)[Veg
 		const Voxel::MaterialType material = m0.getMaterial();
 		if (biome >= VegetMaxBiomeCount)
 			continue;
-		if (soilIds[biome] != material)
+
+		const bool isSoil = table.SoilIds[biome] != VegetNoSoil && table.SoilIds[biome] == material;
+		const bool isMud = table.MudIds[biome] != VegetNoSoil && table.MudIds[biome] == material;
+		bool isCliff = false;
+		for (uint c = 0; c < table.CliffMaterialCount && c < VegetMaxCliffMaterialCount; ++c)
+		{
+			if (table.CliffMaterialIds[c] != VegetNoSoil && table.CliffMaterialIds[c] == material)
+			{
+				isCliff = true;
+				break;
+			}
+		}
+		if (!isSoil && !isMud && !isCliff)
 			continue;
 
 		// world-space facet geometry
@@ -138,7 +185,28 @@ void computeVegetPlacements(const TDecodedMesh& mesh, const uint8 (&soilIds)[Veg
 			continue;
 		normal /= area2;
 
-		const uint16 groupKey = (uint16)((biome << 8) | material);
+		// Same steepness threshold as the mesh renderer (~45.6 deg, see
+		// region_mesh.cpp): steep faces use the side material textures and
+		// host the cliff/falaise vegetation category.
+		const bool steep = fabsf(normal.z) < 0.7f;
+		const float facetZ = (p0.z + p1.z + p2.z) / 3.f;
+		const bool underWater = facetZ < DynWater::planeWorldZ();
+		EVegetSurfaceCategory category;
+		if (steep)
+		{
+			// Mapgen cliffs are exposed ground (Wood); steep soil/mud on a
+			// cliff face is also a falaise surface.
+			category = EVegetSurfaceCategory::Falaise;
+		}
+		else
+		{
+			if (isCliff)
+				continue; // flat rock/ground is not a cliff face
+			category = underWater ? EVegetSurfaceCategory::UnderWater : EVegetSurfaceCategory::AboveWater;
+		}
+
+		const uint32 groupKey = ((uint32)category << 17) | (underWater ? (1u << 16) : 0u)
+			| ((uint32)biome << 8) | (uint32)material;
 		TGroupAccum& group = groupAccums[groupKey];
 
 		// bucket by the facet's XY centroid footprint
@@ -169,8 +237,10 @@ void computeVegetPlacements(const TDecodedMesh& mesh, const uint8 (&soilIds)[Veg
 	for (auto& groupIt : groupAccums)
 	{
 		CVegetSurfaceGroup surfaceGroup;
-		surfaceGroup.Biome = (Voxel::BiomeType)(groupIt.first >> 8);
+		surfaceGroup.Biome = (Voxel::BiomeType)((groupIt.first >> 8) & 0xFF);
 		surfaceGroup.Material = (Voxel::MaterialType)(groupIt.first & 0xFF);
+		surfaceGroup.Category = (EVegetSurfaceCategory)((groupIt.first >> 17) & 0xFF);
+		surfaceGroup.UnderWater = ((groupIt.first >> 16) & 1u) != 0;
 		surfaceGroup.Buckets.reserve(groupIt.second.Cells.size());
 		for (auto& cellIt : groupIt.second.Cells)
 		{
@@ -185,6 +255,16 @@ void computeVegetPlacements(const TDecodedMesh& mesh, const uint8 (&soilIds)[Veg
 		}
 		out.Groups.push_back(surfaceGroup);
 	}
+}
+
+// ****************************************************************************
+void computeVegetPlacements(const TDecodedMesh& mesh, const uint8 (&soilIds)[VegetMaxBiomeCount],
+	const CVector& worldOrigin, float scale, CDynVegetPlacementSet& out)
+{
+	CVegetSurfaceTable table;
+	for (uint i = 0; i < VegetMaxBiomeCount; ++i)
+		table.SoilIds[i] = soilIds[i];
+	computeVegetPlacements(mesh, table, worldOrigin, scale, out);
 }
 
 // ****************************************************************************

@@ -71,6 +71,38 @@ bool parseFloraAttribute(const std::string& key, const std::string& value, CFlor
 	return false;
 }
 
+/// Normalizes a microvegetation shape name for whitelist matching:
+/// trims whitespace, strips an optional ".veget" suffix and folds ASCII case.
+std::string normalizeVegetShapeName(const std::string& name)
+{
+	std::string::size_type begin = 0, end = name.size();
+	while (begin < end && isspace((unsigned char)name[begin])) ++begin;
+	while (end > begin && isspace((unsigned char)name[end - 1])) --end;
+	std::string normalized = name.substr(begin, end - begin);
+	if (normalized.size() >= 6)
+	{
+		const std::string tail = normalized.substr(normalized.size() - 6);
+		if (NLMISC::toLowerAscii(tail) == ".veget")
+			normalized.resize(normalized.size() - 6);
+	}
+	return NLMISC::toLowerAscii(normalized);
+}
+
+void parseVegetShapeList(NLMISC::CConfigFile::CVar& var, std::vector<std::string>& out)
+{
+	out.clear();
+	out.reserve(var.size());
+	for (sint i = 0; i < var.size(); ++i)
+	{
+		std::string name = var.asString(i);
+		std::string::size_type begin = 0, end = name.size();
+		while (begin < end && isspace((unsigned char)name[begin])) ++begin;
+		while (end > begin && isspace((unsigned char)name[end - 1])) --end;
+		if (end > begin)
+			out.push_back(name.substr(begin, end - begin));
+	}
+}
+
 }
 
 void CEnvironmentDefinition::parseFloraList(const char* varName, std::vector<CFloraEntry>& entries, std::vector<uint32>& sheetIds)
@@ -221,6 +253,10 @@ void CEnvironmentDefinition::initialize(const char* defFilename)
 		// Optional microvegetation data references. Each is parsed
 		// independently so a missing var skips nothing (older cfgs, or
 		// environments that plant nothing, stay empty/-1).
+		m_hasVegetSpeciesFilters = false;
+		m_vegetAboveWater.clear();
+		m_vegetUnderWater.clear();
+		m_vegetFalaise.clear();
 		try
 		{
 			m_vegetBankFile = m_config.getVar("VegetBank").asString();
@@ -238,9 +274,57 @@ void CEnvironmentDefinition::initialize(const char* defFilename)
 			m_vegetAtlasQuarter = m_config.getVar("VegetAtlasQuarter").asInt();
 		}
 		catch (...) {}
+
+		// Optional microvegetation species whitelists. Presence of any var
+		// enables whitelist mode for the environment (empty list = plant
+		// nothing for that category); none present = legacy unfiltered.
+		try
+		{
+			parseVegetShapeList(m_config.getVar("VegetAboveWater"), m_vegetAboveWater);
+			m_hasVegetSpeciesFilters = true;
+		}
+		catch (...) {}
+
+		try
+		{
+			parseVegetShapeList(m_config.getVar("VegetUnderWater"), m_vegetUnderWater);
+			m_hasVegetSpeciesFilters = true;
+		}
+		catch (...) {}
+
+		try
+		{
+			parseVegetShapeList(m_config.getVar("VegetFalaise"), m_vegetFalaise);
+			m_hasVegetSpeciesFilters = true;
+		}
+		catch (...) {}
 	}
 	catch (...)
 	{ }
+}
+
+const std::vector<std::string>& CEnvironmentDefinition::getVegetSpeciesFilter(EVegetSurfaceCategory category) const
+{
+	switch (category)
+	{
+	case EVegetSurfaceCategory::AboveWater: return m_vegetAboveWater;
+	case EVegetSurfaceCategory::UnderWater: return m_vegetUnderWater;
+	case EVegetSurfaceCategory::Falaise: return m_vegetFalaise;
+	default: return m_vegetAboveWater;
+	}
+}
+
+bool CEnvironmentDefinition::allowsVegetSpecies(EVegetSurfaceCategory category, const std::string& shapeName) const
+{
+	if (!m_hasVegetSpeciesFilters)
+		return true;
+	const std::string normalized = normalizeVegetShapeName(shapeName);
+	for (const std::string& allowed : getVegetSpeciesFilter(category))
+	{
+		if (normalizeVegetShapeName(allowed) == normalized)
+			return true;
+	}
+	return false;
 }
 
 const CFloraEntry* CEnvironmentDefinition::findFloraEntry(uint32 sheetId) const
