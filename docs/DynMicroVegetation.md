@@ -372,6 +372,16 @@ a "late-create fade" shift was tried and disabled — tombstone comment in
   refresh uses the stock public `CVegetableSortBlock::updateSortBlock`
   (same idiom as `CDynVegetableBlock`).
 
+## Species previews
+
+Offline-rendered contact sheets of the microvegetation shapes referenced by the
+environment cfgs (grouped by `VegetAboveWater` / `VegetUnderWater` /
+`VegetFalaise`) plus the shipped shapes not listed in any whitelist:
+`docs/microveget_previews/index.html` (see `forest.png`, `jungle.png`,
+`desert.png`, `lakes.png`, `prime_roots.png`, `unlisted.png`). Rendered from
+the `.veget` shape meshes with each biome's ecosystem atlas; not in-engine
+screenshots.
+
 ## Live config
 
 `ClientCfg.MicroVeget` / `MicroVegetDensity` work unchanged for the dyn

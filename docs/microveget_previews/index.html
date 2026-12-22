@@ -1,0 +1,41 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Microvegetation previews</title>
+<style>
+  body { margin: 0; background: #121513; color: #e6e9e2; font-family: Segoe UI, Arial, sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; background: #121513ee; backdrop-filter: blur(6px); padding: 14px 22px 12px; border-bottom: 1px solid #2a302b; }
+  h1 { margin: 0 0 8px; font-size: 20px; font-weight: 600; }
+  nav a { color: #b9d7b4; text-decoration: none; margin-right: 16px; font-size: 14px; }
+  nav a:hover { color: #fff; }
+  p.note { margin: 6px 0 0; color: #98a296; font-size: 13px; }
+  main { padding: 18px 22px 60px; }
+  section { margin: 0 0 28px; }
+  h2 { margin: 0 0 8px; font-size: 16px; color: #cfe2ca; }
+  img { max-width: 100%; height: auto; display: block; border: 1px solid #2a302b; border-radius: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Microvegetation referenced in the environment cfg files</h1>
+  <p class="note">Previews rendered offline from the shipped <code>.veget</code> shape meshes and ecosystem atlases. Species are grouped by the category whitelists in each environment cfg.</p>
+  <nav>
+    <a href="#forest">forest</a>
+    <a href="#jungle">jungle</a>
+    <a href="#desert">desert</a>
+    <a href="#lakes">lakes</a>
+    <a href="#prime_roots">prime_roots</a>
+    <a href="#unlisted">unlisted species</a>
+  </nav>
+</header>
+<main>
+  <section id="forest"><h2>forest.cfg</h2><img src="forest.png" alt="forest microvegetation species"></section>
+  <section id="jungle"><h2>jungle.cfg</h2><img src="jungle.png" alt="jungle microvegetation species"></section>
+  <section id="desert"><h2>desert.cfg</h2><img src="desert.png" alt="desert microvegetation species"></section>
+  <section id="lakes"><h2>lakes.cfg</h2><img src="lakes.png" alt="lakes microvegetation species"></section>
+  <section id="prime_roots"><h2>prime_roots.cfg</h2><img src="prime_roots.png" alt="prime roots microvegetation species"></section>
+  <section id="unlisted"><h2>Unlisted species (on disk / in shipped descs, not in cfg whitelists)</h2><img src="unlisted.png" alt="unlisted microvegetation species"></section>
+</main>
+</body>
+</html>
