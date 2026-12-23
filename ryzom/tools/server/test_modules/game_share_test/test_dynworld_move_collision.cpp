@@ -1,8 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <vector>
+
+#include <nel/pacs/primitive_block.h>
 
 #include <game_share/dynworld/dyn_global_retriever.h>
+#include <game_share/dynworld/dyn_move_container.h>
 #include <game_share/dynworld/dyn_water_defs.h>
 #include <game_share/dynworld/map.h>
 
@@ -1209,4 +1214,55 @@ TEST(DynworldMoveCollisionTest, BodyHeightWallInZShiftedSectorStillBlocks)
 	EXPECT_NEAR(0.0, desc.ContactNormal.z, 1e-9);
 	EXPECT_EQ(-1, desc.ContactSurface.RetrieverInstanceId);
 	EXPECT_EQ(-1, desc.ContactSurface.SurfaceId);
+}
+
+TEST(DynworldMoveCollisionTest, FloraPrimitiveBlockAddRemoveLifecycle)
+{
+	// GitHub issue #27 (plan D2/D3/D4): each plant instance adds its PACS
+	// primitive block to the dyn move container (WI0, marked static at init)
+	// and removes the primitives when the plant voxel is destroyed. Pin the
+	// container-level lifecycle with a programmatically built block.
+
+	CDynMoveContainer container(0.0, 0.0, 32.0, 32.0, 16, 16, 16.0, 2,
+		NELPACS_DEFAULT_MAX_TEST_ITERATION, NELPACS_DEFAULT_OT_SIZE);
+
+	// D4: the dyn container marks WI0 static at init, before any plant prim
+	container.setAsStatic(0);
+
+	// a plant collision block: two obstacle cylinders
+	NLPACS::CPrimitiveBlock block;
+	for (uint i = 0; i < 2; ++i)
+	{
+		NLPACS::CPrimitiveDesc desc;
+		desc.Type = NLPACS::UMovePrimitive::_2DOrientedCylinder;
+		desc.Length[0] = 0.3f; // radius
+		desc.Length[1] = 0.3f;
+		desc.Height = 2.0f;
+		desc.Position = NLMISC::CVector(1.0f + float(i), 1.0f, 0.0f);
+		block.Primitives.push_back(desc);
+	}
+
+	std::vector<NLPACS::UMovePrimitive *> added;
+	container.addCollisionnablePrimitiveBlock(&block, 0, 1, &added,
+		0.f, NLMISC::CVector(4.f, 4.f, 1.25f), true);
+
+	ASSERT_EQ(block.Primitives.size(), added.size());
+
+	// every primitive is registered in the container and carries its obstacle
+	// flag (the D8 server-gating semantics rely on it)
+	std::vector<const NLPACS::UMovePrimitive *> prims;
+	container.getPrimitives(prims);
+	ASSERT_EQ(added.size(), prims.size());
+	for (NLPACS::UMovePrimitive *prim : added)
+	{
+		EXPECT_TRUE(std::find(prims.begin(), prims.end(), prim) != prims.end());
+		EXPECT_TRUE(prim->getObstacle());
+	}
+
+	// removal unregisters and frees the primitives
+	for (NLPACS::UMovePrimitive *prim : added)
+		container.removePrimitive(prim);
+
+	container.getPrimitives(prims);
+	EXPECT_TRUE(prims.empty());
 }

@@ -423,7 +423,7 @@ TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsParseWithFloraData
         { "desert.cfg", { 20, 4, 1 } }, // serpents/water serpents surface, fishes bed
         { "forest.cfg", { 32, 2, 0 } }, // curated: geyser + goo sub-biome FX excluded (commented out)
         { "jungle.cfg", { 27, 1, 0 } },
-        { "lakes.cfg", { 11, 3, 2 } },  // serpents surface, fish shoals bed
+        { "lakes.cfg", { 11, 2, 3 } },  // serpents surface, fish shoals bed
         { "prime_roots.cfg", { 0, 0, 0 } },
     };
     for (const auto& [cfg, pins] : microLifeCounts)

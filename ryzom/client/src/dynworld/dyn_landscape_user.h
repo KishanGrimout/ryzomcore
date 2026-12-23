@@ -31,6 +31,8 @@ class MarchingCubesController;
 class IRegionMesh;
 class CRegionMesh;
 
+namespace NL3D { class UScene; }
+
 // ****************************************************************************
 /**
 * A sector transition is used to control blending between
@@ -81,6 +83,7 @@ class CDynLandscapeUser : public NL3D::CLandscapeUser, public IVoxelListener
 {
 private:
 	CMapClient* m_map;
+	NL3D::UScene *m_igScene;
 	CDynLandscapeIGManager m_igManager;
 
 	typedef std::set<TGenericSectorId> TLodRegionsContainer;

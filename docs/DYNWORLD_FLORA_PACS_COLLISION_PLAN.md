@@ -2,6 +2,11 @@
 
 > **Status: active plan, authored 2026-12-19** (GitHub issue
 > [#27](https://github.com/KishanGrimout/ryzomcore/issues/27)).
+> Implementation on branch `docs/flora-pacs-collision-plan`: client side
+> (P1-P3 code, D1-D9) complete and unit-validated (full dynworld test set
+> green, client builds); **P4 server parity deferred 2026-12-19** (blockers
+> and D8 gate outcome in §7 progress log); runtime validation (P0/P2/P4
+> manual checks) still pending against the local shard + client sandbox.
 >
 > **Plan doc** (decisions, phases, acceptance criteria, progress). System
 > knowledge lives in the system docs this plan builds on and must not
@@ -145,6 +150,11 @@ Decision D2 therefore bypasses `IGCallbacks->addIG` for dyn IGs entirely
   `contact && isObstacle && other.isObstacle` — with the entity prim
   `setObstacle(false)`, **vanilla server semantics may not block on static
   plant prims at all**. This is a validation gate (D8), not an assumption.
+  **Gate settled by code inspection 2026-12-19**: the gating is structural
+  (`collision` is false whenever the entity prim is not an obstacle), so
+  gpm2 movement does **not** block on flora prims — recorded in
+  `docs/VoxelTerrainCollision.md` finding §6.15; the minimal adjustment
+  (`setObstacle(true)` on the entity prim) is deferred with P4.
 - Legacy server obstacle path (`addPacsPrim`/`removePacsPrim`/`setObstacle`,
   `world_position_manager.cpp` 928-960) is the reference for per-object
   prim lifecycle; gpm2 `setVoxel` (3358) only calls `map->setVoxelAt`, no
@@ -323,11 +333,32 @@ adjustment — do not assume it works.
   (`docs/UnitTesting.md` conventions; PACS tests link `NeL::pacs`
   explicitly).
 
-### P4 — Server parity (D8)
+### P4 — Server parity (D8) — **DEFERRED 2026-12-19**
 
 - Dyn continent container: load flora prims (plant sheet → shape stem →
   server `_PacsPrimMap`), per-voxel prim lifecycle on `setVoxel`.
 - Validate gpm2 blocking; apply the D8 gate outcome.
+
+Deferral blockers (recorded 2026-12-19, decision: defer, commit client
+work):
+
+- `CPlantSheet` is client-only code (`ryzom/client/src/client_sheets/`);
+  the server cannot map an Object voxel's sheet id → shape stem without
+  pulling client code in or duplicating sheet parsing.
+- The server deployment (`pipeline/shard_dev`) carries no
+  `plants.packed_sheets` and no `.pacs_prim` files /
+  `landscape_col_prim_pacs_list.txt` (the dyn container's `initPacsPrim`
+  is an empty stub, consistent with that).
+- The client prim placement math (environment definitions, deterministic
+  scale/yaw hashes, iso ground rooting) would need full replication
+  server-side for placement parity.
+- The D8 gate outcome (finding §6.15 in `docs/VoxelTerrainCollision.md`)
+  means server blocking additionally needs the `setObstacle(true)`
+  entity-prim adjustment in shared gpm2 code, which requires runtime
+  validation of entity-vs-entity side effects.
+
+Resume when a mapping source is decided (e.g. a committed data-driven
+sheet-id → prim-stem table) and the shard runtime is available.
 
 ### P5 — Documentation and cleanup
 
@@ -394,3 +425,46 @@ Source survey and asset audit completed (findings §0); decisions D1-D9
 recorded; phases P0-P5 defined. No code edits yet — plan doc only, per the
 integration workflow. Next: P0 spike when implementation starts (new branch
 off `dev/dyn`).
+
+### 2026-12-19 — Client implementation (P1-P3 code) + D8 gate settled; P4 deferred
+
+Branch `docs/flora-pacs-collision-plan` (base `65a68a81a` on `dev/dyn`).
+
+- **D1** (`map.h`): `isBlockingVoxel` excludes `Object`;
+  `getBlockingFieldDensity` returns 0 for `Object`. Tests updated and
+  extended: `ObjectStemDoesNotBlockMovementOrGround`,
+  `ObjectCurtainDoesNotHideTheSolidWallBehind` (map_collision suite,
+  20 tests). Knowledge in `docs/VoxelTerrainCollision.md` §2/§4/§6.14/§8.
+- **D4** (`pacs_client.cpp`, shared, strippable marker): dyn branch of
+  `initPACS` calls `PACS->setAsStatic(staticWI)` after creating the
+  `CDynMoveContainer`.
+- **D2/D3/D9** (dyn-owned): `CDynLandscapeIGManager::loadZoneIG` bypasses
+  `IGCallbacks->addIG` and creates/removes PACS prims itself (mirrored
+  `instanceGroupAdded` math incl. `+2.0f` z-ext); `CDynInstanceGroupUser`
+  registry (voxel pos ↔ instance index ↔ prim list, tombstone reuse),
+  targeted `addPlantInstanceAtVoxel`/`removePlantInstanceAtVoxel`, scene
+  attach/delete hardening (`_InstanceMap` insert, driver fallback, missing
+  root/parent guard); `CDynFloraShadowSelector::releaseShape`.
+- **D5/D6** (dyn-owned): `CDynLandscapeUser::voxelTouched` handles
+  Object transitions (targeted removal, single-voxel creation, same-slot
+  sheet-id change = remove+add); destructor/reset/unregister hardening.
+- **P3 hardening + tests**: `FloraPrimitiveBlockAddRemoveLifecycle` in the
+  PACS-linked move_collision suite (31 tests) pins the container lifecycle
+  (add → registered/obstacle → `removePrimitive` → unregistered, WI0
+  `setAsStatic(0)`); pre-existing `lakes.cfg` MicroLife expectation fixed
+  (`{11,3,2}` → `{11,2,3}`, was a dev/dyn failure).
+- **Validation**: `ryzom_client` Release builds/links clean; all 16
+  `ryzom_dynworld_*_test.exe` green (run directly from
+  `build\bin\Release`).
+- **D8 gate settled by code inspection**: gpm2 entity prim is NC +
+  `setObstacle(false)` ⇒ `collision` structurally false in
+  `evalPrimAgainstPrimCollision` ⇒ no server blocking on flora prims
+  (`docs/VoxelTerrainCollision.md` finding §6.15).
+- **P4 deferred** (blockers in §3 P4): no server-side plant sheets
+  (`CPlantSheet` is client-only), no `.pacs_prim`/plant assets in
+  `pipeline/shard_dev`, placement-math replication, and the D8 adjustment
+  needs runtime validation. Decision: defer P4, commit the client work.
+- **Not done (runtime)**: P0/P2/P4 manual validation against the local
+  shard + client sandbox (walk into tree cylinder, destroy/re-place,
+  sector streaming, server blocking). Plan markers in code comments stay
+  until runtime validation completes (P5).

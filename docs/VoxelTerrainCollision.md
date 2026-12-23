@@ -96,9 +96,9 @@ dyn IG prims are deliberately non-collisionable (`ig_callback.cpp:219`).
   finding §6.13). A hit is therefore also excused when its top stays within
   `g_WalkableGroundDelta` of the **blended ground sampled 0.1 m before the contact**
   along the move (the ground the body is stepping onto, i.e. at the hit's own base).
-  The ground field ignores
-  `Object` voxels, so a wall or an overhang stays solid well above its own ground and
-  still blocks. The hit comes back in
+  Both fields ignore
+  `Object` voxels since issue #27 (D1), so a plant's Object cells never wall-block —
+  its PACS primitive does the blocking instead (see finding §6.14). The hit comes back in
   GLOBAL voxel coords while the grounds/feet cell are sector-local: `hitTop` must
   translate the hit back into the sector frame first (finding §6.6). The whole sweep is
   **skipped for an invalid start** (a body on an unwalkable cell): it is embedded in the
@@ -124,11 +124,13 @@ dyn IG prims are deliberately non-collisionable (`ig_callback.cpp:219`).
   assert from `getVoxelAt`/`isValidPosition`, with `_DeltaPosition` NaN, seen live in a
   client session). This is only reachable since B2's real descs exist — the stub `doMove`
   never used the delta.
-- **Solid rule (B7)**: two fields. *Ground field* = `Voxel::getDensity()` exactly as the
+- **Solid rule (B7 + issue #27/D1)**: two fields. *Ground field* = `Voxel::getDensity()` exactly as the
   mesh extraction samples it (`Air`/`Object` carry 0, `Liquid` participates); *blocking
-  field* = the same plus the blanket `Object`-solid rule (`Object → MaxDensity`) and
-  `Liquid → 0` (wading; pass-through stops at the solid behind). A cell is solid when its
-  field density is `>= IsoThreshold` (`MaxDensity/2`). Sub-threshold samples (thin surface
+  field* = the same with `Liquid → 0` (wading; pass-through stops at the solid behind)
+  and **`Object → 0` since issue #27 (plan D1)**: Object voxels are flora identity
+  markers, not collision — a plant's blocking comes from its PACS primitive, not the
+  voxel cell. A cell is solid when its field density is `>= IsoThreshold`
+  (`MaxDensity/2`). Sub-threshold samples (thin surface
   bands, d33/d6 sheets) are air-like for both ground and walls — they are invisible in the
   mesh and no longer block.
 - `doMove` does not yet respect blocking (plan B3); today it still evaluates height at the
@@ -263,10 +265,12 @@ ledge/ceiling work.
   (matches the client's default `g_densityThreshold`; the B6 config layer will own it).
 - `getGroundFieldDensity(voxel)` — `Voxel::getDensity()` exactly as mesh extraction
   samples it (`Air`/`Object` → 0, `Liquid` participates).
-- `getBlockingFieldDensity(voxel)` — the ground field plus `Object → MaxDensity`
-  (blanket cell solid) and `Liquid → 0` (wading).
-- `isBlockingVoxel` — the legacy *type* rule (non-`Air`/non-`Liquid`), retained for
-  callers/tests that want the type semantics; the movement path uses the iso fields.
+- `getBlockingFieldDensity(voxel)` — the ground field with `Liquid → 0` (wading) and
+  `Object → 0` (issue #27/D1: flora collision comes from the plant's PACS primitive,
+  not the voxel cell).
+- `isBlockingVoxel` — the *type* rule: non-`Air`, non-`Liquid` **and non-`Object`**
+  since issue #27 (D1); retained for callers/tests that want the type semantics; the
+  movement path uses the iso fields.
 - `isBlockingPosition` — position form of the type rule.
 - `traceSegment` — DDA over the density samples of a segment in double-precision voxel
   space, run on the render's nearest-sample grid (`q = p + 0.5`, DDA cell `k` = sample
@@ -444,6 +448,36 @@ harmless for movement; left as-is (visible in
     the same day**: the previously one-way slope is climbed up and down normally now.
     Regression tests: `WalkableSteepSlopeIsClimbedAndDescended`,
     `SteeperThanWalkableRampIsStillRefused` (2 voxels/column = 63°, still refused).
+14. **Object voxels were blanket-solid cell blockers** (issue #27, plan D1, settled
+    2026-12-19): `isBlockingVoxel` treated any non-Air/non-Liquid type as blocking and
+    `getBlockingFieldDensity` mapped `Object → MaxDensity`, so every plant's Object
+    column was an invisible full-cell wall (the visual is the billboard/shape, not the
+    cell). Fix: both fields now map `Object → 0` — Object voxels are flora identity
+    markers whose collision comes from the plant's PACS primitive (client: dyn-owned
+    prim creation in `CDynInstanceGroupUser`; server parity: plan P4, pending — see
+    finding 15). Pinned by `ObjectStemDoesNotBlockMovementOrGround` and
+    `ObjectCurtainDoesNotHideTheSolidWallBehind` (map_collision suite).
+15. **gpm2 entity prims cannot be blocked by obstacle prims (NC obstacle gating)** —
+    issue #27 plan D8 gate, settled by code inspection 2026-12-19 (runtime validation
+    still pending, plan P4): `CWorldEntity::createPrimitive` builds the entity prim with
+    `addNonCollisionablePrimitive()` + `setObstacle(false)` + `NotATrigger`
+    (`world_entity.cpp`). In `CMoveContainer::evalPrimAgainstPrimCollision` the blocking
+    flag is `collision = contact && primitive->isObstacle() && otherPrimitive->isObstacle()`;
+    with the entity prim not an obstacle this is **structurally false**, and the NC path
+    returns false whenever `!collision` — so `evalNCPrimitiveCollision` never reports a
+    flora-prim contact and gpm2 player movement is **not blocked by flora prims**.
+    (`testMove=true` returns the raw contact and is unaffected; the gating only bites the
+    NC/evalCollision path.) **Stock-game context (same finding, confirmed 2026-12-19)**:
+    stock continents DO load IG flora/tree prim blocks server-side
+    (`CContinentContainer::loadPacsPrims`, `LoadPacsPrims` config default true), so the
+    prims exist in the container but are inert for player movement — stock flora
+    collision is client-side prediction only (the stock client registers the static WI
+    and its `testMove` sweeps return raw contact); the server blocks on **terrain only**
+    (via the global retriever in `evalOneTerrainCollision`). Minimal justified
+    adjustment if server blocking is required: `setObstacle(true)` on the entity prim in
+    `CWorldEntity::createPrimitive` (shared gpm2 file — mark strippable, validate the
+    entity-vs-entity side effects at runtime before keeping). Recorded here per plan D8;
+    do not assume blocking works.
 
 100%-static-rule reminders: pack collision constants where they evolve (plan B6); when
 changing ground semantics, re-run the full dynworld exe set green before considering the
@@ -451,8 +485,10 @@ change landed (list + runner pitfalls in `docs/TestEnvironmentNotes.md`).
 
 ## 7. Test layout
 
-- `ryzom_dynworld_map_collision_test` — 18 tests: rule matrix, air sweep, wall face +
-  `t`/normal, embedded start, liquid pass-through with solid behind, vertical-sweep
+- `ryzom_dynworld_map_collision_test` — 20 tests: rule matrix, air sweep, wall face +
+  `t`/normal, embedded start, liquid pass-through with solid behind, Object stem/curtain
+  pass-through with solid behind (issue #27/D1, findings §6.14),
+  vertical-sweep
   axis, flat-ground normal, step-edge 45° normal, bounded miss, water-top stop, plus the
   B7 iso helpers (`GroundHeightIsTheIsoCrossingNotTheCellTop` incl. threshold continuity,
   `GroundHeightReportsNoGroundOnAnEmptyColumn`, the lateral blend
@@ -461,7 +497,7 @@ change landed (list + runner pitfalls in `docs/TestEnvironmentNotes.md`).
   reproduction `GroundHeightAtALiveCliffCellFollowsTheMeshNotTheColumn`
   (`CLiveCliffCellMap`), `SubThresholdWallDoesNotBlockButSolidDoes` with the partial-wall
   `t` refinement, `BlockingTopHeightUsesTheIsoCrossing`).
-- `ryzom_dynworld_move_collision_test` — 23 tests: flat free, wall face contact
+- `ryzom_dynworld_move_collision_test` — 31 tests: flat free, wall face contact
   `t`/normal, body flush against a wall walking away free / moving in blocked, 1-voxel
   auto-step accepted, 1 m face blocked at tick distance, cliff foot
   blocked, a body left on a steep face free to move out in any direction, a body on a
@@ -479,7 +515,11 @@ change landed (list + runner pitfalls in `docs/TestEnvironmentNotes.md`).
   one-way-slope fix added `WalkableSteepSlopeIsClimbedAndDescended` and
   `SteeperThanWalkableRampIsStillRefused` (a `CSlopeMap` fixture with a
   `voxelsPerColumn` parameter: 1/voxel = 45° walkable, 2/voxels = 63° refused), both
-  directions climbing the same slope — 23/23. Note:
+  directions climbing the same slope — 23/23 at the time; the issue #27 PACS primitive
+  lifecycle test (`FloraPrimitiveBlockAddRemoveLifecycle`: programmatic `CPrimitiveBlock`
+  add → registered/obstacle-flagged → `removePrimitive` → unregistered, on a
+  `CDynMoveContainer` with WI0 `setAsStatic(0)` per plan D4) brings the suite to 31/31.
+  Note:
   `CCollisionSurfaceTemp` is ~384 KB, so a test holds **one** instance and reuses it
   (`testCylinderMove` clears `CollisionDescs`) — two in one frame overflow the default
   1 MB stack with `0xC00000FD` (`docs/TestEnvironmentNotes.md`).
@@ -537,7 +577,7 @@ change landed (list + runner pitfalls in `docs/TestEnvironmentNotes.md`).
 | ground z = surface-voxel base + `density/MaxDensity`, then **floor-quantized** (§3 invariant 2) | surface z = threshold crossing between voxel centers (per-triangle planar over the cell interior) | quantized snap loses the density fraction ⇒ the documented "visual penetration up to ~½ voxel on thin surface sheets" residual |
 | wall face = first non-`Air` cell face hit by the DDA | wall face = polygon on the interpolated level set, potentially well inside the cell (or nonexistent) | wall silhouette penetration (~radius) + thin-wall pass-through residuals |
 | `Liquid` non-blocking | liquid participates in the density field (its top is meshed) | wading z computed the same base+fraction way — small mismatch on water tops |
-| `Object` blanket-solid (plan §6 decision) | MC's density field ignores `Object` (density 0); its visual is the billboard, not the MC mesh | keep the blanket rule as an **explicit cell solidity added on top** of any iso-level field model |
+| `Object` blanket-solid (plan §6 decision, **superseded by issue #27/D1**) | MC's density field ignores `Object` (density 0); its visual is the billboard, not the MC mesh | blanket rule **removed**: Object cells are air-like in both fields; the plant blocks through its PACS primitive instead |
 
 ### 8.3 Option assessment (2026-11-08, feasibility note for plan §6)
 
@@ -551,7 +591,8 @@ same threshold field, no mesh):
 - Blocking: a body-height sample point is inside terrain when the interpolated
   density crosses the threshold; refine the hit position by one interpolation step
   (or bisection) along the segment between voxel centers.
-- `Object` voxels stay explicit cell solids (see §8.2 row 5).
+- `Object` voxels are air-like in both fields since issue #27 (D1) — the plant's PACS
+  primitive provides its collision (see §8.2 row 5 and finding §6.14).
 - Cost: a handful of extra voxel samples per move; everything stays inside
   `CDynGlobalRetriever`; deterministic once the constants are pinned in shared config
   (plan B6 config layer).

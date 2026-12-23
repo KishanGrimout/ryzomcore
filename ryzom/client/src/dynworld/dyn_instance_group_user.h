@@ -24,6 +24,8 @@
 
 #include "game_share/dynworld/map_sector.h"
 
+#include <map>
+#include <vector>
 
 namespace NLMISC
 {
@@ -31,11 +33,20 @@ namespace NLMISC
 	class CQuat;
 }
 
+namespace NLPACS
+{
+	class UMoveContainer;
+	class UMovePrimitive;
+}
+
 namespace NL3D
 {
 	class UScene;
 	class UInstanceGroup;
 	class CInstanceUser;
+	class CScene;
+	class CTransformShape;
+	class IDriver;
 }
 
 /**
@@ -143,11 +154,46 @@ private:
 	void		removeInstancesUser();
 
 public:
+	// DynWorld flora voxel <-> instance <-> PACS primitive registry. The
+	// parallel vectors are indexed like _InstanceGroup._InstancesInfos
+	// (instance index), never by instance name (shape filenames can repeat).
+	/// Instance index of the active flora voxel, or -1.
+	sint	getInstanceIndexAtVoxel(const TVoxelPos &voxelPos) const;
+	/// Scene transform of the active flora voxel, or nullptr if removed or
+	/// while the IG is not attached to its scene.
+	NL3D::CTransformShape	*getInstanceShapeAtVoxel(const TVoxelPos &voxelPos) const;
+
+	/// Create the visual instance (and PACS primitive when attached) for one
+	/// Object voxel, reusing a tombstoned slot at the same position.
+	bool	addPlantInstanceAtVoxel(const TVoxelPos &voxelPos, NLPACS::UMoveContainer *pacs);
+	/// Destroy the visual instance, remove its PACS primitives and forget the
+	/// voxel mapping. Keeps the instance index slot as a tombstone.
+	bool	removePlantInstanceAtVoxel(const TVoxelPos &voxelPos, NLPACS::UMoveContainer *pacs);
+
+	/// Create/remove the PACS primitives of all active instances.
+	void	createPrimsForAllInstances(NLPACS::UMoveContainer *pacs);
+	void	removeAllPrims(NLPACS::UMoveContainer *pacs);
+
 	// Debug purpose only.
 	NL3D::CInstanceGroup	&getInternalIG()
 	{
 		return _InstanceGroup;
 	}
+
+private:
+	void	createPrimsForInstance(uint index, NLPACS::UMoveContainer *pacs);
+	void	removePrimsForInstance(uint index, NLPACS::UMoveContainer *pacs);
+	bool	attachInstanceToScene(uint index);
+
+	// Scene attachment (set in addToScene, cleared in removeFromScene).
+	NL3D::CScene		*_Scene;
+	NL3D::IDriver		*_Driver;
+	uint				_SelectedTexture;
+
+	// Per-instance registry, parallel to _InstanceGroup._InstancesInfos.
+	std::vector<TVoxelPos>							_InstanceVoxels;
+	std::map<TVoxelPos, uint32>						_VoxelToInstance;
+	std::vector<std::vector<NLPACS::UMovePrimitive *> >	_InstancePrims;
 };
 
 #endif // CL_DYN_INSTANCE_GROUP_USER_H

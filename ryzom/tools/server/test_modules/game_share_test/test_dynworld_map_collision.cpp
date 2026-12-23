@@ -61,6 +61,16 @@ namespace {
 		return Voxel();
 	}
 
+	// helper: an Object voxel (flora identity marker: carries a sheet id, no
+	// density — Object <= LastNoDensity so getDensity() returns 0)
+	Voxel objectVoxel(uint32 sheetId)
+	{
+		Voxel voxel;
+		voxel.setType(Voxel::Object);
+		voxel.setSheetId(sheetId);
+		return voxel;
+	}
+
 	// fixture: a map volume with a fully materialized chunk: a ground slab
 	// and selectable vertical features
 	struct CTestMap
@@ -142,6 +152,40 @@ namespace {
 		}
 	};
 
+	// a plant stem: Object voxels sitting on the slab at column x = StemX
+	// (issue #27 / plan D1: the stem's collision comes from its PACS
+	// primitive, not from the voxel cells)
+	struct CObjectStemMap : public CTestMap
+	{
+		const sint32 StemX;
+
+		CObjectStemMap()
+			: StemX(32)
+		{
+			for (sint32 y = 0; y < ChunkSide; ++y)
+				for (sint32 z = GroundTopZ + 1; z <= 10; ++z)
+					map.setVoxelAt(TVoxelPos(StemX, y, z), objectVoxel(42));
+		}
+	};
+
+	// an Object curtain at voxel x = WallX with a Raw wall further east at
+	// voxel x = WallX + 8
+	struct CObjectCurtainMap : public CTestMap
+	{
+		const sint32 WallX;
+
+		CObjectCurtainMap()
+			: WallX(32)
+		{
+			for (sint32 y = 0; y < ChunkSide; ++y)
+				for (sint32 z = 0; z < ChunkSide; ++z)
+				{
+					map.setVoxelAt(TVoxelPos(WallX, y, z), objectVoxel(42));
+					map.setVoxelAt(TVoxelPos(WallX + 8, y, z), fullSolid());
+				}
+		}
+	};
+
 	// the live cliff cell decoded from the client cache (sector
 	// 9223363236301111958, finding §6.12): the 4 columns of cell (1,53) carry
 	// the exact density profiles that produce the crossings
@@ -187,7 +231,7 @@ namespace {
 
 TEST(DynworldMapCollisionTest, IsBlockingVoxelFollowsTheTypeRule)
 {
-	// Air and Liquid never block, everything else does (blanket Object rule)
+	// Air, Liquid and Object never block; Raw density drives the blocking field
 	EXPECT_FALSE(CMapBase::isBlockingVoxel(airVoxel()));
 	EXPECT_FALSE(CMapBase::isBlockingVoxel(fullLiquid()));
 	EXPECT_TRUE(CMapBase::isBlockingVoxel(fullSolid()));
@@ -195,7 +239,8 @@ TEST(DynworldMapCollisionTest, IsBlockingVoxelFollowsTheTypeRule)
 	Voxel objectVoxel;
 	objectVoxel.setType(Voxel::Object);
 	objectVoxel.setSheetId(42);
-	EXPECT_TRUE(CMapBase::isBlockingVoxel(objectVoxel));
+	EXPECT_FALSE(CMapBase::isBlockingVoxel(objectVoxel));
+	EXPECT_FLOAT_EQ(CMapBase::getBlockingFieldDensity(objectVoxel), 0.f);
 }
 
 TEST(DynworldMapCollisionTest, IsBlockingPositionRespectsTheRuleInVolume)
@@ -305,6 +350,76 @@ TEST(DynworldMapCollisionTest, LiquidNeverBlocksButSolidsBehindStillDo)
 		// floor cell boundary)
 		EXPECT_NEAR(((float(testMap.WallX + 8) - 0.5f) / InvVoxelWorld - 2.f) / 23.f, hit.m_t, 1e-5f);
 	}
+}
+
+TEST(DynworldMapCollisionTest, ObjectStemDoesNotBlockMovementOrGround)
+{
+	// plan D1 (issue #27): Object voxels are flora identity markers, not
+	// collision — the plant's blocking comes from its PACS primitive
+	CObjectStemMap testMap;
+
+	// inside the stem voxels: not a blocking position
+	EXPECT_FALSE(testMap.map.isBlockingPosition(
+		TLoadingSector::InvalidId,
+		CTestMap::world(float(testMap.StemX) / InvVoxelWorld, 2.f, 2.f)));
+
+	// a segment swept through the stem passes (Object carries no density in
+	// the blocking field, so no iso crossing is ever detected)
+	CMapBase::TSegmentHit hit;
+	EXPECT_FALSE(testMap.map.traceSegment(
+		TLoadingSector::InvalidId,
+		CTestMap::world(2.f, 2.f, 2.f),
+		CTestMap::world(18.f, 2.f, 2.f),
+		hit));
+	EXPECT_FALSE(hit.m_hit);
+
+	// the ground field is density-based and Object carries no density: the
+	// ground under the stem is still the slab top (2.5 voxels = 1.25 m)
+	float height = -1.f;
+	ASSERT_TRUE(testMap.map.getGroundHeight(
+		TLoadingSector::InvalidId,
+		CTestMap::world(float(testMap.StemX) / InvVoxelWorld, 2.f, 20.f),
+		height));
+	EXPECT_NEAR(2.5f * VoxelWorld, height, 0.001f);
+
+	// the blocking mass on top of the slab is unchanged by the stem voxels
+	float topVoxelZ = -1.f;
+	ASSERT_TRUE(testMap.map.getBlockingTopHeight(testMap.StemX, 4, 10, topVoxelZ));
+	EXPECT_NEAR(2.5f, topVoxelZ, 0.001f);
+}
+
+TEST(DynworldMapCollisionTest, ObjectCurtainDoesNotHideTheSolidWallBehind)
+{
+	CObjectCurtainMap testMap;
+
+	{ // straight through the Object curtain: nothing blocks
+		CMapBase::TSegmentHit hit;
+		EXPECT_FALSE(testMap.map.traceSegment(
+			TLoadingSector::InvalidId,
+			CTestMap::world(2.f, 2.f, 2.f),
+			CTestMap::world(18.f, 2.f, 2.f),
+			hit));
+		EXPECT_FALSE(hit.m_hit);
+	}
+
+	{ // deeper movement reaches the Raw wall behind the Object curtain
+		CMapBase::TSegmentHit hit;
+		ASSERT_TRUE(testMap.map.traceSegment(
+			TLoadingSector::InvalidId,
+			CTestMap::world(2.f, 2.f, 2.f),
+			CTestMap::world(25.f, 2.f, 2.f),
+			hit));
+
+		EXPECT_EQ(testMap.WallX + 8, hit.m_voxelPos.x);
+		EXPECT_FLOAT_EQ(-1.f, hit.m_faceNormal.x);
+		EXPECT_FLOAT_EQ(0.f, hit.m_faceNormal.y);
+		EXPECT_FLOAT_EQ(0.f, hit.m_faceNormal.z);
+	}
+
+	// standing inside the Object curtain is not a blocking position
+	EXPECT_FALSE(testMap.map.isBlockingPosition(
+		TLoadingSector::InvalidId,
+		CTestMap::world(float(testMap.WallX) / InvVoxelWorld, 2.f, 2.f)));
 }
 
 TEST(DynworldMapCollisionTest, TraceSegmentHandlesTheVerticalAxis)
