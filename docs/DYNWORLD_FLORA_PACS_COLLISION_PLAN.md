@@ -414,8 +414,12 @@ sheet-id → prim-stem table) and the shard runtime is available.
 - **33 `pr_*` prims not in `PreDataPath`**: asset availability risk for some
   species (record in `docs/DynFlora.md`).
 - **Entity mask interplay**: plant prims are `COLLISION_MASK 0` /
-  `OCCLUSION_MASK 1`; client entity sweeps must actually collide — verified
-  in P0.
+  `OCCLUSION_MASK 1`; **confirmed live 2026-12-23** — with entity prims at
+  `CollisionMask = MaskColNone` outside combat the PACS mask gate rejects
+  every flora-vs-entity pair, so plants did not block. Fixed dyn-side by OR-ing
+  the character collision bits into the flora prims' `CollisionMask`
+  (`CDynInstanceGroupUser::createPrimsForInstance`; knowledge in
+  `docs/DynFlora.md` §11). Server parity (P4) needs the same OR.
 
 ## 7. Progress log
 
@@ -468,3 +472,17 @@ Branch `docs/flora-pacs-collision-plan` (base `65a68a81a` on `dev/dyn`).
   shard + client sandbox (walk into tree cylinder, destroy/re-place,
   sector streaming, server blocking). Plan markers in code comments stay
   until runtime validation completes (P5).
+
+### 2026-12-23 — Runtime fix: entity mask interplay (client walk-through)
+
+Live test: the player walked through plants — with D1's Object rule removal
+and the PACS prims inert. Root cause (code inspection, the plan's
+"Entity mask interplay" risk now confirmed): the shipped `.pacs_prim` blocks
+carry `COLLISION_MASK 0` / `OCCLUSION_MASK 1` while player/NPC entity prims
+keep `CollisionMask = MaskColNone` outside combat, so the PACS mask gate
+(`CPrimitiveWorldImage::evalCollision`) rejects every flora-vs-entity prim
+pair in both directions. Fix (dyn-owned,
+`CDynInstanceGroupUser::createPrimsForInstance`): OR
+`MaskColPlayer | MaskColNpc | MaskColDoor` into each created flora prim's
+`CollisionMask`. Client rebuilds clean; knowledge in `docs/DynFlora.md` §11.
+Server parity (P4) needs the same OR when it resumes.

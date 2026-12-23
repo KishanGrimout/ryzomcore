@@ -523,6 +523,19 @@ primitive block** (`.pacs_prim`, usually a single `_2DOrientedCylinder`,
   size warning vs `RYZOM_PACS_PRIMITIVE_SIZE_MAX`. The dyn `initPACS` branch
   marks WI0 static (`pacs_client.cpp`, shared file, strippable marker, plan
   D4) so the prims participate in entity sweeps.
+- **Entity mask interplay (found 2026-12-23, fixed dyn-side)**: the shipped
+  `.pacs_prim` blocks carry `COLLISION_MASK 0` / `OCCLUSION_MASK 1`, while the
+  player/NPC entity prims keep `CollisionMask = MaskColNone` outside combat
+  (`player_cl.cpp` `initPrimitive`, `character_cl.cpp` state machine). The PACS
+  mask gate (`CPrimitiveWorldImage::evalCollision`,
+  `nel/src/pacs/primitive_world_image.cpp`) rejects a prim pair when **both**
+  mask directions are zero — here both are — so flora prims never block and,
+  with the Object rule removal (issue #27 D1), the player walks through
+  plants. Fix (dyn-owned, `CDynInstanceGroupUser::createPrimsForInstance`):
+  OR `MaskColPlayer | MaskColNpc | MaskColDoor` (the same set
+  `character_cl.cpp` uses for combat) into each created flora prim's
+  `CollisionMask`, so the entities' `OcclusionMask` intersects. Server parity
+  (plan P4, deferred) needs the same OR when it resumes.
 - **Registry** (plan D3): per instance group, parallel `_InstanceVoxels`
   (voxel pos per instance index), a voxel → (sector, index) map, and the
   per-instance prim list captured from `addedPrims`. No `UserData` identity,
