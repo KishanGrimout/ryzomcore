@@ -478,6 +478,19 @@ harmless for movement; left as-is (visible in
     `CWorldEntity::createPrimitive` (shared gpm2 file — mark strippable, validate the
     entity-vs-entity side effects at runtime before keeping). Recorded here per plan D8;
     do not assume blocking works.
+16. **Dyn move container grid was Null-anchored: prim-vs-prim collision inert**
+    (issue #27, found live 2026-12-23): the dyn `CDynGlobalRetriever` never adds
+    instances, so its bbox stays Null (-FLT_MAX) and the `CMoveContainer` cell
+    grid math computes indices through an int overflow — the cell loops never
+    run and **no primitive is ever inserted into a cell**, so prim-vs-prim
+    collision is inert in the dyn client (terrain collision is unaffected: it
+    uses the retriever path, not cells). Found via temporary DYN-PACS DBG
+    logging: flora prims created correctly, player prim moving through PACS,
+    grid logged as `xmin=-3.4e38`. Fix (dyn-owned,
+    `CDynMoveContainer::initDynGrid`): large fixed grid (±1000 km, 16×16
+    cells) + `_PrimitiveMaxSize = 100` (left X-walk bound needs ≥ 2× the
+    largest scaled flora radius). Verified live 2026-12-23: walking into
+    plants blocks on the trunk cylinder. Knowledge in `docs/DynFlora.md` §11.
 
 100%-static-rule reminders: pack collision constants where they evolve (plan B6); when
 changing ground semantics, re-run the full dynworld exe set green before considering the

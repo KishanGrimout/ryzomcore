@@ -777,16 +777,11 @@ void CDynInstanceGroupUser::createPrimsForInstance(uint index, NLPACS::UMoveCont
 	std::vector<NLPACS::UMovePrimitive *> addedPrims;
 	pacs->addCollisionnablePrimitiveBlock(pbIt->second, 0, 1, &addedPrims, angle, pos, !IsInDynWorldSession, scale);
 
-	// Entity mask interplay (issue #27, found 2026-12-23): the shipped
-	// .pacs_prim blocks carry COLLISION_MASK 0 / OCCLUSION_MASK 1, while the
-	// player/NPC entity prims keep CollisionMask = MaskColNone outside combat
-	// (player_cl.cpp initPrimitive, character_cl.cpp state machine). The PACS
-	// mask gate (CPrimitiveWorldImage::evalCollision) rejects a prim pair when
-	// BOTH directions are zero - here both are - so flora prims never block
-	// and, with D1's Object rule removal, the player walks through plants.
-	// OR the character collision bits (the same set character_cl.cpp uses for
-	// combat) into the flora prims' CollisionMask so the entities'
-	// OcclusionMask (MaskColPlayer/MaskColNpc) intersects.
+	// DYN-PACS (issue #27): the shipped .pacs_prim blocks carry
+	// COLLISION_MASK 0, so NPC entity prims (occlusion MaskColNpc, collision
+	// MaskColNone) never pair with flora prims. OR the character collision
+	// bits into the flora prims' CollisionMask so NPC sweeps pair with flora
+	// too (the player prim pairs through its own mask 0x7 either way).
 	const NLPACS::UMovePrimitive::TCollisionMask floraCollisionMask =
 		MaskColPlayer | MaskColNpc | MaskColDoor;
 	for (uint i = 0; i < addedPrims.size(); ++i)

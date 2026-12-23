@@ -3,10 +3,12 @@
 > **Status: active plan, authored 2026-12-19** (GitHub issue
 > [#27](https://github.com/KishanGrimout/ryzomcore/issues/27)).
 > Implementation on branch `docs/flora-pacs-collision-plan`: client side
-> (P1-P3 code, D1-D9) complete and unit-validated (full dynworld test set
-> green, client builds); **P4 server parity deferred 2026-12-19** (blockers
-> and D8 gate outcome in §7 progress log); runtime validation (P0/P2/P4
-> manual checks) still pending against the local shard + client sandbox.
+> (P1-P3 code, D1-D9) complete and **validated live 2026-12-23** (walking
+> into plants blocks on the trunk cylinder; root cause was the dyn move
+> container grid, `docs/VoxelTerrainCollision.md` §6.16); full dynworld test
+> set green, client + server build clean. **P4 server parity deferred**
+> (blockers and D8 gate outcome in §7 progress log); remaining runtime
+> checks (destroy/re-place, sector streaming) still pending.
 >
 > **Plan doc** (decisions, phases, acceptance criteria, progress). System
 > knowledge lives in the system docs this plan builds on and must not
@@ -414,15 +416,13 @@ sheet-id → prim-stem table) and the shard runtime is available.
 - **33 `pr_*` prims not in `PreDataPath`**: asset availability risk for some
   species (record in `docs/DynFlora.md`).
 - **Entity mask interplay**: plant prims are `COLLISION_MASK 0` /
-  `OCCLUSION_MASK 1`; **confirmed live 2026-12-23** — with entity prims at
-  `CollisionMask = MaskColNone` + `DoNothing` reaction outside combat, the
-  stock eval gate and the dynamic reaction both let the player walk through
-  flora prims. Fixed dyn-side in two places: the flora prims' `CollisionMask`
-  OR-ed with the character bits (`CDynInstanceGroupUser::createPrimsForInstance`)
-  and a `CDynMoveContainer::evalCollision` override that temporarily activates
-  zero-mask moving primitives (neutral mask bit + `Slide`) during dynamic-WI
-  evaluation. Knowledge in `docs/DynFlora.md` §11. Server parity (P4) needs
-  the same treatment when it resumes.
+  `OCCLUSION_MASK 1`. Investigated live 2026-12-23 as the walk-through
+  cause — **red herring for the player**: `CUserEntity` already creates the
+  player prim with `Slide` + `collisionMask = 0x7`. The real root cause was
+  the dyn container grid (Null bbox → inert cell lists,
+  `docs/VoxelTerrainCollision.md` §6.16, fixed and validated). The
+  flora-side `CollisionMask` OR is kept so NPC sweeps pair with flora too.
+  Server parity (P4) needs the same treatment when it resumes.
 
 ## 7. Progress log
 
@@ -504,3 +504,24 @@ non-collisionable prims (server entities) untouched; terrain collision
 unaffected (separate retriever reaction path). Client + server + all 16
 dynworld test suites build/run green. Knowledge in `docs/DynFlora.md` §11.
 Server parity (P4) needs the same treatment when it resumes.
+
+### 2026-12-23 — ROOT CAUSE CORRECTED: dyn container grid was Null-anchored — VALIDATED WORKING
+
+The mask fixes above were a red herring for the player: runtime logging
+showed `CUserEntity` already creates the player prim with `Slide` reaction
+and `collisionMask = 0x7` (`user_entity.cpp:320`), and the flora prims were
+created correctly — yet nothing blocked. The decisive log line: the
+container grid was anchored at `xmin=-3.4e38` (-FLT_MAX, the Null retriever
+bbox — the dyn retriever never adds instances). The stock cell-index math
+overflows to INT_MIN, the clamped loop bounds make the cell loops never
+run, and **no primitive is ever inserted into a cell** — prim-vs-prim
+collision was structurally inert in the dyn container.
+
+Fix (dyn-owned, `CDynMoveContainer::initDynGrid`, both ctors): large fixed
+grid (±1000 km, 16×16 cells) + `_PrimitiveMaxSize = 100` (left X-walk bound
+needs ≥ 2× the largest scaled flora radius). The X-sorted cell lists
+self-limit the scan, so large cells are correct and cheap. The
+`evalCollision` override and all DYN-PACS DBG logging were removed after
+validation. **Validated live 2026-12-23: walking into plants blocks on the
+trunk cylinder.** Knowledge in `docs/DynFlora.md` §11 and
+`docs/VoxelTerrainCollision.md` §6.16.

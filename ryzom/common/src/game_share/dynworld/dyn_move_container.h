@@ -18,11 +18,7 @@
 #define CL_DYN_MOVE_CONTAINER_H
 
 #include "nel/pacs/move_container.h"
-#include "nel/pacs/move_primitive.h"
-#include "nel/pacs/primitive_world_image.h"
 #include "dyn_global_retriever.h"
-
-#include <vector>
 
 /**
  * A container for movable objects -> for dyn world
@@ -43,9 +39,8 @@ public:
 		uint8 numWorldImage, uint maxIteration, uint otSize)
 		: NLPACS::CMoveContainer (xmin, ymin, xmax, ymax, widthCellCount, heightCellCount, primitiveMaxSize, numWorldImage, maxIteration, otSize)
 	{
-		// Cells size override
-		_CellWidth = 16.;
-		_CellHeight = 16.;
+		// DYN-PACS grid fix (issue #27): see initDynGrid().
+		initDynGrid();
 	}
 
 	/// Init the container with a global retriever
@@ -53,78 +48,36 @@ public:
 		uint8 numWorldImage, uint maxIteration, uint otSize)
 		: NLPACS::CMoveContainer(retriever, widthCellCount, heightCellCount, primitiveMaxSize, numWorldImage, maxIteration, otSize)
 	{
-		// Cells size override
-		_CellWidth = 16.;
-		_CellHeight = 16.;
+		// DYN-PACS grid fix (issue #27): see initDynGrid().
+		initDynGrid();
 	}
 
 	/// Destructor
 	virtual ~CDynMoveContainer () {}
 
-	// DYN-PACS (GitHub issue #27, docs/DYNWORLD_FLORA_PACS_COLLISION_PLAN.md):
-	// Stock CMoveContainer::evalAllCollisions skips all prim-vs-prim evaluation
-	// when the moving primitive's own CollisionMask is 0, and the dynamic
-	// collision reaction (CPrimitiveWorldImage::reaction) keeps the full speed
-	// for a DoNothing reaction type. Entity primitives keep CollisionMask =
-	// MaskColNone and a DoNothing reaction outside combat (player_cl.cpp /
-	// entity_cl.cpp initPrimitive; UsePACSForAll is off in the sandbox config),
-	// so dyn flora prims never block the player even with their masks fixed.
-	// For dynamic world images only, temporarily give the modified collisionable
-	// primitives a neutral non-zero mask bit (FloraEvalMaskBit) and Slide instead
-	// of DoNothing; the pair mask test then lets only the flora prims pair (their
-	// CollisionMask was OR-ed with the character bits in
-	// CDynInstanceGroupUser::createPrimsForInstance), so the player is stopped /
-	// slid by the plant cylinder. Properties are restored right after the base
-	// evaluation. Static world images are left untouched (flora prim
-	// add/remove keeps the stock skip behavior), and non-collisionable prims
-	// (server entities) are never adjusted.
-	void evalCollision (double deltaTime, uint8 worldImage) NL_OVERRIDE
+	// DYN-PACS (GitHub issue #27, docs/DYNWORLD_FLORA_PACS_COLLISION_PLAN.md,
+	// knowledge in docs/DynFlora.md 11): the dyn global retriever never adds
+	// instances, so its bbox stays Null (-FLT_MAX). The stock grid math then
+	// computes cell indices through an int overflow and the cell loops never
+	// run: no primitive is ever inserted into a cell and prim-vs-prim
+	// collision is inert (found live 2026-12-23: flora prims were created
+	// correctly and the player prim moved through PACS, but nothing ever
+	// blocked - the cell lists were empty). Give the container a large fixed
+	// grid covering the dyn world; the X-sorted cell lists self-limit the
+	// collision scan (_PrimitiveMaxSize), so large cells are correct and cheap.
+	void initDynGrid()
 	{
-		struct TSavedPrim
-		{
-			NLPACS::CMovePrimitive *Prim;
-			NLPACS::UMovePrimitive::TCollisionMask Mask;
-			NLPACS::UMovePrimitive::TReaction Reaction;
-		};
-		std::vector<TSavedPrim> saved;
-
-		const bool dynamicWI = _StaticWorldImage.find (worldImage) == _StaticWorldImage.end();
-		if (dynamicWI)
-		{
-			// Mirror evalAllCollisions' modified-list iteration.
-			for (NLPACS::CMovePrimitive *prim = _ChangedRoot[worldImage]; prim != nullptr; )
-			{
-				NLPACS::CPrimitiveWorldImage *wI = prim->isNonCollisionable()
-					? prim->getWorldImage (0) : prim->getWorldImage (worldImage);
-				if (prim->isCollisionable() && prim->getCollisionMask() == 0)
-				{
-					TSavedPrim s = { prim, prim->getCollisionMask(), prim->getReactionType() };
-					saved.push_back (s);
-					prim->setCollisionMask (FloraEvalMaskBit);
-					if (prim->getReactionType() == NLPACS::UMovePrimitive::DoNothing)
-						prim->setReactionType (NLPACS::UMovePrimitive::Slide);
-				}
-				prim = wI->getNextModified ();
-			}
-		}
-
-		NLPACS::CMoveContainer::evalCollision (deltaTime, worldImage);
-
-		for (size_t i = 0; i < saved.size(); ++i)
-		{
-			saved[i].Prim->setCollisionMask (saved[i].Mask);
-			saved[i].Prim->setReactionType (saved[i].Reaction);
-		}
+		_Xmin = -1000000.0;
+		_Ymin = -1000000.0;
+		_Xmax = 1000000.0;
+		_Ymax = 1000000.0;
+		_CellWidth = (_Xmax - _Xmin) / (double)_CellCountWidth;
+		_CellHeight = (_Ymax - _Ymin) / (double)_CellCountHeight;
+		// The left X-walk bound needs >= 2x the largest flora prim radius
+		// (scaled big flora reaches ~30 m); stock uses
+		// RYZOM_PACS_PRIMITIVE_SIZE_MAX (40) - 100 covers the dyn scale range.
+		_PrimitiveMaxSize = 100.0;
 	}
-
-	// DYN-PACS (issue #27): neutral non-zero collision mask bit used to open
-	// the stock evalAllCollisions gate for zero-mask moving primitives. It
-	// mirrors the client's MaskColDoor (pacs_client.h): no entity primitive
-	// uses this bit in its occlusion mask (entities use MaskColNone /
-	// MaskColPlayer / MaskColNpc), so no entity-vs-entity pair is created -
-	// only the flora prims pair, through the character bits OR-ed into their
-	// CollisionMask by CDynInstanceGroupUser::createPrimsForInstance.
-	enum EDynFloraEval { FloraEvalMaskBit = 0x4 };
 
 };
 

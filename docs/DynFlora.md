@@ -523,33 +523,27 @@ primitive block** (`.pacs_prim`, usually a single `_2DOrientedCylinder`,
   size warning vs `RYZOM_PACS_PRIMITIVE_SIZE_MAX`. The dyn `initPACS` branch
   marks WI0 static (`pacs_client.cpp`, shared file, strippable marker, plan
   D4) so the prims participate in entity sweeps.
-- **Entity mask interplay (found 2026-12-23, fixed dyn-side)**: flora prims
-  never blocked the player. Four gates had to be cleared, two of them in the
-  moving (entity) prim, not the flora prim:
-  1. `CMoveContainer::evalAllCollisions` skips **all** prim-vs-prim evaluation
-     when the *moving* prim's own `CollisionMask` is 0 — entity prims keep
-     `MaskColNone` outside combat (`player_cl.cpp`/`entity_cl.cpp`
-     `initPrimitive`; `UsePACSForAll` is off in the sandbox config, so the
-     `character_cl.cpp` combat mask is never applied).
-  2. The pair mask test (`CPrimitiveWorldImage::evalCollision`) rejects the
-     pair when both mask directions are zero — the shipped `.pacs_prim` blocks
-     carry `COLLISION_MASK 0` / `OCCLUSION_MASK 1` while entity occlusion
-     masks are `MaskColPlayer`/`MaskColNpc`.
-  3. The dynamic reaction requires the moving prim to be an obstacle —
-     entity prims are (`setObstacle(true)`).
-  4. The dynamic reaction (`CPrimitiveWorldImage::reaction`) keeps the full
-     speed for a `DoNothing` reaction type — entity prims are created with
-     `DoNothing`.
-  Fixes (both dyn-owned): `CDynInstanceGroupUser::createPrimsForInstance`
-  ORs `MaskColPlayer | MaskColNpc | MaskColDoor` into each created flora
-  prim's `CollisionMask` (clears gate 2); `CDynMoveContainer::evalCollision`
-  temporarily gives the modified collisionable primitives of a dynamic world
-  image a neutral non-zero mask bit (mirrors `MaskColDoor`: no entity
-  occlusion uses it, so no entity-vs-entity pair is created) and `Slide`
-  instead of `DoNothing`, restored right after the base evaluation (clears
-  gates 1 and 4). Static world images and non-collisionable prims (server
-  entities) are untouched. Terrain collision is unaffected (it uses the
-  separate retriever reaction path).
+- **Prim-vs-prim collision was inert: dyn move container grid (root cause,
+  found live 2026-12-23)**: the dyn global retriever never adds instances, so
+  its bbox stays Null (-FLT_MAX). The stock `CMoveContainer` grid math then
+  computes cell indices through an int overflow and the cell loops never run:
+  **no primitive is ever inserted into a cell**, so prim-vs-prim collision is
+  inert — flora prims were created correctly and the player prim moved through
+  PACS, but nothing ever blocked. Fix (dyn-owned,
+  `CDynMoveContainer::initDynGrid`): a large fixed grid (±1000 km, 16×16
+  cells) plus `_PrimitiveMaxSize = 100` so the left X-walk bound covers
+  scaled big flora (needs ≥ 2× the largest flora radius). The X-sorted cell
+  lists self-limit the scan, so large cells are correct and cheap. Verified
+  live: walking into plants now blocks on the trunk cylinder. Note: the
+  player prim (`CUserEntity`, `user_entity.cpp:320`) is created with
+  `Slide` reaction and `collisionMask = MaskColPlayer|MaskColNpc|MaskColDoor`
+  already, so no entity-side mask change was needed for the player.
+- **Flora prim masks (issue #27)**: the shipped `.pacs_prim` blocks carry
+  `COLLISION_MASK 0`, so NPC entity prims (occlusion `MaskColNpc`, collision
+  `MaskColNone`) never pair with flora prims. `createPrimsForInstance` ORs
+  `MaskColPlayer | MaskColNpc | MaskColDoor` into each created flora prim's
+  `CollisionMask` so NPC sweeps pair with flora too (the player prim pairs
+  through its own mask either way).
 - **Registry** (plan D3): per instance group, parallel `_InstanceVoxels`
   (voxel pos per instance index), a voxel → (sector, index) map, and the
   per-instance prim list captured from `addedPrims`. No `UserData` identity,
