@@ -415,11 +415,14 @@ sheet-id → prim-stem table) and the shard runtime is available.
   species (record in `docs/DynFlora.md`).
 - **Entity mask interplay**: plant prims are `COLLISION_MASK 0` /
   `OCCLUSION_MASK 1`; **confirmed live 2026-12-23** — with entity prims at
-  `CollisionMask = MaskColNone` outside combat the PACS mask gate rejects
-  every flora-vs-entity pair, so plants did not block. Fixed dyn-side by OR-ing
-  the character collision bits into the flora prims' `CollisionMask`
-  (`CDynInstanceGroupUser::createPrimsForInstance`; knowledge in
-  `docs/DynFlora.md` §11). Server parity (P4) needs the same OR.
+  `CollisionMask = MaskColNone` + `DoNothing` reaction outside combat, the
+  stock eval gate and the dynamic reaction both let the player walk through
+  flora prims. Fixed dyn-side in two places: the flora prims' `CollisionMask`
+  OR-ed with the character bits (`CDynInstanceGroupUser::createPrimsForInstance`)
+  and a `CDynMoveContainer::evalCollision` override that temporarily activates
+  zero-mask moving primitives (neutral mask bit + `Slide`) during dynamic-WI
+  evaluation. Knowledge in `docs/DynFlora.md` §11. Server parity (P4) needs
+  the same treatment when it resumes.
 
 ## 7. Progress log
 
@@ -477,12 +480,27 @@ Branch `docs/flora-pacs-collision-plan` (base `65a68a81a` on `dev/dyn`).
 
 Live test: the player walked through plants — with D1's Object rule removal
 and the PACS prims inert. Root cause (code inspection, the plan's
-"Entity mask interplay" risk now confirmed): the shipped `.pacs_prim` blocks
-carry `COLLISION_MASK 0` / `OCCLUSION_MASK 1` while player/NPC entity prims
-keep `CollisionMask = MaskColNone` outside combat, so the PACS mask gate
-(`CPrimitiveWorldImage::evalCollision`) rejects every flora-vs-entity prim
-pair in both directions. Fix (dyn-owned,
-`CDynInstanceGroupUser::createPrimsForInstance`): OR
+"Entity mask interplay" risk now confirmed): **four gates**, two of them on
+the moving entity prim, not the flora prim:
+
+1. `evalAllCollisions` skips all prim-vs-prim evaluation when the *moving*
+   prim's own `CollisionMask` is 0 (entity prims keep `MaskColNone` outside
+   combat; `UsePACSForAll` is off in the sandbox config).
+2. The pair mask test rejects the pair when both mask directions are zero
+   (shipped `.pacs_prim` blocks: `COLLISION_MASK 0` / `OCCLUSION_MASK 1`).
+3. The dynamic reaction requires the moving prim to be an obstacle (entity
+   prims are — not a gate).
+4. The dynamic reaction keeps full speed for a `DoNothing` reaction type
+   (entity prims are created `DoNothing`).
+
+Fixes (both dyn-owned): `CDynInstanceGroupUser::createPrimsForInstance` ORs
 `MaskColPlayer | MaskColNpc | MaskColDoor` into each created flora prim's
-`CollisionMask`. Client rebuilds clean; knowledge in `docs/DynFlora.md` §11.
-Server parity (P4) needs the same OR when it resumes.
+`CollisionMask` (gate 2); `CDynMoveContainer::evalCollision` (override,
+dyn-owned `dyn_move_container.h`) temporarily gives the modified
+collisionable primitives of a dynamic world image a neutral non-zero mask
+bit (mirrors `MaskColDoor`) and `Slide` instead of `DoNothing`, restored
+after the base evaluation (gates 1 and 4). Static world images and
+non-collisionable prims (server entities) untouched; terrain collision
+unaffected (separate retriever reaction path). Client + server + all 16
+dynworld test suites build/run green. Knowledge in `docs/DynFlora.md` §11.
+Server parity (P4) needs the same treatment when it resumes.
