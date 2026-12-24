@@ -5516,21 +5516,35 @@ NLMISC_COMMAND(dyn_fardist, "Set transition radius between LOD levels", "<index 
 	return true;
 }
 
-NLMISC_COMMAND(dyn_setvoxel, "Set the voxel under cursor", "<type> <density> [<radius>, <length X> <width Y> <height Z>]")
+NLMISC_COMMAND(dyn_setvoxel, "Set the voxel under cursor", "<type> [<material> <density> | <sheetId>] [<length X> <width Y> <height Z>]")
 {
 	if (args.size() < 1) return false;
 
 	Voxel voxel;
 	uint currArgIndex = 0;
+	bool isObject = false;
 	if (args[currArgIndex] == "Air")
 	{
 		voxel.setType(Voxel::Air);
 		currArgIndex++;
 	}
+	else if (args[currArgIndex] == "Object")
+	{
+		// DYN-PACS (issue #27, strippable test helper): place a plant Object
+		// voxel (sheet id) at the empty voxel under cursor - replaces the
+		// former dyn_placeplant command for destroy/re-place validation.
+		currArgIndex++;
+		if (args.size() <= currArgIndex) return false;
+		uint sheetId;
+		fromString(args[currArgIndex++], sheetId);
+		voxel.setType(Voxel::Object);
+		voxel.setSheetId(sheetId);
+		isObject = true;
+	}
 	else
 	{
-		if (args[currArgIndex] == "Raw") // "Raw" is optional
-			currArgIndex++;
+		if (args[currArgIndex] != "Raw") return false; // "Raw" is mandatory
+		currArgIndex++;
 
 		uint envId = 0;
 		const CEnvironmentDefinition* envDef = CMaterialLibrary::instance().getEnvironmentDef(args[currArgIndex].c_str());
@@ -5566,14 +5580,16 @@ NLMISC_COMMAND(dyn_setvoxel, "Set the voxel under cursor", "<type> <density> [<r
 	}
 
 	std::vector<TVoxelPos> voxelsToSet;
-	TVoxelPos voxelPos = CDynContinent::MAP->voxelUnderCursor();
-	TVoxelPos selectionDir = voxelPos - CDynContinent::MAP->emptyVoxelUnderCursor();
+	// Object voxels (plants) go in the empty (air) cell above the soil,
+	// like mapgen generateTrees; Air/Raw target the solid voxel under cursor.
+	TVoxelPos voxelPos = isObject ? CDynContinent::MAP->emptyVoxelUnderCursor() : CDynContinent::MAP->voxelUnderCursor();
+	TVoxelPos selectionDir = CDynContinent::MAP->voxelUnderCursor() - CDynContinent::MAP->emptyVoxelUnderCursor();
 	if (selectionDir.x == 0) selectionDir.x = 1;
 	if (selectionDir.y == 0) selectionDir.y = 1;
 	if (selectionDir.z == 0) selectionDir.z = 1;
 
-	// set a box
-	if (args.size() == currArgIndex + 3)
+	// set a box (Raw/Air only - a box of plant Object voxels makes no sense)
+	if (!isObject && args.size() == currArgIndex + 3)
 	{
 		uint x, y, z;
 		fromString(args[currArgIndex++], x);
@@ -5684,23 +5700,6 @@ NLMISC_COMMAND(dyn_addvoxel, "Set the voxel on the selected one", "<type> <densi
 		NetMngr.push(out);
 	}
 
-	return true;
-}
-
-// DYN-PACS (issue #27, strippable test helper for
-// docs/DYNWORLD_FLORA_PACS_COLLISION_PLAN.md): place a plant Object voxel
-// (sheet id) at the empty voxel under cursor - enables the destroy/re-place
-// validation (the Object cell goes in the air cell above the soil, like
-// mapgen).
-NLMISC_COMMAND(dyn_placeplant, "Place a plant Object voxel (sheet id) at the empty voxel under cursor", "<sheetId>")
-{
-	if (args.size() < 1) return false;
-	uint sheetId;
-	fromString(args[0], sheetId);
-	Voxel voxel;
-	voxel.setType(Voxel::Object);
-	voxel.setSheetId(sheetId);
-	CDynContinent::MAP->setVoxelAt(CDynContinent::MAP->emptyVoxelUnderCursor(), voxel);
 	return true;
 }
 
