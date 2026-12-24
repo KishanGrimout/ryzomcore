@@ -5530,9 +5530,6 @@ NLMISC_COMMAND(dyn_setvoxel, "Set the voxel under cursor", "<type> [<material> <
 	}
 	else if (args[currArgIndex] == "Object")
 	{
-		// DYN-PACS (issue #27, strippable test helper): place a plant Object
-		// voxel (sheet id) at the empty voxel under cursor - replaces the
-		// former dyn_placeplant command for destroy/re-place validation.
 		currArgIndex++;
 		if (args.size() <= currArgIndex) return false;
 		uint sheetId;
@@ -5580,7 +5577,7 @@ NLMISC_COMMAND(dyn_setvoxel, "Set the voxel under cursor", "<type> [<material> <
 	}
 
 	std::vector<TVoxelPos> voxelsToSet;
-	// Object voxels (plants) go in the empty (air) cell above the soil,
+	// Object voxels go in the empty (air) cell above the soil,
 	// like mapgen generateTrees; Air/Raw target the solid voxel under cursor.
 	TVoxelPos voxelPos = isObject ? CDynContinent::MAP->emptyVoxelUnderCursor() : CDynContinent::MAP->voxelUnderCursor();
 	TVoxelPos selectionDir = CDynContinent::MAP->voxelUnderCursor() - CDynContinent::MAP->emptyVoxelUnderCursor();
