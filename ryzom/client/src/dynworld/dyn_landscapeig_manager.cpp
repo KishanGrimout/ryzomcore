@@ -35,7 +35,7 @@
 #include "dynworld/dyn_micro_life_manager.h"
 
 #include "continent_manager.h"
-#include "ig_callback.h"
+#include "pacs_client.h"
 
 
 using namespace NLMISC;
@@ -314,7 +314,6 @@ void CDynLandscapeIGManager::initZoneIG(UInstanceGroup* ig, TGenericSectorId id,
 }
 
 // ***************************************************************************
-extern CIGCallback* IGCallbacks;
 UInstanceGroup *CDynLandscapeIGManager::loadZoneIG(TGenericSectorId id, uint selectedTexture)
 {
 	if (id == TLoadingSector::InvalidId)
@@ -335,10 +334,12 @@ UInstanceGroup *CDynLandscapeIGManager::loadZoneIG(TGenericSectorId id, uint sel
 			// add to the scene.
 			if (igElement->Ig != NULL)
 			{
-				if (IGCallbacks)
-					IGCallbacks->addIG(igElement->Ig);
-
-				igElement->Ig->addToScene(*_Scene);
+				// D2: dyn IGs bypass IGCallbacks->addIG; their PACS
+				// primitives are owned by the dyn IG registry instead.
+				igElement->Ig->addToScene(*_Scene, NULL, selectedTexture);
+				CDynInstanceGroupUser *dynIg = dynamic_cast<CDynInstanceGroupUser *>(igElement->Ig);
+				if (dynIg != NULL)
+					dynIg->createPrimsForAllInstances(PACS);
 				igElement->AddedToScene = true;
 				m_generatedSectors.insert(id);
 				_FloraShadow.invalidate();
@@ -397,6 +398,12 @@ void	CDynLandscapeIGManager::unloadZoneIG(TGenericSectorId id)
 		// if really added to the scene.
 		if( it->second.AddedToScene )
 		{
+			// Remove the flora PACS primitives first (before the scene shapes
+			// and before the IG is detached).
+			CDynInstanceGroupUser *dynIg = dynamic_cast<CDynInstanceGroupUser *>(it->second.Ig);
+			if (dynIg != NULL)
+				dynIg->removeAllPrims(PACS);
+
 			// Release selected flora casters while the IG transforms are
 			// still alive and in the scene.
 			_FloraShadow.releaseFromGroup(it->second.Ig);
@@ -515,11 +522,10 @@ void	CDynLandscapeIGManager::reloadAllIgs(uint selectedTexture)
 	{
 		TGenericSectorId id = bkupIgFileNameList[i];
 		UInstanceGroup	*ig = CDynInstanceGroupUser::createInstanceGroup(id); // TODO Create the instance group
-		// add it to the map.
-		_ZoneInstanceGroupMap[id]= CInstanceGroupElement(ig, id);
+		initZoneIG(ig, id, selectedTexture);
 
 		// If was addedToScene before, re-add to scene now.
-		if(bkupIgAddedToScene[i])
+		if(bkupIgAddedToScene[i] && ig != NULL)
 		{
 			loadZoneIG( id, selectedTexture );
 		}
@@ -553,6 +559,40 @@ void CDynLandscapeIGManager::getAllIG(std::vector<UInstanceGroup *> &dest) const
 	{
 		dest.push_back(it->second.Ig);
 	}
+}
+
+// ***************************************************************************
+void CDynLandscapeIGManager::addPlantAtVoxel(const TVoxelPos &voxelPos)
+{
+	TRegion oneVoxel(voxelPos.x, voxelPos.y, voxelPos.z, voxelPos.x, voxelPos.y, voxelPos.z);
+	TGenericSectorId sectorId = TIGSector::getRegionId(oneVoxel);
+	ItZoneInstanceGroupMap it = _ZoneInstanceGroupMap.find(sectorId);
+	if (it == _ZoneInstanceGroupMap.end() || it->second.Ig == NULL)
+		return;
+	CDynInstanceGroupUser *dynIg = dynamic_cast<CDynInstanceGroupUser *>(it->second.Ig);
+	if (dynIg == NULL)
+		return;
+	if (dynIg->addPlantInstanceAtVoxel(voxelPos, PACS) && it->second.AddedToScene)
+		_FloraShadow.invalidate();
+}
+
+// ***************************************************************************
+void CDynLandscapeIGManager::removePlantAtVoxel(const TVoxelPos &voxelPos)
+{
+	TRegion oneVoxel(voxelPos.x, voxelPos.y, voxelPos.z, voxelPos.x, voxelPos.y, voxelPos.z);
+	TGenericSectorId sectorId = TIGSector::getRegionId(oneVoxel);
+	ItZoneInstanceGroupMap it = _ZoneInstanceGroupMap.find(sectorId);
+	if (it == _ZoneInstanceGroupMap.end() || it->second.Ig == NULL)
+		return;
+	CDynInstanceGroupUser *dynIg = dynamic_cast<CDynInstanceGroupUser *>(it->second.Ig);
+	if (dynIg == NULL)
+		return;
+	// Release the shadow caster while the shape is still alive.
+	CTransformShape *shape = dynIg->getInstanceShapeAtVoxel(voxelPos);
+	if (shape != NULL)
+		_FloraShadow.releaseShape(shape);
+	if (dynIg->removePlantInstanceAtVoxel(voxelPos, PACS))
+		_FloraShadow.invalidate();
 }
 
 // ***************************************************************************

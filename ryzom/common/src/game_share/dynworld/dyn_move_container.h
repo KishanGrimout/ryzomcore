@@ -39,9 +39,8 @@ public:
 		uint8 numWorldImage, uint maxIteration, uint otSize)
 		: NLPACS::CMoveContainer (xmin, ymin, xmax, ymax, widthCellCount, heightCellCount, primitiveMaxSize, numWorldImage, maxIteration, otSize)
 	{
-		// Cells size override
-		_CellWidth = 16.;
-		_CellHeight = 16.;
+		// DYN-PACS grid fix (issue #27): see initDynGrid().
+		initDynGrid();
 	}
 
 	/// Init the container with a global retriever
@@ -49,13 +48,36 @@ public:
 		uint8 numWorldImage, uint maxIteration, uint otSize)
 		: NLPACS::CMoveContainer(retriever, widthCellCount, heightCellCount, primitiveMaxSize, numWorldImage, maxIteration, otSize)
 	{
-		// Cells size override
-		_CellWidth = 16.;
-		_CellHeight = 16.;
+		// DYN-PACS grid fix (issue #27): see initDynGrid().
+		initDynGrid();
 	}
 
 	/// Destructor
 	virtual ~CDynMoveContainer () {}
+
+	// DYN-PACS (GitHub issue #27, docs/DYNWORLD_FLORA_PACS_COLLISION_PLAN.md,
+	// knowledge in docs/DynFlora.md 11): the dyn global retriever never adds
+	// instances, so its bbox stays Null (-FLT_MAX). The stock grid math then
+	// computes cell indices through an int overflow and the cell loops never
+	// run: no primitive is ever inserted into a cell and prim-vs-prim
+	// collision is inert (found live 2026-12-23: flora prims were created
+	// correctly and the player prim moved through PACS, but nothing ever
+	// blocked - the cell lists were empty). Give the container a large fixed
+	// grid covering the dyn world; the X-sorted cell lists self-limit the
+	// collision scan (_PrimitiveMaxSize), so large cells are correct and cheap.
+	void initDynGrid()
+	{
+		_Xmin = -1000000.0;
+		_Ymin = -1000000.0;
+		_Xmax = 1000000.0;
+		_Ymax = 1000000.0;
+		_CellWidth = (_Xmax - _Xmin) / (double)_CellCountWidth;
+		_CellHeight = (_Ymax - _Ymin) / (double)_CellCountHeight;
+		// The left X-walk bound needs >= 2x the largest flora prim radius
+		// (scaled big flora reaches ~30 m); stock uses
+		// RYZOM_PACS_PRIMITIVE_SIZE_MAX (40) - 100 covers the dyn scale range.
+		_PrimitiveMaxSize = 100.0;
+	}
 
 };
 

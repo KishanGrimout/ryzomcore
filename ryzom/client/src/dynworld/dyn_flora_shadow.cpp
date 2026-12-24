@@ -421,6 +421,34 @@ void CDynFloraShadowSelector::releaseFromGroup(UInstanceGroup *group)
 }
 
 // ***************************************************************************
+void CDynFloraShadowSelector::releaseShape(CTransformShape *shape)
+{
+	if (shape == nullptr || _Active.empty())
+		return;
+
+	bool changed = false;
+	for (size_t i = 0; i < _Active.size();)
+	{
+		if (_Active[i].Shape == shape)
+		{
+			disableShape(_Active[i].Shape);
+			_Active.erase(_Active.begin() + i);
+			changed = true;
+		}
+		else
+		{
+			++i;
+		}
+	}
+
+	if (changed)
+	{
+		_ForceUpdate = true;
+		logActiveChange();
+	}
+}
+
+// ***************************************************************************
 void CDynFloraShadowSelector::releaseAll()
 {
 	if (_Active.empty())
