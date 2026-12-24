@@ -66,10 +66,11 @@ float g_camPosOffset = 16.f;
 // Microvegetation placement hook: compute the placement
 // geometry of an extracted mesh into regMesh->m_vegetPlacements. Only
 // LOD0/LOD1 meshes host vegetables; LOD2 (far 350 m box) never plants.
-// soilIds is the per-biome soft-soil table (see buildSoftSoilTable,
-// main-thread only — capture it there when calling from a worker command).
+// surfaceTable is the per-biome plantable-surface table (see
+// buildVegetSurfaceTable, main-thread only — capture it there when calling
+// from a worker command).
 static void vegetPlacementsFromMesh(TGenericSectorId sectorId, uint lod,
-	const uint8 (&soilIds)[VegetMaxBiomeCount], const TDecodedMesh& decodedMesh, CRegionMesh* regMesh)
+	const CVegetSurfaceTable& surfaceTable, const TDecodedMesh& decodedMesh, CRegionMesh* regMesh)
 {
 	if (regMesh == nullptr || lod >= CDynLandscapeUser::LODCOUNT)
 		return;
@@ -87,7 +88,7 @@ static void vegetPlacementsFromMesh(TGenericSectorId sectorId, uint lod,
 	NLMISC::CVector worldOrigin(float(sectorPosI.x) * sideSize, float(sectorPosI.y) * sideSize, float(sectorPosI.z) * sideSize);
 	const float scale = CSectorLod::getVoxelSize(lod) * pow(2.f, float(lod));
 
-	computeVegetPlacements(decodedMesh, soilIds, worldOrigin, scale, regMesh->m_vegetPlacements);
+	computeVegetPlacements(decodedMesh, surfaceTable, worldOrigin, scale, regMesh->m_vegetPlacements);
 }
 
 float getPriorityToPlayer(const CVectorI& sectorPosI)
@@ -137,9 +138,10 @@ public:
 		, m_outMesh(nullptr)
 		, m_prefetchDone(false)
 	{
-		// MAIN THREAD (ctor): capture the per-biome soft-soil table before the
-		// worker runs (CMaterialLibrary is main-thread-owned).
-		buildSoftSoilTable(m_soilIds);
+		// MAIN THREAD (ctor): capture the per-biome plantable-surface table
+		// (soil + mud + cliff materials) before the worker runs
+		// (CMaterialLibrary is main-thread-owned).
+		buildVegetSurfaceTable(m_surfaceTable);
 
 		TRegion regionToEmerge;
 		CSectorLod::getRegion(m_lod, m_sectorId, regionToEmerge);
@@ -202,9 +204,9 @@ private:
 		m_map->extractMesh(m_sectorId, *regMesh, controller, m_lod, m_lod, &decodedMesh);
 
 		// microvegetation placement: worker-side pure-data
-		// clustering of the plantable soft-soil surface, stored on the mesh
+		// clustering of the plantable surface, stored on the mesh
 		// result; committed by the landscape when the mesh becomes visible.
-		vegetPlacementsFromMesh(m_sectorId, m_lod, m_soilIds, decodedMesh, regMesh);
+		vegetPlacementsFromMesh(m_sectorId, m_lod, m_surfaceTable, decodedMesh, regMesh);
 
 		m_outMesh = regMesh;
 	}
@@ -237,7 +239,7 @@ private:
 
 	TSectorsList m_loadingSectors;
 	bool m_prefetchDone;
-	uint8 m_soilIds[VegetMaxBiomeCount];
+	CVegetSurfaceTable m_surfaceTable;
 };
 
 // ***************************************************************************
@@ -459,11 +461,11 @@ IRegionMesh* CDynLandscapeUser::generateMesh(TGenericSectorId sectorId, uint lod
 	TDecodedMesh decodedMesh;
 	m_map->extractMesh(sectorId, *regMesh, controller, lod, lod, &decodedMesh);
 
-	// microvegetation placement: main-thread path, the soil
+	// microvegetation placement: main-thread path, the surface
 	// table can be built directly here.
-	uint8 soilIds[VegetMaxBiomeCount];
-	buildSoftSoilTable(soilIds);
-	vegetPlacementsFromMesh(sectorId, lod, soilIds, decodedMesh, regMesh);
+	CVegetSurfaceTable surfaceTable;
+	buildVegetSurfaceTable(surfaceTable);
+	vegetPlacementsFromMesh(sectorId, lod, surfaceTable, decodedMesh, regMesh);
 
 	bindRegionMeshTexture(regMesh, sectorId, lod);
 

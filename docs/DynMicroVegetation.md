@@ -40,15 +40,35 @@ plants (`dyn_landscape_user.cpp:66-68`).
 
 ## Key rules and invariants
 
-### Soft-soil rule
+### Plantable-surface rule (soil + mud + cliff, water-state/falaise split)
 
 A facet is plantable **iff** all three corners are `Raw`, share one
-`(material, biome)`, and `soilIds[biome] == material`
-(`vegetation_placement.cpp:127`). The table is built by
-`buildSoftSoilTable` from each environment's `DefaultSoil`
-(`code\ryzom\common\data_leveldesign\dynworld\environments\*.cfg`):
-forest/jungle/prime_roots → `Humus`, desert/lakes → `SawDust`. Everything else
-(rock, sand-top, water tops, mixed-facet boundaries) stays bare.
+`(material, biome)`, and the material is plantable for the biome
+(`vegetation_placement.cpp`): the biome's default soil, its default mud, or
+a cliff-face material (`Wood`/`Bark`, the mapgen ground materials).
+`buildVegetSurfaceTable` fills the per-biome table from the material library
+(main thread only, captured by the mesh worker command); the legacy
+`buildSoftSoilTable` + soil-only `computeVegetPlacements` overload remains
+for tests and old callers. Everything else (rock, water tops, mixed-facet
+boundaries) stays bare.
+
+Each plantable facet is then classified into a surface group by
+**(steepness, water state)**:
+
+- steep (`|normal.z| < 0.7`, the renderer's ~45.6° side-texture threshold,
+  `region_mesh.cpp`) → `Falaise` category;
+- flat → `AboveWater` or `UnderWater` by the facet centroid against
+  `DynWater::planeWorldZ()` (0.25 m = half a voxel above sample 0, so a
+  facet at z=0 classifies as submerged);
+- flat cliff-material facets are **not** plantable when up-facing (a cliff
+  top is not a cliff face): only facets with `normal.z > 0.7` are excluded;
+  downward-facing flat ceilings (`normal.z < -0.7`, signed slope 180°) and
+  overhangs are admitted into the normal groups and governed by the signed
+  slope rules (`Veget`, below).
+
+Groups are keyed by (category, water state, biome, material) and clustered
+into 2 m cells as before; see "Water-state split and falaise whitelists"
+below for how the groups are planted.
 
 ### Vegetable data source per biome (environment-cfg banks)
 
@@ -92,6 +112,221 @@ vegetables,vegetable_sets}` (added to `PreDataPath` in
 (`m_vegetSideBanks`, keyed by biome id) and must outlive the vegetable
 blocks (entries store desc pointers into them); reload releases the blocks
 first.
+
+### Lakes SawDust data source and water-state mix (2026-12-20)
+
+At this revision (2026-12-20) microvegetation had **no water-state split**: the placement
+engine groups facets by `(biome, material)` only
+(`vegetation_placement.cpp`), `resolveVegetDescForGroup` returns one desc per
+`(biome, material)` group, and `CDynVegetableBlock::createIgForDistType`
+creates every species from each dist-type list with
+`CVegetable::AboveWater` / `CVegetableUV8()` unconditionally
+(`dyn_landscape.cpp`). Dry shore facets and submerged lakebed facets therefore
+share the same `.vegetset`, and submerged instances are also placed in the
+above-water ZSort layer.
+
+Concrete chain for the lakes (`lakes.cfg` -> `saw_dust.cfg` ->
+`lacustre.smallbank` -> `.vegetset` -> `.veget`):
+
+1. `code/ryzom/common/data_leveldesign/dynworld/environments/lakes.cfg`:
+   `DefaultSoil = "SawDust"`, `VegetBank = "lacustre.smallbank"`,
+   `VegetAtlas = "microveget_tryker.dds"`, `VegetAtlasQuarter = 2`.
+2. `.../materials/saw_dust.cfg`: `Env:Lakes` texture base names in order:
+   `y-sable-marin`, `y-plages` (raw `Type = "Raw"` soil material).
+3. `pipeline/install/lacustre_bank/lacustre.smallbank` (12 tilesets, 2324
+   tiles): name-prefix resolution against the bank's tile diffuse names.
+   - `y-sable-marin`: 10 tiles (index 1615-1624) match the prefix but **no
+     tileset references them** (`getTileXRef` leaves `tileSetId = -1`), so the
+     resolver's bounds check skips them.
+   - `y-plages`: 70 tiles (index 865-934, transitions/tile128/tile256) belong
+     to tileset 1, whose vegetable desc file is `Tryker_Plage.vegetset`. It is
+     the first owned tile with a non-empty desc, so **all lakes SawDust
+     surfaces resolve to `Tryker_Plage.vegetset`**.
+4. `pipeline/install/lacustre_vegetable_sets/tryker_plage.vegetset` (base and
+   `_sp`/`_su`/`_au`/`_wi` files all carry the identical shape list):
+   `TR_Egg`, `TR_Palm`, `TR_Crabeye`, `TR_Fantom`, `TR_Oursin`,
+   `TR_Alga_A`, `TR_Herb_B`, `TR_Alga_B`, `TR_Bivalve`, `TR_Seastar`,
+   `TR_Compostel`, `TR_Tortelloni`, `TR_Herb_A`, `TR_cucumber`,
+   `TR_rozo_A`, `TR_Rozo_B` (the serialized list contains duplicate shape
+   entries). This shore/beach set deliberately mixes land shapes (palm,
+   herbs, rozo, fantom) with clearly marine-named shapes (algae, bivalve,
+   seastar, cucumber, `TR_Oursin`, `TR_Compostel`, `TR_Tortelloni`,
+   `TR_Egg`, `TR_Crabeye`), which is why lakes visibly mix ground and
+   underwater vegetation both above and below the water plane.
+5. Shapes: `pipeline/install/lacustre_vegetables/TR_*.veget`; atlas:
+   `pipeline/install/lacustre_maps/microveget_tryker*.dds` (merged-atlas
+   quarter 2).
+
+The full lacustre family -> tileset desc map (bank order is not the order of
+this table; one tileset per texture family in this bank) is: `y-racines` ->
+`Tryker_Racines`, `y-plages` -> `Tryker_Plage`, `y-constructible` -> empty
+desc, `y-fondmarin2plages` / `y-fondsmarin` / `y-mousse_marine` ->
+`Tryker_FondMarin`, `y-marecages` -> `Tryker_Marais`, `y-parois-marines` /
+`y-iles-marine` -> `Tryker_ParoieMarine`, `y-bassesiles` ->
+`Tryker_VegetHaute`, `y-moussey` -> `Tryker_HerbeMousse`, `y-iles` ->
+`Tryker_Falaise`; `y-sable-marin` is unreferenced (no tileset). Of these,
+only `Tryker_Plage` is selected for lakes `SawDust` today. Shape content:
+`Tryker_Racines` = mushrooms/lichens/leaves, `Tryker_Marais` = swamp
+plants/branches/carnivore/tuba, `Tryker_FondMarin` and
+`Tryker_ParoieMarine` = marine-only, `Tryker_HerbeMousse` / `Tryker_Falaise`
+= moss/flowers/herbs, `Tryker_VegetHaute` = trees.
+
+Implemented since (2026-12-21): the per-category species whitelists described
+below — see "Water-state split and falaise whitelists (2026-12-21)".
+
+### Water-state split and falaise whitelists (implemented 2026-12-21)
+
+> Superseded by the unified per-shape `Veget` rules (2026-12-24, below) for
+> all shipped environments. The three whitelist vars remain only as a
+> deprecated compatibility fallback for cfgs that declare no `Veget` list
+> (strippable once no such cfg remains); their group/desc-resolution
+> classification stays in use as the desc-family split.
+
+The microvegetation commit now splits every surface group by water state and
+steepness and filters the planted species through per-environment cfg
+whitelists, all in repo-tracked `environments/*.cfg` (no stock NeL/data file
+is modified):
+
+- **Cfg schema** — each environment may declare `VegetAboveWater`,
+  `VegetUnderWater` and `VegetFalaise` shape lists. Presence of **any** of
+  the three vars enables whitelist mode for that environment: each category
+  only plants the listed shapes, and an absent or empty list plants nothing
+  for that category. With **no** var at all the legacy unfiltered behavior
+  applies. Matching is case-insensitive and tolerates the optional `.veget`
+  suffix (`CEnvironmentDefinition::allowsVegetSpecies`).
+- **Whitelist category is selected water-state first**: a submerged facet
+  (flat **or** steep) uses `VegetUnderWater`, a dry steep facet
+  `VegetFalaise`, a dry flat facet `VegetAboveWater`. A submerged cliff
+  therefore plants underwater species even though its desc resolved through
+  the falaise side-texture lists.
+- **Desc resolution mirrors the renderer**
+  (`CDynLandscape::resolveVegetDescForGroup(biome, material, category)`):
+  falaise (steep) facets scan the material's `m_texturesSides` first, flat
+  facets `m_textures` first, with `m_texturesTop` as last fallback — so the
+  vegetable desc comes from the same texture family the facet renders with.
+  The tile match is now case-insensitive with bindSet's next-char `'\0'`/`-`
+  guard, which fixes the Roots `pr-*` vs `PR-*` case mismatch (Wood/Bark
+  previously resolved no desc) and nested base names (`f-desert` vs
+  `f-desertalternatif`).
+- **Commit** (`CDynVegetableBlock`): entries carry the group's category,
+  water state and environment def. `createIgForDistType` filters each
+  dist-type species list through the whitelist and plants submerged groups
+  with `CVegetable::UnderWater` (above-water ZSort layer otherwise).
+  Groups whose desc offers no allowed species are skipped entirely (no sort
+  block, no commit budget); the `update()` band budget counts only bands
+  with at least one allowed species.
+- **Shipped lists** (list sizes above/underwater/falaise): forest 19/8/8,
+  jungle 19/8/8 (jungle bank: Humus→ForetSol/top + Terre/sides, Mud→Marais,
+  Wood→PlateauFalaise/top + FalaiseCrevasse/sides), desert 6/4/6 (SawDust→
+  Fyros_Desert, Mud→DesertOasis, Wood→Fyros_Falaise), lakes 6/17/6 (the
+  shared Tryker_Plage desc splits into land species above water and marine
+  species underwater, plus FondMarin/ParoieMarine underwater; dry Wood
+  cliffs resolve to the all-marine ParoieMarine desc so they stay bare),
+  prime_roots 14/18/13 (Humus→moussespongieuse/top + moussesol/sides,
+  Wood/Bark→souche; Mud has no Roots texture set so submerged flat facets
+  stay bare). All lists are the union of the species of the descs each
+  category can resolve for that biome — trim them in the cfg to taste.
+- **Tests**: `test_dynworld_environment_definition.cpp`
+  (`VegetSpeciesFiltersAreOptional`/`AreParsed`,
+  `ShippedEnvironmentCfgsHaveVegetSpeciesFilters` pins the list sizes and
+  the lakes land/marine split) and `test_dynworld_vegetation.cpp`
+  (water-state/falaise classification, mud/cliff admission, legacy
+  overload stays soil-only).
+
+### Unified per-shape placement rules (implemented 2026-12-24)
+
+The per-category whitelists are replaced by one quoted `Veget` rule list per
+environment cfg (`ryzom/common/data_leveldesign/dynworld/environments/*.cfg`,
+parsed by `CEnvironmentDefinition`, model `CVegetRule`). Every species is
+bound to an explicit signed slope range and an optional root-height range
+relative to the shared water plane; shapes absent from the list plant
+nothing when `Veget` is declared.
+
+- **Cfg grammar.** `"Shape[.veget] [slope=min..max] [slope_blend=deg]
+  [height=min..max] [density=f]"` - space-separated `key=value` attributes,
+  shape matching case-insensitive and suffix-optional (same normalizer as
+  the whitelist). List entries carrying attributes must be quoted (NeL list
+  typing, `docs/DynFlora.md` § 1). Defaults: `slope=0..90`,
+  `slope_blend=5`, `height` absent = unrestricted, `density=1`. Malformed
+  entries (unknown key, bad number/range, `slope` outside `0..180`,
+  `slope min > max`, `height min > max`, `density <= 0`) warn and skip only
+  that entry; duplicate shapes keep the first and warn; degenerate
+  `slope min == max` or `height min == max` are accepted with a
+  single-angle/single-height-slice warning. No cfg load is aborted.
+- **Slope (signed).** `slope = acos(clamp(normal.z, -1, 1)) * 180/pi`
+  degrees between the landing facet normal and `+Z`: `0` = flat upward,
+  `90` = vertical wall, `>90` = downward overhang/ceiling, `180` = flat
+  ceiling. The declared inclusive range `[min, max]` is the true support
+  (outside = weight `0`). `blend = min(slope_blend, (max - min) / 2)`:
+  weight ramps linearly inward from `0` at each declared edge to `1` at the
+  inner edges and is `1` in between; `slope_blend = 0` is a hard `0/1` gate.
+  Slope comparisons carry a `1e-4°` tolerance so boundary facets stay
+  inclusive despite trig/acos rounding (and single-angle slices remain
+  reachable). Rules with `max <= 90` never plant overhangs.
+- **Height (uniform water-relative gate).** `h = instancePos.z -
+  DynWater::planeWorldZ()` in metres: negative underwater, `0` at the water
+  surface, positive above. When `height=min..max` is present the weight is
+  `1` inside the inclusive range and `0` outside (uniform density, no
+  peak/falloff curve); absent means no height restriction. A species whose
+  range crosses `0` plants on both sides, with the water state still coming
+  from the surface group's `UnderWater` flag (`CVegetable::UnderWater` vs
+  `AboveWater`).
+- **Density multiplier.** `density=f` scales a local copy of the desc
+  `CVegetable` (`Density.Abs`, `Density.Rand`, and positive `MaxDensity` by
+  `f`); the shared desc is never mutated. It is linear in generated count
+  (the manager global density still applies afterwards).
+- **Commit-time per-instance evaluation.** `CDynVegetableBlock::init`
+  resolves the per-band desc list and skips buckets whose additive
+  `ZMin/ZMax` and signed `SlopeMinDegrees/SlopeMaxDegrees` bounds cannot
+  overlap any rule (`vegetRuleOverlapsRanges`). `createIgForDistType`
+  resolves each band's species through `findVegetRule` (desc must also
+  offer the shape), copies the `CVegetable`, applies `density=`, neutralizes
+  the stock `CVegetable` angle-density modulation by calling
+  `generateGroup` with a synthetic normal whose `z` is the species'
+  `(getCosAngleMin() + getCosAngleMax()) / 2` (so `angleFact == 1` and the
+  cfg slope rule is the sole slope control), then for each generated UV
+  resolves the exact landing position/facet normal with
+  `vegetBucketResolvePosition`, computes
+  `weight = evaluateVegetRuleWeight(rule, normal, pos.z - waterZ)`, and
+  accepts fractional weights by comparing against a deterministic hash in
+  `[0,1)` mixing the normalized shape name, bucket center, candidate index
+  and UV. No RNG/manager state is consumed. Accepted positions/normals are
+  cached; `reserveIgAddInstances` reserves exactly the accepted counts and
+  empty results create no IG or consume commit budget. This preserves the
+  existing group/bucket layout, texture-family/water split and sector-cache
+  data format (no chunk-cache version bump).
+- **Overhang/ceiling support.** `computeVegetPlacements` keeps the
+  `fabsf(normal.z) < 0.7` desc texture-family split and water-state group
+  split, but records signed slope bounds per bucket and admits
+  cliff-material facets unless they are up-facing flat tops
+  (`isCliff && normal.z > 0.7`). Downward ceilings and overhangs can
+  therefore be planted by rules covering `>90°`; instance basis is built
+  from the resolved landing facet normal (local `+Z` points down for a
+  ceiling). Flat ceiling facets still resolve descs through the top/non-side
+  family (unchanged classification); visual orientation/lighting of ceiling
+  instances needs in-engine check with a `slope=90..180` probe rule.
+- **Legacy fallback.** If an environment cfg declares no `Veget` var at all
+  (and no whitelist vars), the unfiltered legacy behavior remains; if it
+  declares only the old `VegetAboveWater`/`VegetUnderWater`/`VegetFalaise`
+  lists, the legacy category whitelist path stays active unchanged. If
+  both `Veget` and whitelist vars are present, `Veget` wins and a warning
+  notes the ignored lists.
+- **Shipped cfg migration.** All five shipped cfgs (`forest`, `jungle`,
+  `desert`, `lakes`, `prime_roots`) now declare `Veget` and no legacy
+  `Veget*` lists. Initial rules mirror the former category membership:
+  above-water-only species `slope=0..45 height=0..1000` (or `0..90
+  height=0..1000` where the old dry support included steep facets);
+  falaise-only `slope=45..90 height=0..1000`; underwater-only `slope=0..90
+  height=-1000..0`; species present in all / mixed underwater+falaise
+  categories `slope=0..90` without height (a single rectangle cannot
+  express every legacy union exactly; tune per biome as needed). Lakes tall
+  algae (`TR_Alga_A..D`) use the shallow band `slope=0..30 height=-3..-0.5`.
+  Values are starting points for visual tuning, not immutable legacy pins.
+- **Debug.** `dyn_vegetdump` now logs the effective placement rules per
+  biome before the material/desc resolution dump: `unified Veget rules=N`
+  plus one line per rule (`shape`, `slope`, `slope_blend`, `height` or
+  `any`, `density`), or `LEGACY whitelist mode` with the filter counts.
+
 ### Merged microveget atlas (one stage-1 texture for all biomes)
 
 Vegetable shapes carry Tex0 UVs of **their ecosystem's atlas** (each
@@ -240,6 +475,17 @@ a "late-create fade" shift was tried and disabled — tombstone comment in
   refresh uses the stock public `CVegetableSortBlock::updateSortBlock`
   (same idiom as `CDynVegetableBlock`).
 
+## Species previews
+
+Offline-rendered contact sheets of the microvegetation shapes referenced by the
+environment cfgs (grouped by the former `VegetAboveWater` / `VegetUnderWater` /
+`VegetFalaise` category lists; now migrated to `Veget` rules) plus the shipped
+shapes not listed in any list:
+`docs/microveget_previews/index.html` (see `forest.png`, `jungle.png`,
+`desert.png`, `lakes.png`, `prime_roots.png`, `unlisted.png`). Rendered from
+the `.veget` shape meshes with each biome's ecosystem atlas; not in-engine
+screenshots.
+
 ## Live config
 
 `ClientCfg.MicroVeget` / `MicroVegetDensity` work unchanged for the dyn
@@ -253,7 +499,7 @@ landscape: the stock toggle path (`main_loop_utilities.cpp:167-196`,
 |---|---|
 | `dyn_veget [0|1]` | Toggle microvegetation. Disable releases all blocks (frees VB space) via `CDynLandscape::setVegetableActive`; re-enable recreates via the structural sync. No arg = flip. |
 | `dyn_vegetdensity <pct>` | Set density % (forwards to `setVegetableDensity`); no arg prints current. |
-| `dyn_vegetdump` | Per-block inventory (`block lod=… sector=(…) center=… entries=… igs=…`) + global state. The material/env binding dump reports the final desc resolution: main-bank tile + tileset, "side-bank vegetDesc OK", or "no vegetDesc" per (material, env). |
+| `dyn_vegetdump` | Per-block inventory (`block lod=… sector=(…) center=… entries=… igs=…`) + global state. Also logs the effective per-biome placement rules (unified `Veget` rules or legacy whitelist mode/counts), then the material/env desc binding (main-bank tile + tileset, "side-bank vegetDesc OK", or "no vegetDesc"). |
 | `dyn_vegettest` | Synthetic ~30-instance patch at the player feet (probe path, kept). |
 | `dyn_renderveget` | Render toggle for the whole vegetable pass. |
 | `dyn_vegetseason <0-3|255>` | Force the merged atlas season variant (0=Sp 1=Su 2=Au 3=Wi, 255=base). Only swaps the veget atlas; tile colors etc. still follow the session season. |
@@ -460,3 +706,62 @@ only when the ZSort pass guard allows it (`!AlphaBlend && DoubleSided &&
 alpha test, so cutout edges are preserved and only the distance fade is
 gained. Rejected alternative: patching the flag in the deployment-local
 lacustre `.veget` files — stock data stays untouched.
+
+### 2026-12-21 - water-state split + falaise whitelists (issue follow-up)
+
+Per-category species whitelists (`VegetAboveWater`/`VegetUnderWater`/
+`VegetFalaise`) implemented in the environment cfgs, the placement
+classification (soil + mud + cliff materials, water-state/falaise groups) and
+the commit phase (species filtering + `CVegetable::UnderWater` for submerged
+groups); desc resolution now scans side/top texture lists case-insensitively
+with the bindSet prefix guard (Roots `pr-*`/`PR-*` fix). Design and list
+sources: § "Water-state split and falaise whitelists" above. Validation:
+all 14 dynworld ctest suites green (Release, `redist\nel_tools_win_x64` on
+PATH); client `ryzom_client` builds clean. Also fixed two pre-existing test
+rot issues in `test_dynworld_environment_definition.cpp`: the stale lakes
+MicroLife surface/bed pins (cfg moved `la_serpent_sub` to bed in 9bf9be96e)
+and the shipped-cfg dir probing under ctest (added the ctest working
+directory candidate).
+
+### 2026-12-24 - unified `Veget` slope/height rules
+
+Implemented the unified cfg-driven microvegetation rule system (design
+decisions in `docs/DYNWORLD_MICROVEG_RULES_PLAN.md`, consolidated in the
+section above). Summary of changes:
+
+- Common (`environment_definition.{h,cpp}`): `CVegetRule` model, `Veget`
+  parser (quoted key=value entries, defaults, malformed-entry skip with
+  warning, duplicate first-wins, degenerate min==max warning), pure helpers
+  `vegetNormalSlopeDegrees`, `vegetRuleSlopeSupport`,
+  `evaluateVegetRuleWeight` (inward slope feather + uniform inclusive height
+  gate) and `vegetRuleOverlapsRanges`. Legacy whitelist getters/helpers kept
+  untouched for the compatibility fallback.
+- Placement (`vegetation_placement.{h,cpp}`): additive bucket
+  `ZMin/ZMax/SlopeMinDegrees/SlopeMaxDegrees` bounds; signed facet slope via
+  `vegetNormalSlopeDegrees`; cliff-material admission now excludes only
+  up-facing flat tops (`isCliff && normal.z > 0.7`), admitting downward
+  ceilings/overhangs.
+- Client commit (`dyn_landscape.{h,cpp}`): unified-mode rule lookup,
+  per-band/bucket overlap feasibility, local `CVegetable` copy for
+  `density=` + synthetic angle-middle normal neutralization, per-candidate
+  resolve/weight/deterministic-hash filter, accepted-position cache, exact
+  reserve count and no empty IG creation; `dyn_vegetdump` logs effective
+  per-biome rules. No NeL or other shared edits; chunk-cache format
+  untouched.
+- Cfgs: migrated all five shipped environments (`forest`, `jungle`, `desert`,
+  `lakes`, `prime_roots`) to `Veget` rules (lakes tall algae band
+  `slope=0..30 height=-3..-0.5`, other underwater/mixed bands as above).
+- Tests: extended `test_dynworld_environment_definition.cpp` (shipped cfg
+  pins, parse/malformed/duplicate/degenerate cases, slope/height/feather
+  weights, uniform height lattice, empty `Veget` plants nothing) and
+  `test_dynworld_vegetation.cpp` (signed slope bucket bounds, downward
+  ceiling admission above/below water, cliff-material ceiling admitted,
+  flat cliff top still excluded).
+
+Validation (2026-12-24, Release): `ryzom_dynworld_environment_definition_test`
+17/17 and `ryzom_dynworld_vegetation_test` 23/23 pass; all 16
+`ryzom_dynworld_*_test.exe` suites green via direct-exe convention with
+`D:\Programmation\ryzomcore\pipeline\client_dev\local` on PATH;
+`ryzom_client_dev_r.exe` builds clean. In-engine visual validation (per-biome
+tuning, overhang/ceiling orientation/lighting with a `slope=90..180` probe,
+height-band appearance) still pending.

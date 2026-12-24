@@ -23,6 +23,7 @@
 #include "nel/3d/vegetable_def.h"
 
 #include "game_share/dynworld/map_sector.h"
+#include "game_share/dynworld/environment_definition.h"
 
 #include <map>
 #include <set>
@@ -82,6 +83,14 @@ public:
 		const NL3D::CTileVegetableDesc* TileVegetDesc = nullptr;
 		/// Biome of the surface group.
 		Voxel::BiomeType Biome = 1;
+		/// Environment definition of the biome (planting rule/whitelist source).
+		const CEnvironmentDefinition* EnvDef = nullptr;
+		/// Surface category of the group (selects the desc texture lists and,
+		/// together with UnderWater, the legacy cfg species whitelist).
+		EVegetSurfaceCategory Category = EVegetSurfaceCategory::AboveWater;
+		/// Water state of the group: submerged facets plant with
+		/// CVegetable::UnderWater and use the submerged facet placement data.
+		bool UnderWater = false;
 	};
 
 	CDynVegetableBlock() { }
@@ -239,12 +248,17 @@ public:
 	/// file, which would silently unplant the tileset).
 	void setVegetSeasonPostfix(const char* postfix) { m_vegetSeasonPostfix = postfix; }
 
-	/// Resolve the tile vegetable desc for a (biome, material) surface group:
-	/// the biome's ecosystem bank (environment cfg VegetBank — every biome
-	/// resolves the same way), by name-prefix tile match, same rule as
-	/// CMaterialTextureSet::bindSet. Returns nullptr when the group has no
-	/// plantable data (the caller skips it).
-	const NL3D::CTileVegetableDesc* resolveVegetDescForGroup(Voxel::BiomeType biome, Voxel::MaterialType material) const;
+	/// Resolve the tile vegetable desc for a (biome, material, surface
+	/// category) group: the biome's ecosystem bank (environment cfg VegetBank
+	/// — every biome resolves the same way), by name-prefix tile match, same
+	/// rule as CMaterialTextureSet::bindSet (case-insensitive prefix with the
+	/// next-char '\\0'/'-' guard). The category picks the texture lists to
+	/// scan, mirroring the renderer: steep (Falaise) facets draw the side
+	/// textures (m_texturesSides first), flat facets the top ones
+	/// (m_textures first); m_texturesTop is the last fallback. Returns
+	/// nullptr when the group has no plantable data (the caller skips it).
+	const NL3D::CTileVegetableDesc* resolveVegetDescForGroup(Voxel::BiomeType biome, Voxel::MaterialType material,
+		EVegetSurfaceCategory category) const;
 
 	/// Merged microvegetation atlas: install the 2x2
 	/// composition of the ecosystem atlases declared by the environment cfgs

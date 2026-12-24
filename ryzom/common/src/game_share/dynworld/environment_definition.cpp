@@ -18,6 +18,7 @@
 
 #include "nel/misc/common.h"
 
+#include <algorithm>
 #include <cmath>
 
 using namespace NLMISC;
@@ -71,6 +72,161 @@ bool parseFloraAttribute(const std::string& key, const std::string& value, CFlor
 	return false;
 }
 
+/// Normalizes a microvegetation shape name for whitelist matching:
+/// trims whitespace, strips an optional ".veget" suffix and folds ASCII case.
+std::string normalizeVegetShapeName(const std::string& name)
+{
+	std::string::size_type begin = 0, end = name.size();
+	while (begin < end && isspace((unsigned char)name[begin])) ++begin;
+	while (end > begin && isspace((unsigned char)name[end - 1])) --end;
+	std::string normalized = name.substr(begin, end - begin);
+	if (normalized.size() >= 6)
+	{
+		const std::string tail = normalized.substr(normalized.size() - 6);
+		if (NLMISC::toLowerAscii(tail) == ".veget")
+			normalized.resize(normalized.size() - 6);
+	}
+	return NLMISC::toLowerAscii(normalized);
+}
+
+void parseVegetShapeList(NLMISC::CConfigFile::CVar& var, std::vector<std::string>& out)
+{
+	out.clear();
+	out.reserve(var.size());
+	for (sint i = 0; i < var.size(); ++i)
+	{
+		std::string name = var.asString(i);
+		std::string::size_type begin = 0, end = name.size();
+		while (begin < end && isspace((unsigned char)name[begin])) ++begin;
+		while (end > begin && isspace((unsigned char)name[end - 1])) --end;
+		if (end > begin)
+			out.push_back(name.substr(begin, end - begin));
+	}
+}
+
+bool parseFiniteFloat(const std::string& value, float& out)
+{
+	return NLMISC::fromString(value, out) && std::isfinite(out);
+}
+
+bool parseFloatRange(const std::string& value, float& outMin, float& outMax)
+{
+	const std::string::size_type sep = value.find("..");
+	if (sep == std::string::npos || sep == 0 || sep + 2 >= value.size())
+		return false;
+	if (value.find("..", sep + 2) != std::string::npos)
+		return false;
+	return parseFiniteFloat(value.substr(0, sep), outMin)
+		&& parseFiniteFloat(value.substr(sep + 2), outMax);
+}
+
+/// Parses one `key=value` attribute of a `Veget` rule entry. Returns false
+/// on an unknown key or out-of-range/malformed value (the entry is skipped).
+bool parseVegetRuleAttribute(const std::string& key, const std::string& value, CVegetRule& rule)
+{
+	if (key == "slope")
+	{
+		float minSlope, maxSlope;
+		if (!parseFloatRange(value, minSlope, maxSlope))
+			return false;
+		if (minSlope < 0.f || maxSlope > 180.f || minSlope > maxSlope)
+			return false;
+		if (minSlope == maxSlope)
+			nlwarning("CEnvironmentDefinition: degenerate Veget slope range %g..%g (single-angle support)",
+				minSlope, maxSlope);
+		rule.SlopeMin = minSlope;
+		rule.SlopeMax = maxSlope;
+		return true;
+	}
+	if (key == "slope_blend")
+	{
+		float blend;
+		if (!parseFiniteFloat(value, blend) || blend < 0.f)
+			return false;
+		rule.SlopeBlend = blend;
+		return true;
+	}
+	if (key == "height")
+	{
+		float minHeight, maxHeight;
+		if (!parseFloatRange(value, minHeight, maxHeight))
+			return false;
+		if (minHeight > maxHeight)
+			return false;
+		if (minHeight == maxHeight)
+			nlwarning("CEnvironmentDefinition: degenerate Veget height range %g..%g (single-height slice)",
+				minHeight, maxHeight);
+		rule.HasHeight = true;
+		rule.HeightMin = minHeight;
+		rule.HeightMax = maxHeight;
+		return true;
+	}
+	if (key == "density")
+	{
+		float density;
+		if (!parseFiniteFloat(value, density) || !(density > 0.f))
+			return false;
+		rule.Density = density;
+		return true;
+	}
+	return false;
+}
+
+} // namespace
+
+float vegetNormalSlopeDegrees(const NLMISC::CVector& normal)
+{
+	const float len = normal.norm();
+	float z = (len > 1e-12f) ? normal.z / len : 1.f;
+	if (z > 1.f) z = 1.f;
+	if (z < -1.f) z = -1.f;
+	return acosf(z) * (180.f / 3.14159265358979323846f);
+}
+
+void vegetRuleSlopeSupport(const CVegetRule& rule, float& outMin, float& outMax)
+{
+	// The declared inclusive range is the true support; slope_blend only
+	// feathers the weight inward from these edges.
+	outMin = std::max(0.f, std::min(180.f, rule.SlopeMin));
+	outMax = std::max(outMin, std::min(180.f, rule.SlopeMax));
+}
+
+float evaluateVegetRuleWeight(const CVegetRule& rule, const NLMISC::CVector& normal,
+	float heightRelativeToWater)
+{
+	if (rule.HasHeight && (heightRelativeToWater < rule.HeightMin || heightRelativeToWater > rule.HeightMax))
+		return 0.f;
+
+	// Angle comparisons tolerate acos/trig rounding so a boundary facet is
+	// still inside its inclusive rule (and degenerate single-angle slices
+	// remain reachable). 1e-4 deg is far below any geometric distinction.
+	const float slopeEps = 1e-4f;
+	const float slope = vegetNormalSlopeDegrees(normal);
+	if (slope < rule.SlopeMin - slopeEps || slope > rule.SlopeMax + slopeEps)
+		return 0.f;
+
+	// Linear feather inward from both bounds: 0 at the edge, 1 at the inner
+	// edge, full 1 inside. Clamped to half the range so the two ramps never
+	// cross; slope_blend == 0 is a hard gate.
+	const float blend = std::max(0.f, std::min(rule.SlopeBlend, (rule.SlopeMax - rule.SlopeMin) * 0.5f));
+	if (blend <= 0.f)
+		return 1.f;
+	if (slope < rule.SlopeMin + blend)
+		return std::max(0.f, (slope - rule.SlopeMin) / blend);
+	if (slope > rule.SlopeMax - blend)
+		return std::max(0.f, (rule.SlopeMax - slope) / blend);
+	return 1.f;
+}
+
+bool vegetRuleOverlapsRanges(const CVegetRule& rule, float slopeMinDeg, float slopeMaxDeg,
+	float heightMinRel, float heightMaxRel)
+{
+	if (rule.HasHeight && (heightMaxRel < rule.HeightMin || heightMinRel > rule.HeightMax))
+		return false;
+	float supportMin, supportMax;
+	vegetRuleSlopeSupport(rule, supportMin, supportMax);
+	const float slopeEps = 1e-4f;
+	return !(slopeMaxDeg < supportMin - slopeEps || slopeMinDeg > supportMax + slopeEps);
 }
 
 void CEnvironmentDefinition::parseFloraList(const char* varName, std::vector<CFloraEntry>& entries, std::vector<uint32>& sheetIds)
@@ -134,6 +290,70 @@ void CEnvironmentDefinition::parseFloraList(const char* varName, std::vector<CFl
 		}
 		entries.push_back(entry);
 		sheetIds.push_back(entry.SheetId);
+	}
+}
+
+void CEnvironmentDefinition::parseVegetRuleList(NLMISC::CConfigFile::CVar& var)
+{
+	m_vegetRules.clear();
+	m_vegetRules.reserve(var.size());
+	for (sint i = 0; i < var.size(); ++i)
+	{
+		const std::string value = var.asString(i);
+		std::string::size_type pos = 0;
+		const std::string::size_type size = value.size();
+		while (pos < size && isspace((unsigned char)value[pos])) ++pos;
+		std::string::size_type end = pos;
+		while (end < size && !isspace((unsigned char)value[end])) ++end;
+
+		CVegetRule rule;
+		bool bad = (pos == end);
+		if (!bad)
+		{
+			rule.ShapeName = normalizeVegetShapeName(value.substr(pos, end - pos));
+			if (rule.ShapeName.empty())
+				bad = true;
+		}
+
+		while (!bad)
+		{
+			while (end < size && isspace((unsigned char)value[end])) ++end;
+			pos = end;
+			while (end < size && !isspace((unsigned char)value[end])) ++end;
+			if (pos == end)
+				break;
+			const std::string token = value.substr(pos, end - pos);
+			const std::string::size_type eq = token.find('=');
+			if (eq == std::string::npos || eq == 0 || eq + 1 >= token.size()
+				|| !parseVegetRuleAttribute(token.substr(0, eq), token.substr(eq + 1), rule))
+			{
+				nlwarning("CEnvironmentDefinition: bad attribute '%s' in Veget entry '%s' (entry %u, skipped)",
+					token.c_str(), value.c_str(), (uint)i);
+				bad = true;
+			}
+		}
+		if (bad)
+		{
+			nlwarning("CEnvironmentDefinition: bad Veget rule entry '%s' (entry %u, skipped)", value.c_str(), (uint)i);
+			continue;
+		}
+
+		bool duplicate = false;
+		for (const CVegetRule& existing : m_vegetRules)
+		{
+			if (existing.ShapeName == rule.ShapeName)
+			{
+				duplicate = true;
+				break;
+			}
+		}
+		if (duplicate)
+		{
+			nlwarning("CEnvironmentDefinition: duplicate Veget rule for shape '%s' (entry %u, skipped; first wins)",
+				rule.ShapeName.c_str(), (uint)i);
+			continue;
+		}
+		m_vegetRules.push_back(rule);
 	}
 }
 
@@ -221,6 +441,12 @@ void CEnvironmentDefinition::initialize(const char* defFilename)
 		// Optional microvegetation data references. Each is parsed
 		// independently so a missing var skips nothing (older cfgs, or
 		// environments that plant nothing, stay empty/-1).
+		m_hasVegetSpeciesFilters = false;
+		m_vegetAboveWater.clear();
+		m_vegetUnderWater.clear();
+		m_vegetFalaise.clear();
+		m_hasVegetRules = false;
+		m_vegetRules.clear();
 		try
 		{
 			m_vegetBankFile = m_config.getVar("VegetBank").asString();
@@ -238,9 +464,81 @@ void CEnvironmentDefinition::initialize(const char* defFilename)
 			m_vegetAtlasQuarter = m_config.getVar("VegetAtlasQuarter").asInt();
 		}
 		catch (...) {}
+
+		// Optional microvegetation species whitelists. Presence of any var
+		// enables whitelist mode for the environment (empty list = plant
+		// nothing for that category); none present = legacy unfiltered.
+		try
+		{
+			parseVegetShapeList(m_config.getVar("VegetAboveWater"), m_vegetAboveWater);
+			m_hasVegetSpeciesFilters = true;
+		}
+		catch (...) {}
+
+		try
+		{
+			parseVegetShapeList(m_config.getVar("VegetUnderWater"), m_vegetUnderWater);
+			m_hasVegetSpeciesFilters = true;
+		}
+		catch (...) {}
+
+		try
+		{
+			parseVegetShapeList(m_config.getVar("VegetFalaise"), m_vegetFalaise);
+			m_hasVegetSpeciesFilters = true;
+		}
+		catch (...) {}
+
+		// Unified placement rules (docs/DYNWORLD_MICROVEG_RULES_PLAN.md):
+		// presence of the var enables rule mode for the whole environment
+		// (empty list plants nothing); it supersedes the legacy whitelists.
+		try
+		{
+			CConfigFile::CVar& var = m_config.getVar("Veget");
+			m_hasVegetRules = true;
+			parseVegetRuleList(var);
+			if (m_hasVegetSpeciesFilters)
+				nlwarning("CEnvironmentDefinition: both 'Veget' and legacy Veget* whitelist vars are declared; the legacy whitelists are ignored");
+		}
+		catch (...) {}
 	}
 	catch (...)
 	{ }
+}
+
+const std::vector<std::string>& CEnvironmentDefinition::getVegetSpeciesFilter(EVegetSurfaceCategory category) const
+{
+	switch (category)
+	{
+	case EVegetSurfaceCategory::AboveWater: return m_vegetAboveWater;
+	case EVegetSurfaceCategory::UnderWater: return m_vegetUnderWater;
+	case EVegetSurfaceCategory::Falaise: return m_vegetFalaise;
+	default: return m_vegetAboveWater;
+	}
+}
+
+bool CEnvironmentDefinition::allowsVegetSpecies(EVegetSurfaceCategory category, const std::string& shapeName) const
+{
+	if (!m_hasVegetSpeciesFilters)
+		return true;
+	const std::string normalized = normalizeVegetShapeName(shapeName);
+	for (const std::string& allowed : getVegetSpeciesFilter(category))
+	{
+		if (normalizeVegetShapeName(allowed) == normalized)
+			return true;
+	}
+	return false;
+}
+
+const CVegetRule* CEnvironmentDefinition::findVegetRule(const std::string& shapeName) const
+{
+	const std::string normalized = normalizeVegetShapeName(shapeName);
+	for (const CVegetRule& rule : m_vegetRules)
+	{
+		if (rule.ShapeName == normalized)
+			return &rule;
+	}
+	return nullptr;
 }
 
 const CFloraEntry* CEnvironmentDefinition::findFloraEntry(uint32 sheetId) const

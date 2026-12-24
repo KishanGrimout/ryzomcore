@@ -42,10 +42,12 @@
 #include <cfloat>
 
 #include "game_share/dynworld/material_library.h"
+#include "game_share/dynworld/dyn_water_defs.h"
 #include "game_share/dynworld/vegetation_placement.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 using namespace std;
 using namespace NLMISC;
@@ -637,13 +639,36 @@ namespace
 }
 
 // ****************************************************************************
-const NL3D::CTileVegetableDesc* CDynLandscape::resolveVegetDescForGroup(Voxel::BiomeType biome, Voxel::MaterialType material) const
+namespace
+{
+	// Case-insensitive prefix match with the bindSet next-char guard: the
+	// base name must extend to '-' or the end of the filename, so "f-desert"
+	// does not match "f-desertalternatif" (nested base names in one bank).
+	// The comparison folds ASCII case because the Roots material cfgs carry
+	// lowercase base names (pr-*) while the bank tiles are uppercase (PR-*).
+	bool tileNameMatchesBaseNoCase(const std::string& tileFilename, const std::string& baseName)
+	{
+		if (tileFilename.size() < baseName.size())
+			return false;
+		for (size_t i = 0; i < baseName.size(); ++i)
+		{
+			if (tolower((unsigned char)tileFilename[i]) != tolower((unsigned char)baseName[i]))
+				return false;
+		}
+		const char next = baseName.size() < tileFilename.size() ? tileFilename[baseName.size()] : '\0';
+		return next == '\0' || next == '-';
+	}
+} // namespace
+
+// ****************************************************************************
+const NL3D::CTileVegetableDesc* CDynLandscape::resolveVegetDescForGroup(Voxel::BiomeType biome, Voxel::MaterialType material,
+	EVegetSurfaceCategory category) const
 {
 	// Biome ecosystem bank (environment cfg VegetBank — every biome resolves
-	// the same way, jungle included): same name-prefix tile match as bindSet,
-	// textures in cfg order, tiles in bank order; the first tileset with a
-	// non-empty desc wins (the analog of bindSet's variations[0] tile ->
-	// its tileset desc).
+	// the same way, jungle included): same name-prefix tile match as bindSet
+	// (case-insensitive, next-char '\0'/'-' guard), textures in cfg order,
+	// tiles in bank order; the first tileset with a non-empty desc wins (the
+	// analog of bindSet's variations[0] tile -> its tileset desc).
 	auto it = m_vegetSideBanks.find(biome);
 	if (it == m_vegetSideBanks.end())
 		return nullptr;
@@ -655,32 +680,52 @@ const NL3D::CTileVegetableDesc* CDynLandscape::resolveVegetDescForGroup(Voxel::B
 	if (textSet == nullptr)
 		return nullptr;
 
+	// Texture-list scan order mirrors the renderer: steep facets draw the
+	// side textures (Falaise scans m_texturesSides first), flat facets the
+	// top ones (m_textures first); m_texturesTop is the last fallback.
+	const std::vector<CMaterialTextureDef>* lists[3];
+	if (category == EVegetSurfaceCategory::Falaise)
+	{
+		lists[0] = &textSet->m_texturesSides;
+		lists[1] = &textSet->m_textures;
+		lists[2] = &textSet->m_texturesTop;
+	}
+	else
+	{
+		lists[0] = &textSet->m_textures;
+		lists[1] = &textSet->m_texturesSides;
+		lists[2] = &textSet->m_texturesTop;
+	}
+
 	const CTileBank* sideBank = it->second;
 	const uint tileCount = (uint)sideBank->getTileCount();
-	for (const CMaterialTextureDef& textureDef : textSet->m_textures)
+	for (uint l = 0; l < 3; ++l)
 	{
-		for (uint tileIdx = 0; tileIdx < tileCount; ++tileIdx)
+		for (const CMaterialTextureDef& textureDef : *lists[l])
 		{
-			const CTile* tile = sideBank->getTile((sint)tileIdx);
-			if (tile == nullptr)
-				continue;
-			if (tile->getRelativeFileName(CTile::diffuse).find(textureDef.m_baseName) != 0)
-				continue;
+			for (uint tileIdx = 0; tileIdx < tileCount; ++tileIdx)
+			{
+				const CTile* tile = sideBank->getTile((sint)tileIdx);
+				if (tile == nullptr)
+					continue;
+				if (!tileNameMatchesBaseNoCase(tile->getRelativeFileName(CTile::diffuse), textureDef.m_baseName))
+					continue;
 
-			int tileSetId = -1, number = -1;
-			CTileBank::TTileType type = CTileBank::undefined;
-			sideBank->getTileXRef((int)tileIdx, tileSetId, number, type);
-			// NB: getTileXRef leaves the XRef uninitialized for tiles no
-			// tileset owns, and getTileSet indexes raw — bounds-check first.
-			if (tileSetId < 0 || tileSetId >= sideBank->getTileSetCount())
-				continue;
-			const CTileSet* tileSet = sideBank->getTileSet(tileSetId);
-			if (tileSet == nullptr)
-				continue;
+				int tileSetId = -1, number = -1;
+				CTileBank::TTileType type = CTileBank::undefined;
+				sideBank->getTileXRef((int)tileIdx, tileSetId, number, type);
+				// NB: getTileXRef leaves the XRef uninitialized for tiles no
+				// tileset owns, and getTileSet indexes raw — bounds-check first.
+				if (tileSetId < 0 || tileSetId >= sideBank->getTileSetCount())
+					continue;
+				const CTileSet* tileSet = sideBank->getTileSet(tileSetId);
+				if (tileSet == nullptr)
+					continue;
 
-			const CTileVegetableDesc& desc = tileSet->getTileVegetableDesc();
-			if (!desc.empty())
-				return &desc;
+				const CTileVegetableDesc& desc = tileSet->getTileVegetableDesc();
+				if (!desc.empty())
+					return &desc;
+			}
 		}
 	}
 	return nullptr;
@@ -1016,6 +1061,100 @@ void CDynLandscape::ensureVegetShapeDistanceFade(const std::string& shapeName) c
 }
 
 // ****************************************************************************
+namespace
+{
+	// Legacy species-whitelist category of a surface group (deprecated
+	// compatibility fallback when the environment cfg has no unified `Veget`
+	// rule list; strippable once no cfg declares only the whitelist vars):
+	// submerged facets (flat OR steep) use the VegetUnderWater list, dry
+	// steep facets the VegetFalaise list, dry flat facets VegetAboveWater.
+	// A submerged cliff therefore plants underwater species even though its
+	// desc resolved through the falaise (side-texture) lists.
+	EVegetSurfaceCategory vegetWhitelistCategory(bool underWater, EVegetSurfaceCategory category)
+	{
+		return underWater ? EVegetSurfaceCategory::UnderWater : category;
+	}
+
+	// True when the desc's distType list offers at least one species allowed
+	// by the environment config for the entry: unified rule mode requires a
+	// matching `Veget` rule (and, when given, overlap with the bucket's
+	// slope/height bounds), legacy mode uses the category whitelist (no
+	// whitelist var = unfiltered non-empty list).
+	bool vegetDescPlantsAllowedSpecies(const CEnvironmentDefinition* envDef, EVegetSurfaceCategory whitelistCategory,
+		const NL3D::CTileVegetableDesc* desc, uint distType, const CVegetBucket* bucket = nullptr)
+	{
+		const std::vector<CVegetable>& list = desc->getVegetableList(distType);
+		if (envDef == nullptr)
+			return !list.empty();
+		if (envDef->hasVegetRules())
+		{
+			const float waterZ = DynWater::planeWorldZ();
+			for (const CVegetable& veget : list)
+			{
+				const CVegetRule* rule = envDef->findVegetRule(veget.ShapeName);
+				if (rule == nullptr)
+					continue;
+				if (bucket != nullptr
+					&& !vegetRuleOverlapsRanges(*rule, bucket->SlopeMinDegrees, bucket->SlopeMaxDegrees,
+						bucket->ZMin - waterZ, bucket->ZMax - waterZ))
+					continue;
+				return true;
+			}
+			return false;
+		}
+		if (!envDef->hasVegetSpeciesFilters())
+			return !list.empty();
+		for (const CVegetable& veget : list)
+		{
+			if (envDef->allowsVegetSpecies(whitelistCategory, veget.ShapeName))
+				return true;
+		}
+		return false;
+	}
+
+	uint32 vegetHashMix(uint32 h, uint32 value)
+	{
+		value *= 0x9E3779B1u;
+		value ^= value >> 16;
+		h ^= value;
+		h *= 0x85EBCA6Bu;
+		h ^= h >> 13;
+		h *= 0xC2B2AE35u;
+		h ^= h >> 16;
+		return h;
+	}
+
+	uint32 vegetFloatHashBits(float value)
+	{
+		uint32 bits;
+		std::memcpy(&bits, &value, sizeof(bits));
+		return bits;
+	}
+
+	// Deterministic acceptance draw for one candidate instance: mixes the
+	// normalized shape key, the bucket's quantized cell center, the candidate
+	// index and its generated UV. No RNG/manager state is touched, so the
+	// accepted set is identical across clients and after re-extraction.
+	float vegetHashUnit(const std::string& shapeKey, const CVector& bucketCenter, uint index,
+		const CVector2f& uv)
+	{
+		uint32 h = 2166136261u;
+		for (const unsigned char c : shapeKey)
+		{
+			h ^= c;
+			h *= 16777619u;
+		}
+		h = vegetHashMix(h, vegetFloatHashBits(bucketCenter.x));
+		h = vegetHashMix(h, vegetFloatHashBits(bucketCenter.y));
+		h = vegetHashMix(h, vegetFloatHashBits(bucketCenter.z));
+		h = vegetHashMix(h, (uint32)index);
+		h = vegetHashMix(h, vegetFloatHashBits(uv.x));
+		h = vegetHashMix(h, vegetFloatHashBits(uv.y));
+		return (float)(h & 0x00FFFFFFu) * (1.f / 16777216.f);
+	}
+} // namespace
+
+// ****************************************************************************
 void CDynVegetableBlock::init(CRegionMesh& mesh, CVegetableManager& vegetManager, const CVector& sectorCenter,
 	const CDynLandscape& landscape)
 {
@@ -1028,20 +1167,50 @@ void CDynVegetableBlock::init(CRegionMesh& mesh, CVegetableManager& vegetManager
 	const CDynVegetPlacementSet& placements = mesh.m_vegetPlacements;
 	for (const CVegetSurfaceGroup& group : placements.Groups)
 	{
-		// Tile vegetable desc for this (biome, material) group: main bank
-		// first, then the biome's ecosystem side bank. nullptr =
-		// no plantable data (e.g. the material has no vegetable desc in any
-		// bank for this biome).
-		const NL3D::CTileVegetableDesc* tileVegetDesc = landscape.resolveVegetDescForGroup(group.Biome, group.Material);
+		const CEnvironmentDefinition* envDef = CMaterialLibrary::instance().getEnvironmentDef(group.Biome);
+		if (envDef == nullptr)
+			continue;
+
+		// Tile vegetable desc for this (biome, material, category) group: the
+		// scanned texture lists mirror the renderer (side textures for steep
+		// falaise facets, top textures for flat ones). nullptr = no plantable
+		// data (e.g. the material has no vegetable desc in any bank for this
+		// biome).
+		const NL3D::CTileVegetableDesc* tileVegetDesc = landscape.resolveVegetDescForGroup(group.Biome, group.Material,
+			group.Category);
 		if (tileVegetDesc == nullptr)
+			continue;
+
+		// Cfg species feasibility: a group whose desc offers no allowed
+		// species collapses here; unified `Veget` rule mode also skips
+		// groups/buckets whose slope/height bounds cannot overlap any rule
+		// (no sort block, no commit budget). Legacy fallback uses the
+		// category whitelist (no Veget* var = unfiltered list).
+		const EVegetSurfaceCategory whitelistCategory = vegetWhitelistCategory(group.UnderWater, group.Category);
+		bool plantsAny = false;
+		for (uint d = 0; d < NL3D_VEGETABLE_BLOCK_NUMDIST && !plantsAny; ++d)
+			plantsAny = vegetDescPlantsAllowedSpecies(envDef, whitelistCategory, tileVegetDesc, d);
+		if (!plantsAny)
 			continue;
 
 		for (const CVegetBucket& bucket : group.Buckets)
 		{
+			// Per-bucket feasibility: skip buckets whose slope/height bounds
+			// cannot overlap any rule offered in any band (no entry, no sort
+			// block, no commit budget). Legacy mode keeps the group check.
+			bool bucketPlantsAny = false;
+			for (uint d = 0; d < NL3D_VEGETABLE_BLOCK_NUMDIST && !bucketPlantsAny; ++d)
+				bucketPlantsAny = vegetDescPlantsAllowedSpecies(envDef, whitelistCategory, tileVegetDesc, d, &bucket);
+			if (!bucketPlantsAny)
+				continue;
+
 			TBucketEntry entry;
 			entry.Bucket = &bucket;
 			entry.Biome = group.Biome;
 			entry.TileVegetDesc = tileVegetDesc;
+			entry.EnvDef = envDef;
+			entry.Category = group.Category;
+			entry.UnderWater = group.UnderWater;
 			// NB: same scale as the stock 2x2 m tile radius. Centered on the
 			// real surface (the z=0 Center would offset it by the terrain
 			// elevation: wrong pyramid clip + wrong ZSort layer assignment).
@@ -1101,45 +1270,152 @@ void CDynVegetableBlock::createIgForDistType(TBucketEntry& entry, uint distType,
 {
 	nlassert(entry.Igs[distType] == nullptr);
 
-	// get list of vegetables for this distType category (stock rule: each
-	// distType hosts the vegetables declared for exactly that distance band)
-	const std::vector<CVegetable>& vegetableList = entry.TileVegetDesc->getVegetableList(distType);
-	if (vegetableList.empty())
+	const bool useRules = entry.EnvDef != nullptr && entry.EnvDef->hasVegetRules();
+	const EVegetSurfaceCategory whitelistCategory = vegetWhitelistCategory(entry.UnderWater, entry.Category);
+
+	// Resolve the desc list for this band (stock rule: each distType hosts
+	// the vegetables declared for exactly that band) and keep species allowed
+	// by the unified `Veget` rules (or the legacy whitelist fallback). In
+	// rule mode the species' stock CVegetable is copied locally so the cfg
+	// density multiplier and angle neutralization never touch the shared
+	// desc; the cfg slope rule is the sole slope control.
+	struct TLocalSpecies
+	{
+		CVegetable Veget;
+		const CVegetRule* Rule = nullptr;
+		/// Rule mode: synthetic surface normal whose z is the desc's stock
+		/// angle middle so CVegetable::generateGroup's own angle factor is 1
+		/// and the cfg slope rule is the sole slope control.
+		CVector GenerateNormal;
+	};
+	std::vector<TLocalSpecies> allowedVegetables;
+	for (const CVegetable& veget : entry.TileVegetDesc->getVegetableList(distType))
+	{
+		const CVegetRule* rule = nullptr;
+		if (useRules)
+		{
+			rule = entry.EnvDef->findVegetRule(veget.ShapeName);
+			if (rule == nullptr)
+				continue;
+			if (!vegetRuleOverlapsRanges(*rule, entry.Bucket->SlopeMinDegrees, entry.Bucket->SlopeMaxDegrees,
+					entry.Bucket->ZMin - DynWater::planeWorldZ(), entry.Bucket->ZMax - DynWater::planeWorldZ()))
+				continue;
+		}
+		else if (entry.EnvDef != nullptr && !entry.EnvDef->allowsVegetSpecies(whitelistCategory, veget.ShapeName))
+		{
+			continue;
+		}
+
+		TLocalSpecies local;
+		local.Veget = veget;
+		local.Rule = rule;
+		local.GenerateNormal = entry.Bucket->Normal;
+		if (useRules)
+		{
+			float midZ = (local.Veget.getCosAngleMin() + local.Veget.getCosAngleMax()) * 0.5f;
+			midZ = std::max(-1.f, std::min(1.f, midZ));
+			const float midXY = sqrtf(std::max(0.f, 1.f - midZ * midZ));
+			local.GenerateNormal.set(midXY, 0.f, midZ); // stock angleFact == 1
+			if (rule->Density != 1.f)
+			{
+				local.Veget.Density.Abs *= rule->Density;
+				local.Veget.Density.Rand *= rule->Density;
+				if (local.Veget.MaxDensity >= 0.f)
+					local.Veget.MaxDensity *= rule->Density;
+			}
+		}
+		allowedVegetables.push_back(local);
+	}
+	if (allowedVegetables.empty())
 		return; // nothing for this band: no IG (budget unaffected)
+
+	// Generate candidate UVs stock-style (bucket = generating patch), then
+	// resolve each candidate to its exact world position and landing facet
+	// normal and apply the cfg rule (slope feather * height range gate) with
+	// a deterministic position/shape/UV hash draw. Only accepted candidates
+	// are reserved and emitted.
+	const uint distAddSeed = entry.TileVegetDesc->getVegetableSeed(distType);
+	std::vector<std::vector<CVector2f>> instanceUVArray(allowedVegetables.size());
+	for (uint v = 0; v < allowedVegetables.size(); ++v)
+	{
+		allowedVegetables[v].Veget.generateGroup(entry.Bucket->Center,
+			allowedVegetables[v].GenerateNormal, entry.Bucket->Area, v + distAddSeed, instanceUVArray[v]);
+	}
+
+	struct TCandidate
+	{
+		CVector Pos;
+		CVector Normal;
+	};
+	std::vector<std::vector<TCandidate>> acceptedInstances(allowedVegetables.size());
+	const float waterZ = DynWater::planeWorldZ();
+	bool anyAccepted = false;
+	for (uint v = 0; v < allowedVegetables.size(); ++v)
+	{
+		const TLocalSpecies& species = allowedVegetables[v];
+		const std::vector<CVector2f>& instanceUV = instanceUVArray[v];
+		std::vector<TCandidate>& accepted = acceptedInstances[v];
+		accepted.reserve(instanceUV.size());
+		for (uint j = 0; j < instanceUV.size(); ++j)
+		{
+			CVector instancePos, instanceNormal;
+			vegetBucketResolvePosition(*entry.Bucket, instanceUV[j], instancePos, instanceNormal);
+			float weight = 1.f;
+			if (useRules && species.Rule != nullptr)
+				weight = evaluateVegetRuleWeight(*species.Rule, instanceNormal, instancePos.z - waterZ);
+			if (weight <= 0.f)
+				continue;
+			if (weight < 1.f)
+			{
+				const float draw = vegetHashUnit(species.Rule != nullptr ? species.Rule->ShapeName : std::string(),
+					entry.Bucket->Center, j, instanceUV[j]);
+				if (draw >= weight)
+					continue;
+			}
+			TCandidate candidate;
+			candidate.Pos = instancePos;
+			candidate.Normal = instanceNormal;
+			accepted.push_back(candidate);
+		}
+		if (!accepted.empty())
+			anyAccepted = true;
+	}
+	if (!anyAccepted)
+		return; // all candidates rejected by rules: no IG
 
 	CVegetableInstanceGroup* vegetIg = vegetManager.createIg(entry.SortBlock);
 	entry.Igs[distType] = vegetIg;
 
-	// Remap every shape's Tex0 into the merged atlas BEFORE compiling the
-	// first instance of it (Tex0 is copied into the vegetable VBs at compile
-	// time), and force the distance-fade pass on shapes whose legacy .veget
-	// data lacks the AlphaBlend flag. Both no-op (idempotent) for shapes
-	// already handled.
+	// Water state of the surface group: submerged facets plant in the
+	// underwater layer (stock CVegetable::UnderWater), dry ones above.
+	const CVegetable::TVegetableWater waterState = entry.UnderWater ? CVegetable::UnderWater : CVegetable::AboveWater;
+
+	// Remap every emitted shape's Tex0 into the merged atlas BEFORE compiling
+	// the first instance of it (Tex0 is copied into the vegetable VBs at
+	// compile time), and force the distance-fade pass on shapes whose legacy
+	// .veget data lacks the AlphaBlend flag. Both no-op (idempotent) for
+	// shapes already handled.
 	nlassert(_Landscape != nullptr);
-	for (const CVegetable& veget : vegetableList)
+	for (uint v = 0; v < allowedVegetables.size(); ++v)
 	{
-		_Landscape->ensureVegetShapeAtlasRemap(veget.ShapeName, entry.Biome);
-		_Landscape->ensureVegetShapeDistanceFade(veget.ShapeName);
+		if (acceptedInstances[v].empty())
+			continue;
+		const std::string& shapeName = allowedVegetables[v].Veget.ShapeName;
+		_Landscape->ensureVegetShapeAtlasRemap(shapeName, entry.Biome);
+		_Landscape->ensureVegetShapeDistanceFade(shapeName);
 	}
 
-	// First, for each vegetable, generate the number of instances to create
-	// and their relative UV positions (bucket = the generating "patch"; runs
-	// at commit time on the main thread: reads the manager global density and
-	// needs the OptFastFloor window opened by the caller).
-	const uint distAddSeed = entry.TileVegetDesc->getVegetableSeed(distType);
 	CVegetableInstanceGroupReserve vegetIgReserve;
-	std::vector<std::vector<CVector2f>> instanceUVArray(vegetableList.size());
-	for (uint v = 0; v < vegetableList.size(); ++v)
+	for (uint v = 0; v < allowedVegetables.size(); ++v)
 	{
-		const CVegetable& veget = vegetableList[v];
-		veget.generateGroup(entry.Bucket->Center, entry.Bucket->Normal, entry.Bucket->Area,
-			v + distAddSeed, instanceUVArray[v]);
-		veget.reserveIgAddInstances(vegetIgReserve, CVegetable::AboveWater, (uint)instanceUVArray[v].size());
+		allowedVegetables[v].Veget.reserveIgAddInstances(vegetIgReserve, waterState,
+			(uint)acceptedInstances[v].size());
 	}
 	vegetManager.reserveIgCompile(vegetIg, vegetIgReserve);
 
-	// Then generate the real instances. Lighting: white ambient,
-	// diffuse shade from the landing facet slope; water state AboveWater.
+	// Then generate the real instances from the cached accepted positions.
+	// Lighting: white ambient, diffuse shade from the landing facet slope;
+	// water state from the surface group (submerged facets plant underwater).
 	const CRGBAF ambientF(1.f, 1.f, 1.f, 1.f);
 	const float blendDistMax = (distType + 1) * NL3D_VEGETABLE_BLOCK_ELTDIST;
 	// NB: the "late-create fade" experiment (shift the blend window to start
@@ -1150,14 +1426,14 @@ void CDynVegetableBlock::createIgForDistType(TBucketEntry& entry, uint distType,
 	// fade out when a voxel is edited near the view center (block recreated
 	// under the camera -> blendDist = dist -> alpha drops). Stock formula
 	// kept.
-	for (uint v = 0; v < vegetableList.size(); ++v)
+	for (uint v = 0; v < allowedVegetables.size(); ++v)
 	{
-		const CVegetable& veget = vegetableList[v];
-		const std::vector<CVector2f>& instanceUV = instanceUVArray[v];
-		for (uint j = 0; j < instanceUV.size(); ++j)
+		const CVegetable& veget = allowedVegetables[v].Veget;
+		const std::vector<TCandidate>& accepted = acceptedInstances[v];
+		for (const TCandidate& candidate : accepted)
 		{
-			CVector instancePos, instanceNormal;
-			vegetBucketResolvePosition(*entry.Bucket, instanceUV[j], instancePos, instanceNormal);
+			const CVector& instancePos = candidate.Pos;
+			const CVector& instanceNormal = candidate.Normal;
 
 			// surface-aligned basis (stock style: K up the facet normal,
 			// I/J in the surface plane)
@@ -1177,7 +1453,7 @@ void CDynVegetableBlock::createIgForDistType(TBucketEntry& entry, uint distType,
 			const CRGBAF diffuseF(shade, shade, shade, 1.f);
 
 			veget.generateInstance(vegetIg, instanceMat, ambientF, diffuseF, blendDistMax,
-				CVegetable::AboveWater, CVegetableUV8());
+				waterState, CVegetableUV8());
 		}
 	}
 
@@ -1229,7 +1505,11 @@ void CDynVegetableBlock::update(const CVector& viewCenter, CVegetableManager& ve
 			uint needed = 0;
 			for (uint i = newDistType; i < entry.CurDistType; ++i)
 			{
-				if (!entry.TileVegetDesc->getVegetableList(i).empty())
+				// per-band feasibility using the bucket slope/height bounds:
+				// a band whose desc offers no rule overlapping the bucket
+				// creates no instances and must not consume budget
+				if (vegetDescPlantsAllowedSpecies(entry.EnvDef,
+						vegetWhitelistCategory(entry.UnderWater, entry.Category), entry.TileVegetDesc, i, entry.Bucket))
 					++needed;
 			}
 			if ((sint)needed > budget)
@@ -1476,9 +1756,50 @@ void CDynLandscape::dumpVegetableData() const
 
 	// Material -> desc resolution (the same lookup CDynVegetableBlock::init
 	// uses), to see which vegetable desc each (biome, material) surface group
-	// ends up with.
+	// ends up with — flat facets and steep falaise facets resolve through
+	// different texture lists.
 	CMaterialLibrary& materialLibrary = CMaterialLibrary::instance();
 	nlinfo("DYNVEGET: %u environments, %u materials", materialLibrary.getMaxEnvironmentId() + 1, materialLibrary.getMaxMaterialId() + 1);
+
+	// Effective microvegetation placement rules per biome (unified `Veget`
+	// list, or legacy category whitelist fallback when no list is declared).
+	for (uint envId = 0; envId <= materialLibrary.getMaxEnvironmentId(); ++envId)
+	{
+		const CEnvironmentDefinition* envDef = materialLibrary.getEnvironmentDef(envId);
+		if (envDef == nullptr)
+			continue;
+		if (!envDef->hasVegetRules())
+		{
+			nlinfo("DYNVEGET: env=%u '%s' LEGACY whitelist mode (filters=%d above=%u under=%u falaise=%u)",
+				envId, envDef->getName(), envDef->hasVegetSpeciesFilters() ? 1 : 0,
+				(uint)envDef->getVegetSpeciesFilter(EVegetSurfaceCategory::AboveWater).size(),
+				(uint)envDef->getVegetSpeciesFilter(EVegetSurfaceCategory::UnderWater).size(),
+				(uint)envDef->getVegetSpeciesFilter(EVegetSurfaceCategory::Falaise).size());
+			continue;
+		}
+		const std::vector<CVegetRule>& rules = envDef->getVegetRules();
+		nlinfo("DYNVEGET: env=%u '%s' unified Veget rules=%u (legacyVegetFilters=%d ignored)",
+			envId, envDef->getName(), (uint)rules.size(), envDef->hasVegetSpeciesFilters() ? 1 : 0);
+		for (const CVegetRule& rule : rules)
+		{
+			if (rule.HasHeight)
+			{
+				nlinfo("DYNVEGET:   rule shape='%s' slope=%.1f..%.1f slope_blend=%.1f height=%.2f..%.2f density=%.3f",
+					rule.ShapeName.c_str(), rule.SlopeMin, rule.SlopeMax, rule.SlopeBlend,
+					rule.HeightMin, rule.HeightMax, rule.Density);
+			}
+			else
+			{
+				nlinfo("DYNVEGET:   rule shape='%s' slope=%.1f..%.1f slope_blend=%.1f height=any density=%.3f",
+					rule.ShapeName.c_str(), rule.SlopeMin, rule.SlopeMax, rule.SlopeBlend, rule.Density);
+			}
+		}
+	}
+
+	// Material -> desc resolution (the same lookup CDynVegetableBlock::init
+	// uses), to see which vegetable desc each (biome, material) surface group
+	// ends up with - flat facets and steep falaise facets resolve through
+	// different texture lists.
 	for (uint matId = 0; matId <= materialLibrary.getMaxMaterialId(); ++matId)
 	{
 		const CMaterialDefinition* matDef = materialLibrary.getMaterialDef(matId);
@@ -1488,22 +1809,20 @@ void CDynLandscape::dumpVegetableData() const
 		for (uint envId = 0; envId <= materialLibrary.getMaxEnvironmentId(); ++envId)
 		{
 			const CMaterialTextureSet* textureSet = matDef->getTextureSet(envId);
-			if (textureSet == nullptr || textureSet->m_textures.empty())
+			if (textureSet == nullptr || (textureSet->m_textures.empty() && textureSet->m_texturesSides.empty()
+					&& textureSet->m_texturesTop.empty()))
 				continue;
 
-			const CTileVegetableDesc* resolved = resolveVegetDescForGroup((Voxel::BiomeType)envId, (Voxel::MaterialType)matId);
-			const uint16 renderTile = textureSet->m_textures[0].pickVariation(0);
-			if (resolved != nullptr)
-			{
-				nlinfo("DYNVEGET: material '%s' env=%u -> biome-bank vegetDesc OK (main-bank tile %u)",
-					matDef->getName(), envId, (uint)renderTile);
-			}
-			else
-			{
-				nlinfo("DYNVEGET: material '%s' env=%u -> no vegetDesc (main bank tile %s, no biome-bank desc)",
-					matDef->getName(), envId,
-					renderTile == 0xFFFFu ? "unbound" : "bound but empty");
-			}
+			const CTileVegetableDesc* resolvedFlat = resolveVegetDescForGroup((Voxel::BiomeType)envId, (Voxel::MaterialType)matId,
+				EVegetSurfaceCategory::AboveWater);
+			const CTileVegetableDesc* resolvedFalaise = resolveVegetDescForGroup((Voxel::BiomeType)envId, (Voxel::MaterialType)matId,
+				EVegetSurfaceCategory::Falaise);
+			const uint16 renderTile = textureSet->m_textures.empty() ? 0xFFFFu : textureSet->m_textures[0].pickVariation(0);
+			nlinfo("DYNVEGET: material '%s' env=%u -> flat vegetDesc %s, falaise vegetDesc %s (main-bank tile %u)",
+				matDef->getName(), envId,
+				resolvedFlat != nullptr ? "OK" : "none",
+				resolvedFalaise != nullptr ? "OK" : "none",
+				(uint)renderTile);
 		}
 	}
 
