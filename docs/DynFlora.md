@@ -569,7 +569,7 @@ primitive block** (`.pacs_prim`, usually a single `_2DOrientedCylinder`,
   validation when P4 resumes.
 - **Single-voxel visual attach — HRC freeze root cause (found live
   2026-12-24)**: when a plant Object voxel is placed at runtime
-  (`voxelTouched` non-Object → Object, or the `dyn_placeplant` debug
+  (`voxelTouched` non-Object → Object, or the `dyn_setvoxel Object <sheetId>` debug
   command), the new `CTransformShape` was linked to the IG `_Root`
   without unfreezing it first. The root was `freezeHRC()`'d at the end of
   the sector load (`CInstanceGroup::addToSceneWhenAllShapesLoaded` →
@@ -581,10 +581,10 @@ primitive block** (`.pacs_prim`, usually a single `_2DOrientedCylinder`,
   parent, so the parent's traversal includes the frozen new child. `_Root`
   has `DontUnfreezeChildren=true` (`createRoot`, `scene_group.cpp:517`), so
   unfreezing it does not touch the already-frozen sector instances.
-  Validated live 2026-12-24: `/dyn_setvoxel Air` + `/dyn_placeplant <id>`
+  Validated live 2026-12-24: `/dyn_setvoxel Air` + `/dyn_setvoxel Object <id>`
   restores both visual and collision immediately.
 - **Runtime validation**: walking into plants blocks on the trunk cylinder
   (grid fix, 2026-12-23); destroy (`/dyn_setvoxel Air`) removes visual +
-  collision immediately; re-place (`/dyn_placeplant`) restores both after
+  collision immediately; re-place (`/dyn_setvoxel Object <id>`) restores both after
   the HRC fix (2026-12-24). Sector streaming leak check: prim counts
   stable across load/unload cycles (no growth observed).

@@ -530,7 +530,7 @@ trunk cylinder.** Knowledge in `docs/DynFlora.md` §11 and
 ### 2026-12-24 — Single-voxel visual attach: frozen HRC traversal root cause — VALIDATED WORKING
 
 The destroy test passed (`/dyn_setvoxel Air` removes visual + collision
-immediately), but re-place (`/dyn_placeplant <sheetId>`) created the PACS
+immediately), but re-place (`/dyn_setvoxel Object <sheetId>`) created the PACS
 prim (collision worked) without the visual. Debug logging showed the attach
 path succeeded (`_Root` valid, `linked=1`, `attachOk=1`) — the shape was
 created and linked but never rendered. Root cause: the IG `_Root` was
@@ -544,8 +544,8 @@ Fix (`CDynInstanceGroupUser::attachInstanceToScene`, dyn-owned): unfreeze
 the parent → link the shape → `shape->freezeHRC()` → re-freeze the parent.
 `_Root` has `DontUnfreezeChildren=true` (`createRoot`,
 `scene_group.cpp:517`), so unfreezing it does not touch the already-frozen
-sector instances. The `dyn_placeplant <sheetId>` debug command was added
+sector instances. The `dyn_setvoxel Object <sheetId>` debug command was added (replacing the former `dyn_placeplant`)
 (strippable test helper) to place a plant Object voxel at the empty voxel
 under cursor. **Validated live 2026-12-24: `/dyn_setvoxel Air` +
-`/dyn_placeplant <id>` restores both visual and collision immediately.**
+`/dyn_setvoxel Object <id>` restores both visual and collision immediately.**
 All 16 dynworld test suites green. Knowledge in `docs/DynFlora.md` §11.
