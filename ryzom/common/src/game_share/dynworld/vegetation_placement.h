@@ -110,6 +110,16 @@ struct CVegetBucket
 	NLMISC::CVector Normal;
 	/// Sum of the member triangle areas, in m^2. Equals sum(TriAreas).
 	float Area;
+	/// Additive feasibility bounds over the member triangles: ZMin/ZMax
+	/// are the min/max corner world Z, SlopeMinDegrees/SlopeMaxDegrees the
+	/// min/max signed facet slope (see vegetNormalSlopeDegrees; 0 flat
+	/// up-facing, 90 wall, >90 overhang/ceiling). Used only to skip buckets
+	/// that cannot overlap any cfg rule; instance filtering uses the exact
+	/// resolved landing facet/position.
+	float ZMin = 0.f;
+	float ZMax = 0.f;
+	float SlopeMinDegrees = 0.f;
+	float SlopeMaxDegrees = 0.f;
 	/// Member triangle areas, in mesh-index order (one per member triangle).
 	std::vector<float> TriAreas;
 	/// Member triangle corners in world space, 3 per member triangle (stride
@@ -118,9 +128,10 @@ struct CVegetBucket
 };
 
 /// All plantable buckets of one (biome, material, surface category, water
-/// state) surface. The category selects the environment cfg species
-/// whitelist (VegetAboveWater / VegetUnderWater / VegetFalaise); UnderWater
-/// is the stock CVegetable water state for the bucket's instances (true for
+/// state) surface. The category is the legacy desc-family split (steep /
+/// flat); `Veget` rules replace the per-category species whitelist by
+/// evaluating each resolved instance's facet slope and height. UnderWater is
+/// the stock CVegetable water state for the bucket's instances (true for
 /// submerged facets, including submerged cliff faces).
 struct CVegetSurfaceGroup
 {

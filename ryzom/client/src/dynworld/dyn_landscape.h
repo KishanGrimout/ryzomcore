@@ -83,13 +83,13 @@ public:
 		const NL3D::CTileVegetableDesc* TileVegetDesc = nullptr;
 		/// Biome of the surface group.
 		Voxel::BiomeType Biome = 1;
-		/// Environment definition of the biome (species whitelist source).
+		/// Environment definition of the biome (planting rule/whitelist source).
 		const CEnvironmentDefinition* EnvDef = nullptr;
 		/// Surface category of the group (selects the desc texture lists and,
-		/// together with UnderWater, the cfg species whitelist).
+		/// together with UnderWater, the legacy cfg species whitelist).
 		EVegetSurfaceCategory Category = EVegetSurfaceCategory::AboveWater;
 		/// Water state of the group: submerged facets plant with
-		/// CVegetable::UnderWater and use the VegetUnderWater whitelist.
+		/// CVegetable::UnderWater and use the submerged facet placement data.
 		bool UnderWater = false;
 	};
 

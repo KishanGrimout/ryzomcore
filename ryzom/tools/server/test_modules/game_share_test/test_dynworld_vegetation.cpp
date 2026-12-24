@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include "game_share/dynworld/vegetation_placement.h"
+#include "game_share/dynworld/dyn_water_defs.h"
 #include "game_share/dynworld/voxel.h"
 
 #include "nel/3d/vegetable.h"
@@ -520,6 +521,26 @@ void addWall(TDecodedMesh& mesh, float x0, float x1, float z0, float z1, const V
 	mesh.addTriangle(i00, i11, i01);
 }
 
+/// A downward-facing flat ceiling quad in the XY plane at height z (normal
+/// -Z, signed slope 180 deg), all corners carrying the same voxel.
+void addCeilingQuad(TDecodedMesh& mesh, float x0, float y0, float x1, float y1, const Voxel& voxel, float z)
+{
+	const uint32 i00 = mesh.addVertex(makeDecodedVertex(x0, y0, z, voxel));
+	const uint32 i10 = mesh.addVertex(makeDecodedVertex(x1, y0, z, voxel));
+	const uint32 i11 = mesh.addVertex(makeDecodedVertex(x1, y1, z, voxel));
+	const uint32 i01 = mesh.addVertex(makeDecodedVertex(x0, y1, z, voxel));
+	mesh.addTriangle(i00, i01, i11);
+	mesh.addTriangle(i00, i11, i10);
+}
+
+/// A flat 2x2 m downward-facing ceiling (4 m^2).
+void addCeilingSurface(TDecodedMesh& mesh, uint quadsPerSide, const Voxel& voxel, float z)
+{
+	for (uint gy = 0; gy < quadsPerSide; ++gy)
+		for (uint gx = 0; gx < quadsPerSide; ++gx)
+			addCeilingQuad(mesh, float(gx), float(gy), float(gx + 1), float(gy + 1), voxel, z);
+}
+
 } // namespace
 
 TEST(DynworldVegetationPlacementTest, DryFlatSoilIsAboveWaterCategory)
@@ -608,6 +629,107 @@ TEST(DynworldVegetationPlacementTest, MudMaterialAdmitted)
 	EXPECT_EQ(set.Groups[0].Material, MudMaterial);
 	EXPECT_EQ(set.Groups[0].Category, EVegetSurfaceCategory::UnderWater);
 	EXPECT_NEAR(totalArea(set), 4.f, 1e-4f);
+}
+
+TEST(DynworldVegetationPlacementTest, CliffMaterialFlatUpwardTopExcluded)
+{
+	// flat cliff top: not a cliff face, stays unplanted
+	TDecodedMesh mesh;
+	addSoilSurface(mesh, 2, makeRawVoxel(0, CliffMaterial), 1.f);
+	CVegetSurfaceTable table = makeSurfaceTable();
+
+	CDynVegetPlacementSet set;
+	computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+	EXPECT_TRUE(set.empty());
+}
+
+TEST(DynworldVegetationPlacementTest, SignedSlopeBoundsPerFacet)
+{
+	// flat up: 0 deg; wall: 90 deg; flat ceiling: 180 deg
+	{
+		TDecodedMesh mesh;
+		addSoilSurface(mesh, 2, makeRawVoxel(0, SoilMaterial), 1.f);
+		CDynVegetPlacementSet set;
+		CVegetSurfaceTable table = makeSurfaceTable();
+		computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+		ASSERT_EQ(set.Groups.size(), 1u);
+		for (const CVegetBucket& b : set.Groups[0].Buckets)
+		{
+			EXPECT_NEAR(b.SlopeMinDegrees, 0.f, 1e-3f);
+			EXPECT_NEAR(b.SlopeMaxDegrees, 0.f, 1e-3f);
+			EXPECT_GT(b.ZMax, DynWater::planeWorldZ());
+		}
+	}
+	{
+		TDecodedMesh mesh;
+		addWall(mesh, 0.f, 2.f, 1.f, 3.f, makeRawVoxel(0, SoilMaterial));
+		CDynVegetPlacementSet set;
+		CVegetSurfaceTable table = makeSurfaceTable();
+		computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+		ASSERT_EQ(set.Groups.size(), 1u);
+		for (const CVegetBucket& b : set.Groups[0].Buckets)
+		{
+			EXPECT_NEAR(b.SlopeMinDegrees, 90.f, 1e-3f);
+			EXPECT_NEAR(b.SlopeMaxDegrees, 90.f, 1e-3f);
+		}
+	}
+	{
+		TDecodedMesh mesh;
+		addCeilingSurface(mesh, 2, makeRawVoxel(0, SoilMaterial), 1.f);
+		CDynVegetPlacementSet set;
+		CVegetSurfaceTable table = makeSurfaceTable();
+		computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+		ASSERT_EQ(set.Groups.size(), 1u);
+		for (const CVegetBucket& b : set.Groups[0].Buckets)
+		{
+			EXPECT_NEAR(b.SlopeMinDegrees, 180.f, 1e-3f);
+			EXPECT_NEAR(b.SlopeMaxDegrees, 180.f, 1e-3f);
+		}
+	}
+}
+
+TEST(DynworldVegetationPlacementTest, DownwardCeilingFacetsAdmittedAboveAndBelowWater)
+{
+	// soil ceiling above water: admitted into the flat group (not steep), dry
+	{
+		TDecodedMesh mesh;
+		addCeilingSurface(mesh, 2, makeRawVoxel(0, SoilMaterial), 1.f);
+		CVegetSurfaceTable table = makeSurfaceTable();
+		CDynVegetPlacementSet set;
+		computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+
+		ASSERT_EQ(set.Groups.size(), 1u);
+		EXPECT_EQ(set.Groups[0].Category, EVegetSurfaceCategory::AboveWater);
+		EXPECT_FALSE(set.Groups[0].UnderWater);
+		EXPECT_NEAR(totalArea(set), 4.f, 1e-4f);
+	}
+	// cliff-material ceiling: admitted (only flat up-facing cliff tops are
+	// excluded; downward ceilings are handled by signed slope rules)
+	{
+		TDecodedMesh mesh;
+		addCeilingSurface(mesh, 2, makeRawVoxel(0, CliffMaterial), 1.f);
+		CVegetSurfaceTable table = makeSurfaceTable();
+		CDynVegetPlacementSet set;
+		computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+
+		ASSERT_EQ(set.Groups.size(), 1u);
+		EXPECT_EQ(set.Groups[0].Material, CliffMaterial);
+		EXPECT_EQ(set.Groups[0].Category, EVegetSurfaceCategory::AboveWater);
+		EXPECT_NEAR(totalArea(set), 4.f, 1e-4f);
+	}
+	// submerged soil ceiling: admitted as underwater
+	{
+		TDecodedMesh mesh;
+		addCeilingSurface(mesh, 2, makeRawVoxel(0, SoilMaterial), -1.f);
+		CVegetSurfaceTable table = makeSurfaceTable();
+		CDynVegetPlacementSet set;
+		computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+
+		ASSERT_EQ(set.Groups.size(), 1u);
+		EXPECT_EQ(set.Groups[0].Category, EVegetSurfaceCategory::UnderWater);
+		EXPECT_TRUE(set.Groups[0].UnderWater);
+		EXPECT_NEAR(totalArea(set), 4.f, 1e-4f);
+	}
 }
 
 TEST(DynworldVegetationPlacementTest, CliffMaterialAdmittedWhenSteepExcludedWhenFlat)

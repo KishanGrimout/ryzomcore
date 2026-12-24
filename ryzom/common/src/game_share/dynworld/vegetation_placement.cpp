@@ -20,6 +20,7 @@
 #include "environment_definition.h"
 #include "game_share/dynworld/dyn_water_defs.h"
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 
@@ -191,6 +192,7 @@ void computeVegetPlacements(const TDecodedMesh& mesh, const CVegetSurfaceTable& 
 		const bool steep = fabsf(normal.z) < 0.7f;
 		const float facetZ = (p0.z + p1.z + p2.z) / 3.f;
 		const bool underWater = facetZ < DynWater::planeWorldZ();
+		const float facetSlopeDeg = vegetNormalSlopeDegrees(normal);
 		EVegetSurfaceCategory category;
 		if (steep)
 		{
@@ -200,8 +202,11 @@ void computeVegetPlacements(const TDecodedMesh& mesh, const CVegetSurfaceTable& 
 		}
 		else
 		{
-			if (isCliff)
-				continue; // flat rock/ground is not a cliff face
+			// Flat cliff-material tops stay bare; downward-facing flat
+			// overhangs/ceilings are admitted (signed slope rules address
+			// them above 90 deg). Non-cliff flat facets keep the water split.
+			if (isCliff && normal.z > 0.7f)
+				continue;
 			category = underWater ? EVegetSurfaceCategory::UnderWater : EVegetSurfaceCategory::AboveWater;
 		}
 
@@ -220,6 +225,17 @@ void computeVegetPlacements(const TDecodedMesh& mesh, const CVegetSurfaceTable& 
 			bucket.Center.set((cellKey.X + 0.5f) * VegetBucketCellSize,
 				(cellKey.Y + 0.5f) * VegetBucketCellSize, 0.f);
 			bucket.SurfaceCenter.set(0.f, 0.f, 0.f);
+			bucket.ZMin = std::min(p0.z, std::min(p1.z, p2.z));
+			bucket.ZMax = std::max(p0.z, std::max(p1.z, p2.z));
+			bucket.SlopeMinDegrees = facetSlopeDeg;
+			bucket.SlopeMaxDegrees = facetSlopeDeg;
+		}
+		else
+		{
+			bucket.ZMin = std::min(bucket.ZMin, std::min(p0.z, std::min(p1.z, p2.z)));
+			bucket.ZMax = std::max(bucket.ZMax, std::max(p0.z, std::max(p1.z, p2.z)));
+			bucket.SlopeMinDegrees = std::min(bucket.SlopeMinDegrees, facetSlopeDeg);
+			bucket.SlopeMaxDegrees = std::max(bucket.SlopeMaxDegrees, facetSlopeDeg);
 		}
 		bucket.TriAreas.push_back(area);
 		bucket.TriCorners.push_back(p0);

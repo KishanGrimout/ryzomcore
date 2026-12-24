@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "nel/misc/config_file.h"
+#include "nel/misc/vector.h"
 
 #include "game_share/dynworld/mapgen/mapgen_params.h"
 
@@ -56,6 +57,54 @@ enum class EVegetSurfaceCategory : uint8
 	Falaise = 2,
 	Count = 3,
 };
+
+/**
+ * One `Veget` placement rule (docs/DYNWORLD_MICROVEG_RULES_PLAN.md):
+ * a microvegetation shape bound to a signed surface-slope range and an
+ * optional root-height range relative to the shared water plane.
+ *
+ * - Slope is in degrees between the landing facet normal and +Z:
+ *   0 = flat up-facing, 90 = vertical wall, >90 = overhanging/ceiling,
+ *   180 = flat ceiling.  The declared range [SlopeMin, SlopeMax] is the
+ *   true support (outside = 0).  Inside it, `SlopeBlend` feathers the weight
+ *   inward from both edges: 0 at SlopeMin/SlopeMax, linear to 1 at
+ *   SlopeMin+blend / SlopeMax-blend, 1 in between, where
+ *   blend = min(SlopeBlend, (SlopeMax-SlopeMin)/2).  `SlopeBlend = 0` is a
+ *   hard gate (1 throughout the declared range).
+ * - Height is the instance root Z minus DynWater::planeWorldZ(), in metres:
+ *   negative underwater, 0 at the water surface, positive above water.
+ *   Absent (`HasHeight == false`) means no height restriction; present is a
+ *   uniform gate: weight 1 inside [HeightMin, HeightMax], 0 outside.
+ * - Density multiplies the species' stock CVegetable density (local copy).
+ */
+struct CVegetRule
+{
+	/// Normalized shape key: trimmed, optional `.veget` stripped, lower-case.
+	std::string ShapeName;
+	float SlopeMin = 0.f;
+	float SlopeMax = 90.f;
+	float SlopeBlend = 5.f;
+	bool HasHeight = false;
+	float HeightMin = 0.f;
+	float HeightMax = 0.f;
+	float Density = 1.f;
+};
+
+/// Signed slope angle in degrees of a facet normal relative to +Z (0..180).
+float vegetNormalSlopeDegrees(const NLMISC::CVector& normal);
+
+/// Declared inclusive slope support [outMin, outMax] (clamped to 0..180).
+void vegetRuleSlopeSupport(const CVegetRule& rule, float& outMin, float& outMax);
+
+/// Combined rule weight in [0,1] for one instance (slope feather * height gate).
+float evaluateVegetRuleWeight(const CVegetRule& rule, const NLMISC::CVector& normal,
+	float heightRelativeToWater);
+
+/// Cheap feasibility test: can any facet whose slope lies in
+/// [slopeMinDeg, slopeMaxDeg] and whose height (relative to water) lies in
+/// [heightMinRel, heightMaxRel] receive a non-zero weight under the rule?
+bool vegetRuleOverlapsRanges(const CVegetRule& rule, float slopeMinDeg, float slopeMaxDeg,
+	float heightMinRel, float heightMaxRel);
 
 /**
  * One flora-list entry: sheet id plus the authored placement parameters
@@ -136,6 +185,9 @@ public:
 	// @}
 
 	/// \name Client-side microvegetation species whitelists (dyn landscape).
+	/// Deprecated compatibility fallback: superseded by the unified `Veget`
+	/// placement rules below whenever that var is declared. Strippable once
+	/// no cfg declares only these vars.
 	/// Optional: when none of the three vars is declared the legacy
 	/// unfiltered behavior applies (every species of the resolved desc is
 	/// planted on every plantable facet). When any var is declared, each
@@ -145,13 +197,25 @@ public:
 	/// ".veget" suffix.
 	/// The whitelist category is selected water-state first: a submerged
 	/// facet (flat OR steep) uses VegetUnderWater, a dry steep facet
-	/// VegetFalaise, a dry flat facet VegetAboveWater — so a submerged cliff
+	/// VegetFalaise, a dry flat facet VegetAboveWater - so a submerged cliff
 	/// plants underwater species even though its desc resolved through the
 	/// falaise (side-texture) lists.
 	// @{
 	bool hasVegetSpeciesFilters() const { return m_hasVegetSpeciesFilters; }
 	const std::vector<std::string>& getVegetSpeciesFilter(EVegetSurfaceCategory category) const;
 	bool allowsVegetSpecies(EVegetSurfaceCategory category, const std::string& shapeName) const;
+	// @}
+
+	/// \name Unified microvegetation placement rules (`Veget` cfg list).
+	/// When `Veget` is declared it supersedes the legacy Veget* whitelists
+	/// (the legacy vars are ignored; a warning is logged when both forms are
+	/// present). Shapes without a matching rule plant nothing in unified mode.
+	/// Matching uses the same case-insensitive, optional-`.veget` shape key.
+	// @{
+	bool hasVegetRules() const { return m_hasVegetRules; }
+	const std::vector<CVegetRule>& getVegetRules() const { return m_vegetRules; }
+	/// First rule matching shapeName (normalized), or nullptr.
+	const CVegetRule* findVegetRule(const std::string& shapeName) const;
 	// @}
 
 	const CMapgenParams& getMapgenParams() const { return m_mapgenParams; }
@@ -225,11 +289,15 @@ private:
 	std::vector<std::string> m_vegetAboveWater;
 	std::vector<std::string> m_vegetUnderWater;
 	std::vector<std::string> m_vegetFalaise;
+	bool m_hasVegetRules = false;
+	std::vector<CVegetRule> m_vegetRules;
 
 	CMapgenParams m_mapgenParams;
 
 	/// Parses one flora list var into entries + the derived flat id vector.
 	void parseFloraList(const char* varName, std::vector<CFloraEntry>& entries, std::vector<uint32>& sheetIds);
+	/// Parses the unified `Veget` rule list into m_vegetRules.
+	void parseVegetRuleList(NLMISC::CConfigFile::CVar& var);
 
 	std::vector<CFloraEntry> m_bigFlora;
 	std::vector<CFloraEntry> m_smallFlora;
