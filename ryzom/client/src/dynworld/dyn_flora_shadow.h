@@ -89,6 +89,10 @@ public:
 	/// CTransformShape instances are still alive.
 	void				releaseFromGroup(NL3D::UInstanceGroup *group);
 
+	/// Disable and forget one active caster shape (targeted removal of a
+	/// single flora instance). Must be called while the shape is alive.
+	void				releaseShape(NL3D::CTransformShape *shape);
+
 	/// Disable and forget every active caster.
 	void				releaseAll();
 

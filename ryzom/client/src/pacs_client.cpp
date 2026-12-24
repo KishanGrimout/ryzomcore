@@ -99,6 +99,10 @@ void initPACS(const char* rbank, const char* gr, NLMISC::IProgressCallback &/* p
 		GR = new CDynGlobalRetriever((CDynRetrieverBank*)RB, CDynContinent::MAP);
 		((CDynGlobalRetriever*)GR)->initAll(false);	// don't init instances as we serialized them
 		PACS = new CDynMoveContainer (((CDynGlobalRetriever*)GR), 16, 16, RYZOM_ENTITY_SIZE_MAX, 2, NELPACS_DEFAULT_MAX_TEST_ITERATION, NELPACS_DEFAULT_OT_SIZE);
+		// DYN-PACS (strippable once validated, docs/DYNWORLD_FLORA_PACS_COLLISION_PLAN.md D4):
+		// flora primitives are inserted in WI0, so register the static world image.
+		if (PACS)
+			PACS->setAsStatic(staticWI);
 		return;
 	}
 

@@ -115,6 +115,11 @@ public:
 	/// Refresh the flora shadow caster selection when due for \a viewPos.
 	void			updateFloraShadow(const NLMISC::CVector &viewPos);
 
+	/// Targeted flora voxel edit (D5): create/remove the visual instance and
+	/// its PACS primitive for a single Object voxel in the owning sector IG.
+	void			addPlantAtVoxel(const TVoxelPos &voxelPos);
+	void			removePlantAtVoxel(const TVoxelPos &voxelPos);
+
 
 private:
 	NL3D::UScene			*_Scene;

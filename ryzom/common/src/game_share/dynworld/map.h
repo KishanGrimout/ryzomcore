@@ -111,11 +111,12 @@ public:
 	// docs/PLAYER_WALL_CLIFF_COLLISION_PLAN.md) -------------------------------
 
 	// Voxels block movement when they are neither Air (empty) nor Liquid
-	// (wading); Object voxels block like Raw (blanket rule, see the plan §6).
+	// (wading). Object voxels are flora identity markers, not collision:
+	// their blocking comes from the plant's PACS primitive instead.
 	static bool isBlockingVoxel(Voxel voxel)
 	{
 		Voxel::Type type = voxel.getType();
-		return type != Voxel::Air && type != Voxel::Liquid;
+		return type != Voxel::Air && type != Voxel::Liquid && type != Voxel::Object;
 	}
 
 	// --- iso-level collision semantics (plan B7) ---------------------------
@@ -148,15 +149,14 @@ public:
 		return static_cast<float>(voxel.getDensity());
 	}
 
-	// density of a voxel in the blocking field: the same field plus the
-	// blanket Object-solid rule (an Object voxel is an explicit cell solid)
-	// and Liquid never blocking (wading)
+	// density of a voxel in the blocking field: the natural ground density,
+	// with Liquid never blocking (wading) and Object never blocking (its
+	// collision comes from the plant's PACS primitive, not the voxel cell)
 	static float getBlockingFieldDensity(Voxel voxel)
 	{
 		switch (voxel.getType())
 		{
 		case Voxel::Object:
-			return static_cast<float>(Voxel::MaxDensity);
 		case Voxel::Liquid:
 			return 0.f;
 		default:

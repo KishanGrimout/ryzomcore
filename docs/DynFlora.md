@@ -504,3 +504,87 @@ to mapgen, with the P6 follow-up simplifications below:
   parse/default/invalid-entry), and the shipped-cfg pins in
   `ShippedEnvironmentCfgsParseWithFloraData` (lakes list sizes/modes, halved
   footprint values, MicroLife mode counts).
+
+## 11. PACS collision of the plant shape (2026-12-19, issue #27 / DYNWORLD_FLORA_PACS_COLLISION_PLAN)
+
+Since issue #27 the `Voxel::Object` cell of a plant is **not solid** anymore
+(`CMapBase::isBlockingVoxel`/`getBlockingFieldDensity` map `Object → 0`,
+`docs/VoxelTerrainCollision.md` §6.14): the cell is only the plant's identity
+marker (sheet id) and placement root. The plant's collision is its **PACS
+primitive block** (`.pacs_prim`, usually a single `_2DOrientedCylinder`,
+`OBSTACLE 1`, `NotATrigger`), created client-side by the dyn code:
+
+- **Creation** (`CDynLandscapeIGManager::loadZoneIG`,
+  `CDynInstanceGroupUser`): the dyn IG bypasses `IGCallbacks->addIG` and
+  mirrors the stock `instanceGroupAdded` prim math — `PacsPrims` lookup by
+  lowercased shape stem, instance matrix → PACS coords, `getInstanceScale`,
+  `addCollisionnablePrimitiveBlock(pb, 0, 1, &addedPrims, angle, pos,
+  dontSnapToGround, scale)`, `+2.0f` z-ext for obstacle non-trigger prims,
+  size warning vs `RYZOM_PACS_PRIMITIVE_SIZE_MAX`. The dyn `initPACS` branch
+  marks WI0 static (`pacs_client.cpp`, shared file, strippable marker, plan
+  D4) so the prims participate in entity sweeps.
+- **Prim-vs-prim collision was inert: dyn move container grid (root cause,
+  found live 2026-12-23)**: the dyn global retriever never adds instances, so
+  its bbox stays Null (-FLT_MAX). The stock `CMoveContainer` grid math then
+  computes cell indices through an int overflow and the cell loops never run:
+  **no primitive is ever inserted into a cell**, so prim-vs-prim collision is
+  inert — flora prims were created correctly and the player prim moved through
+  PACS, but nothing ever blocked. Fix (dyn-owned,
+  `CDynMoveContainer::initDynGrid`): a large fixed grid (±1000 km, 16×16
+  cells) plus `_PrimitiveMaxSize = 100` so the left X-walk bound covers
+  scaled big flora (needs ≥ 2× the largest flora radius). The X-sorted cell
+  lists self-limit the scan, so large cells are correct and cheap. Verified
+  live: walking into plants now blocks on the trunk cylinder. Note: the
+  player prim (`CUserEntity`, `user_entity.cpp:320`) is created with
+  `Slide` reaction and `collisionMask = MaskColPlayer|MaskColNpc|MaskColDoor`
+  already, so no entity-side mask change was needed for the player.
+- **Flora prim masks (issue #27)**: the shipped `.pacs_prim` blocks carry
+  `COLLISION_MASK 0`, so NPC entity prims (occlusion `MaskColNpc`, collision
+  `MaskColNone`) never pair with flora prims. `createPrimsForInstance` ORs
+  `MaskColPlayer | MaskColNpc | MaskColDoor` into each created flora prim's
+  `CollisionMask` so NPC sweeps pair with flora too (the player prim pairs
+  through its own mask either way).
+- **Registry** (plan D3): per instance group, parallel `_InstanceVoxels`
+  (voxel pos per instance index), a voxel → (sector, index) map, and the
+  per-instance prim list captured from `addedPrims`. No `UserData` identity,
+  no block copy — destruction is voxel-centric (plan D6).
+- **Targeted destruction** (plan D5): `CDynLandscapeUser::voxelTouched`
+  watches Object transitions — `Object → non-Object` removes the scene
+  instance (`scene.deleteInstance` + null `_Instances[i]`), removes the
+  registered prims (`PACS->removePrimitive`), releases the flora-shadow
+  shape (`CDynFloraShadowSelector::releaseShape`) and cleans the registry;
+  `non-Object → Object` creates the single instance + prims; a same-slot
+  sheet-id change is remove+add. Full-sector rebuild is rejected.
+- **Missing-prim fallback (plan D7)**: the 16 `lakes.cfg` `tr_*` water
+  species refs without a `.pacs_prim`/list entry (asset audit §4) get **no
+  prim and no collision** — no default cylinder is invented for water
+  plants, and the Object cell itself no longer blocks either. No crash.
+- **Server parity (plan P4, deferred 2026-12-19)**: not implemented. The
+  server cannot map sheet id → shape stem (`CPlantSheet` is client-only
+  code) and `pipeline/shard_dev` carries no plant sheets / `.pacs_prim`
+  assets. The D8 gate is settled by code inspection: gpm2's entity prim is
+  NC with `setObstacle(false)`, so `evalNCPrimitiveCollision` cannot block
+  on obstacle prims (`docs/VoxelTerrainCollision.md` §6.15) — server
+  blocking needs the `setObstacle(true)` adjustment plus runtime
+  validation when P4 resumes.
+- **Single-voxel visual attach — HRC freeze root cause (found live
+  2026-12-24)**: when a plant Object voxel is placed at runtime
+  (`voxelTouched` non-Object → Object, or the `dyn_setvoxel Object <sheetId>` debug
+  command), the new `CTransformShape` was linked to the IG `_Root`
+  without unfreezing it first. The root was `freezeHRC()`'d at the end of
+  the sector load (`CInstanceGroup::addToSceneWhenAllShapesLoaded` →
+  `freezeHRC()` → `_Root->freezeHRC()`, `nel/src/3d/scene_group.cpp:817-818`
+  / `1207-1210`), so the HRC traversal was cached and the newly linked
+  child was never rendered — the plant had collision but no visual.
+  Fix (`CDynInstanceGroupUser::attachInstanceToScene`, dyn-owned): unfreeze
+  the parent → link the shape → `shape->freezeHRC()` → re-freeze the
+  parent, so the parent's traversal includes the frozen new child. `_Root`
+  has `DontUnfreezeChildren=true` (`createRoot`, `scene_group.cpp:517`), so
+  unfreezing it does not touch the already-frozen sector instances.
+  Validated live 2026-12-24: `/dyn_setvoxel Air` + `/dyn_setvoxel Object <id>`
+  restores both visual and collision immediately.
+- **Runtime validation**: walking into plants blocks on the trunk cylinder
+  (grid fix, 2026-12-23); destroy (`/dyn_setvoxel Air`) removes visual +
+  collision immediately; re-place (`/dyn_setvoxel Object <id>`) restores both after
+  the HRC fix (2026-12-24). Sector streaming leak check: prim counts
+  stable across load/unload cycles (no growth observed).

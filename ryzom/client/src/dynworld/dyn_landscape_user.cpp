@@ -246,6 +246,7 @@ private:
 CDynLandscapeUser::CDynLandscapeUser(NL3D::UScene *scene)
 	: NL3D::CLandscapeUser(&((CSceneUser*)scene)->getScene(), DynLandscapeModelId)
 	, m_map(nullptr)
+	, m_igScene(scene)
 {
 	m_igManager.init(scene);
 }
@@ -253,8 +254,9 @@ CDynLandscapeUser::CDynLandscapeUser(NL3D::UScene *scene)
 // ***************************************************************************
 CDynLandscapeUser::~CDynLandscapeUser()
 {
-	m_igManager.getFloraShadowSelector().releaseAll();
-	m_map->unregisterVoxelListener(this);
+	m_igManager.reset();
+	if (m_map != nullptr)
+		m_map->unregisterVoxelListener(this);
 }
 
 
@@ -1857,7 +1859,8 @@ void CDynLandscapeUser::removeAllZones()
 	}
 
 	// Then do a full clear
-	m_igManager.getFloraShadowSelector().releaseAll();
+	m_igManager.reset();
+	m_igManager.init(m_igScene);
 	_Landscape->getLandscape().clear();
 	_ZoneManager.clear();
 }
@@ -2149,6 +2152,25 @@ float CDynLandscapeUser::getRayCollision(const NLMISC::CVector &start, const NLM
 // ***************************************************************************
 void CDynLandscapeUser::voxelTouched(const TVoxelPos& voxelPos, Voxel voxelBefore, Voxel voxelAfter)
 {
+	if (voxelBefore != voxelAfter)
+	{
+		const bool beforeObject = voxelBefore.getType() == Voxel::Object;
+		const bool afterObject = voxelAfter.getType() == Voxel::Object;
+		if (beforeObject && !afterObject)
+		{
+			m_igManager.removePlantAtVoxel(voxelPos);
+		}
+		else if (!beforeObject && afterObject)
+		{
+			m_igManager.addPlantAtVoxel(voxelPos);
+		}
+		else if (beforeObject && afterObject && voxelBefore.getSheetId() != voxelAfter.getSheetId())
+		{
+			// Same voxel slot switched to another plant sheet.
+			m_igManager.removePlantAtVoxel(voxelPos);
+			m_igManager.addPlantAtVoxel(voxelPos);
+		}
+	}
 	if (	voxelBefore != voxelAfter
 		&& (voxelBefore.getType() == Voxel::Raw || voxelAfter.getType() == Voxel::Raw))
 	{
