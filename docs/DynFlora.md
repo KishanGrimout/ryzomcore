@@ -567,7 +567,24 @@ primitive block** (`.pacs_prim`, usually a single `_2DOrientedCylinder`,
   on obstacle prims (`docs/VoxelTerrainCollision.md` §6.15) — server
   blocking needs the `setObstacle(true)` adjustment plus runtime
   validation when P4 resumes.
-- **Runtime validation still pending** (plan P0/P2): walk into a big flora
-  trunk (cylinder block, not full cell), middle-button destroy/re-place
-  (visual + collision gone/restored immediately), sector streaming
-  unload/reload without prim or scene-instance leaks.
+- **Single-voxel visual attach — HRC freeze root cause (found live
+  2026-12-24)**: when a plant Object voxel is placed at runtime
+  (`voxelTouched` non-Object → Object, or the `dyn_placeplant` debug
+  command), the new `CTransformShape` was linked to the IG `_Root`
+  without unfreezing it first. The root was `freezeHRC()`'d at the end of
+  the sector load (`CInstanceGroup::addToSceneWhenAllShapesLoaded` →
+  `freezeHRC()` → `_Root->freezeHRC()`, `nel/src/3d/scene_group.cpp:817-818`
+  / `1207-1210`), so the HRC traversal was cached and the newly linked
+  child was never rendered — the plant had collision but no visual.
+  Fix (`CDynInstanceGroupUser::attachInstanceToScene`, dyn-owned): unfreeze
+  the parent → link the shape → `shape->freezeHRC()` → re-freeze the
+  parent, so the parent's traversal includes the frozen new child. `_Root`
+  has `DontUnfreezeChildren=true` (`createRoot`, `scene_group.cpp:517`), so
+  unfreezing it does not touch the already-frozen sector instances.
+  Validated live 2026-12-24: `/dyn_setvoxel Air` + `/dyn_placeplant <id>`
+  restores both visual and collision immediately.
+- **Runtime validation**: walking into plants blocks on the trunk cylinder
+  (grid fix, 2026-12-23); destroy (`/dyn_setvoxel Air`) removes visual +
+  collision immediately; re-place (`/dyn_placeplant`) restores both after
+  the HRC fix (2026-12-24). Sector streaming leak check: prim counts
+  stable across load/unload cycles (no growth observed).

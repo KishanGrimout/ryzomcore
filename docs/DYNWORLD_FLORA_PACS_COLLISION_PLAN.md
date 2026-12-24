@@ -3,12 +3,13 @@
 > **Status: active plan, authored 2026-12-19** (GitHub issue
 > [#27](https://github.com/KishanGrimout/ryzomcore/issues/27)).
 > Implementation on branch `docs/flora-pacs-collision-plan`: client side
-> (P1-P3 code, D1-D9) complete and **validated live 2026-12-23** (walking
-> into plants blocks on the trunk cylinder; root cause was the dyn move
-> container grid, `docs/VoxelTerrainCollision.md` §6.16); full dynworld test
-> set green, client + server build clean. **P4 server parity deferred**
-> (blockers and D8 gate outcome in §7 progress log); remaining runtime
-> checks (destroy/re-place, sector streaming) still pending.
+> (P1-P3 code, D1-D9) complete and **validated live 2026-12-23/24** (walking
+> into plants blocks on the trunk cylinder — root cause was the dyn move
+> container grid, `docs/VoxelTerrainCollision.md` §6.16; destroy/re-place
+> restores visual + collision — root cause was the frozen HRC traversal,
+> `docs/DynFlora.md` §11); full dynworld test set green (16/16), client +
+> server build clean. **P4 server parity deferred** (blockers and D8 gate
+> outcome in §7 progress log).
 >
 > **Plan doc** (decisions, phases, acceptance criteria, progress). System
 > knowledge lives in the system docs this plan builds on and must not
@@ -525,3 +526,26 @@ self-limit the scan, so large cells are correct and cheap. The
 validation. **Validated live 2026-12-23: walking into plants blocks on the
 trunk cylinder.** Knowledge in `docs/DynFlora.md` §11 and
 `docs/VoxelTerrainCollision.md` §6.16.
+
+### 2026-12-24 — Single-voxel visual attach: frozen HRC traversal root cause — VALIDATED WORKING
+
+The destroy test passed (`/dyn_setvoxel Air` removes visual + collision
+immediately), but re-place (`/dyn_placeplant <sheetId>`) created the PACS
+prim (collision worked) without the visual. Debug logging showed the attach
+path succeeded (`_Root` valid, `linked=1`, `attachOk=1`) — the shape was
+created and linked but never rendered. Root cause: the IG `_Root` was
+`freezeHRC()`'d at the end of the sector load
+(`CInstanceGroup::addToSceneWhenAllShapesLoaded` → `freezeHRC()` →
+`_Root->freezeHRC()`, `nel/src/3d/scene_group.cpp:817-818` / `1207-1210`),
+so the HRC traversal was cached and the newly linked child was never in
+the render traversal.
+
+Fix (`CDynInstanceGroupUser::attachInstanceToScene`, dyn-owned): unfreeze
+the parent → link the shape → `shape->freezeHRC()` → re-freeze the parent.
+`_Root` has `DontUnfreezeChildren=true` (`createRoot`,
+`scene_group.cpp:517`), so unfreezing it does not touch the already-frozen
+sector instances. The `dyn_placeplant <sheetId>` debug command was added
+(strippable test helper) to place a plant Object voxel at the empty voxel
+under cursor. **Validated live 2026-12-24: `/dyn_setvoxel Air` +
+`/dyn_placeplant <id>` restores both visual and collision immediately.**
+All 16 dynworld test suites green. Knowledge in `docs/DynFlora.md` §11.
