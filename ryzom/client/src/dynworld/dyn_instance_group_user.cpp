@@ -915,17 +915,33 @@ bool CDynInstanceGroupUser::attachInstanceToScene(uint index)
 	if (driver != NULL && shape->Shape != NULL)
 		shape->Shape->flushTextures(*driver, _SelectedTexture);
 
+	// The IG root (and each instance) was freezeHRC()'d at the end of the
+	// sector load (CInstanceGroup::addToSceneWhenAllShapesLoaded ->
+	// freezeHRC() -> _Root->freezeHRC(), nel/src/3d/scene_group.cpp:817-818/
+	// 1207-1210). The HRC traversal is cached, so a child linked without
+	// unfreezing the parent first would never be rendered. _Root has
+	// DontUnfreezeChildren=true (createRoot, scene_group.cpp:517), so
+	// unfreezing it does not touch the already-frozen instances. The correct
+	// order is: unfreeze parent -> link -> freeze the new shape -> re-freeze
+	// the parent, so the parent's traversal includes the frozen new child.
 	bool linked = false;
+	CTransform *newParent = NULL;
 	if (info.nParent != -1 && info.nParent >= 0
 		&& (uint32)info.nParent < _InstanceGroup._Instances.size()
 		&& _InstanceGroup._Instances[info.nParent] != NULL)
 	{
-		_InstanceGroup._Instances[info.nParent]->hrcLinkSon(shape);
-		linked = true;
+		newParent = _InstanceGroup._Instances[info.nParent];
 	}
 	else if (_InstanceGroup._Root != NULL)
 	{
-		_InstanceGroup._Root->hrcLinkSon(shape);
+		newParent = _InstanceGroup._Root;
+	}
+	if (newParent != NULL)
+	{
+		newParent->unfreezeHRC();
+		newParent->hrcLinkSon(shape);
+		shape->freezeHRC();
+		newParent->freezeHRC();
 		linked = true;
 	}
 	if (!linked)
@@ -946,7 +962,6 @@ bool CDynInstanceGroupUser::attachInstanceToScene(uint index)
 	// Dyn flora instances have no clusters: they are tested against the IG's
 	// cluster system, like the stock cluster-less instances.
 	shape->setClusterSystem(_InstanceGroup._ClusterSystemForInstances);
-	shape->freezeHRC();
 	return true;
 }
 

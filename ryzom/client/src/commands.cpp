@@ -5687,6 +5687,23 @@ NLMISC_COMMAND(dyn_addvoxel, "Set the voxel on the selected one", "<type> <densi
 	return true;
 }
 
+// DYN-PACS (issue #27, strippable test helper for
+// docs/DYNWORLD_FLORA_PACS_COLLISION_PLAN.md): place a plant Object voxel
+// (sheet id) at the empty voxel under cursor - enables the destroy/re-place
+// validation (the Object cell goes in the air cell above the soil, like
+// mapgen).
+NLMISC_COMMAND(dyn_placeplant, "Place a plant Object voxel (sheet id) at the empty voxel under cursor", "<sheetId>")
+{
+	if (args.size() < 1) return false;
+	uint sheetId;
+	fromString(args[0], sheetId);
+	Voxel voxel;
+	voxel.setType(Voxel::Object);
+	voxel.setSheetId(sheetId);
+	CDynContinent::MAP->setVoxelAt(CDynContinent::MAP->emptyVoxelUnderCursor(), voxel);
+	return true;
+}
+
 NLMISC_COMMAND(dyn_voxelselection, "Activate/deactivate/toggle voxel selection", "[on,off]")
 {
 	if (args.empty())
