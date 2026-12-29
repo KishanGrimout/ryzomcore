@@ -86,8 +86,9 @@ listed below.
   0..8 range guard lives in the shared `commands.cpp` which stays out of the
   dynworld footprint.)
 - Texture variation: `dyn_texturevariations [<groups> [<cellSize>]]` — inspect/
-  tune the mesh texture-variation split (default 16 groups; applies to newly
-  generated meshes). `dyn_variationdebug` — toggles fragment mode 9, coloring
+  tune the mesh texture-variation split (default 32 groups; cell size auto-aligns
+  to `TextureDensity` unless a manual lod0-voxel override is supplied, 0 = auto;
+  applies to newly generated meshes). `dyn_variationdebug` — toggles fragment mode 9, coloring
   each patch by the bound tile's index inside its material's variation pool:
   two adjacent patches with the SAME color render the SAME texture (fold
   collision / region-seam repeat); dark gray = unbound. `dyn_variationpools` —

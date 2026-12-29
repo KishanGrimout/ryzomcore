@@ -100,11 +100,24 @@ public:
 	// resolutions of one another), so adjacent slots use distinct tiles
 	// without any per-surface state.
 	static uint s_variationGroups;
-	static uint s_variationCellVoxels; // in lod0 voxels (1 lod0 voxel = 0.5 m)
+	// Manual override of the variation cell side in lod0 voxels (1 lod0 voxel
+	// = 0.5 m). 0 = automatic: the cell side follows the effective
+	// TextureDensity so cell borders stay on the texture repeat grid.
+	static uint s_variationCellVoxelsOverride;
 	// Live override of the diffuse texture density in pixels per metre
 	// (dyn_texturedensity debug command). 0 = use each environment's cfg
-	// TextureDensity; > 0 applies to newly bound meshes.
+	// TextureDensity; > 0 applies to newly generated meshes.
 	static float s_textureDensityOverride;
+
+	/// Effective diffuse density (px/m) for a biome: live override, else the
+	/// environment cfg TextureDensity, else the default.
+	static float textureDensityForBiome(Voxel::BiomeType biome);
+	/// World-space variation cell side in metres for a biome. Auto mode
+	/// aligns the cell to the 256px-domain texture repeat grid: the smallest
+	/// integer multiple of 256 / density that is at least 1 m (so 2 m at
+	/// density 128, 4 m at 64, 1 m at 256 and above); a manual
+	/// s_variationCellVoxelsOverride wins.
+	static float variationCellMetersForBiome(Voxel::BiomeType biome);
 	// Far lods keep a single slot per family (variation disabled there).
 	// Clamping to >= 1 also guards mesh generation against a zero-sized
 	// submesh array when the split is tuned off entirely.

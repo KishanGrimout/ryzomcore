@@ -500,13 +500,10 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 
 			// Diffuse texture density in pixels per metre
 			// (docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md D1): live debug
-			// override wins, else the environment cfg TextureDensity.
-			const CEnvironmentDefinition* envDef = CMaterialLibrary::instance().getEnvironmentDef(submesh->m_materialBiome);
-			float textureDensity = CRegionMesh::s_textureDensityOverride > 0.f
-				? CRegionMesh::s_textureDensityOverride
-				: (envDef != nullptr ? envDef->getTextureDensity() : CEnvironmentDefinition::DefaultTextureDensity);
-			if (!(textureDensity > 0.f))
-				textureDensity = CEnvironmentDefinition::DefaultTextureDensity;
+			// override wins, else the environment cfg TextureDensity. Shared
+			// with the variation-cell alignment so cell borders stay on the
+			// texture repeat grid.
+			const float textureDensity = CRegionMesh::textureDensityForBiome(submesh->m_materialBiome);
 
 			// Per-submesh repeat factor = TextureDensity / boundTilePixels, so
 			// every bound texture renders at equal pixel density. 128px tiles
@@ -936,22 +933,26 @@ NLMISC_COMMAND(dyn_shadow, "Log dyn landscape shadow receiver state and last-fra
 }
 
 // Texture variation tuning: each (biome, material) surface of a newly
-// generated mesh is carved into world-space 1 m-aligned cells of
-// s_variationCellVoxels lod0 voxels; cells land in s_variationGroups
-// texture-variant slots through the steepness-gated torus slot tables
-// (see region_mesh.cpp + docs/DynLandscapeTextureVariations.md):
-// no two adjacent cells share a slot, hence no texture, while the family
-// has enough variants. Tight slot counts or solver failure degrade to the
-// structureless cell hash. 0 or 1 group disables the split
-// (one variant per surface). Applies to newly generated meshes only.
-NLMISC_COMMAND(dyn_texturevariations, "Set/inspect the mesh texture variation split", "[<groups> [<cellSizeInLod0Voxels>]]")
+// generated mesh is carved into world-space cells whose side follows the
+// effective TextureDensity (smallest integer multiple of the 256px-domain
+// texture repeat >= 1 m; s_variationCellVoxelsOverride can force a size in
+// lod0 voxels); cells land in s_variationGroups texture-variant slots
+// through the steepness-gated torus slot tables (see region_mesh.cpp +
+// docs/DynLandscapeTextureVariations.md): no two adjacent cells share a
+// slot, hence no texture, while the family has enough variants. Tight slot
+// counts or solver failure degrade to the structureless cell hash. 0 or 1
+// group disables the split (one variant per surface). Applies to newly
+// generated meshes only.
+NLMISC_COMMAND(dyn_texturevariations, "Set/inspect the mesh texture variation split", "[<groups> [<cellSizeInLod0Voxels|0=auto>]]")
 {
 	const uint groups = CRegionMesh::s_variationGroups;
-	const uint cellVoxels = CRegionMesh::s_variationCellVoxels;
+	const uint cellOverride = CRegionMesh::s_variationCellVoxelsOverride;
 	if (args.empty())
 	{
-		nlinfo("DYNTEXTURE: groups=%u cellVoxels=%u (lod1 groups=%u, lod2 groups=%u)",
-			groups, cellVoxels, CRegionMesh::s_variationGroupCount(1), CRegionMesh::s_variationGroupCount(2));
+		nlinfo("DYNTEXTURE: groups=%u cellVoxels=%s (manual override in lod0 voxels; auto follows TextureDensity; lod1 groups=%u, lod2 groups=%u)",
+			groups,
+			cellOverride > 0 ? (std::to_string(cellOverride) + " manual").c_str() : "auto (repeat-aligned)",
+			CRegionMesh::s_variationGroupCount(1), CRegionMesh::s_variationGroupCount(2));
 		return true;
 	}
 	uint newGroups = 0;
@@ -966,14 +967,18 @@ NLMISC_COMMAND(dyn_texturevariations, "Set/inspect the mesh texture variation sp
 	{
 		uint newCellVoxels = 0;
 		fromString(args[1], newCellVoxels);
-		if (newCellVoxels < 1 || newCellVoxels > 64)
+		if (newCellVoxels > 64)
 		{
-			nlinfo("DYNTEXTURE: invalid cell size %u (1..64 lod0 voxels)", newCellVoxels);
+			nlinfo("DYNTEXTURE: invalid cell size %u (0 = auto, or 1..64 lod0 voxels)", newCellVoxels);
 			return false;
 		}
-		CRegionMesh::s_variationCellVoxels = newCellVoxels;
+		CRegionMesh::s_variationCellVoxelsOverride = newCellVoxels;
 	}
-	nlinfo("DYNTEXTURE: groups=%u cellVoxels=%u (applies to newly generated meshes)", CRegionMesh::s_variationGroups, CRegionMesh::s_variationCellVoxels);
+	nlinfo("DYNTEXTURE: groups=%u cellVoxels=%s (applies to newly generated meshes)",
+		CRegionMesh::s_variationGroups,
+		CRegionMesh::s_variationCellVoxelsOverride > 0
+			? (std::to_string(CRegionMesh::s_variationCellVoxelsOverride) + " manual").c_str()
+			: "auto (repeat-aligned)");
 	return true;
 }
 
@@ -998,12 +1003,11 @@ NLMISC_COMMAND(dyn_texturedensity, "Set/inspect the diffuse texture density in p
 			const CEnvironmentDefinition* envDef = lib.getEnvironmentDef(envId);
 			if (envDef == nullptr)
 				continue;
-			const float density = CRegionMesh::s_textureDensityOverride > 0.f
-				? CRegionMesh::s_textureDensityOverride
-				: envDef->getTextureDensity();
-			nlinfo("DYNTEXTURE: env %u '%s': cfg=%g px/m effective=%g px/m (128px patch atlas=%g m with %g m quadrants, 256px tile=%g m)",
+			const float density = CRegionMesh::textureDensityForBiome((Voxel::BiomeType)envId);
+			const float cellMeters = CRegionMesh::variationCellMetersForBiome((Voxel::BiomeType)envId);
+			nlinfo("DYNTEXTURE: env %u '%s': cfg=%g px/m effective=%g px/m (128px patch atlas=%g m with %g m quadrants, 256px tile=%g m, variation cell=%g m)",
 				envId, envDef->getName(), envDef->getTextureDensity(), density,
-				256.f / density, 128.f / density, 256.f / density);
+				256.f / density, 128.f / density, 256.f / density, cellMeters);
 		}
 		return true;
 	}
@@ -1016,10 +1020,10 @@ NLMISC_COMMAND(dyn_texturedensity, "Set/inspect the diffuse texture density in p
 	}
 	CRegionMesh::s_textureDensityOverride = newDensity;
 	if (newDensity > 0.f)
-		nlinfo("DYNTEXTURE: density=%g px/m (live override; 128px patch atlas=%g m with %g m quadrants, 256px tile=%g m; applies to newly bound meshes)",
+		nlinfo("DYNTEXTURE: density=%g px/m (live override; 128px patch atlas=%g m with %g m quadrants, 256px tile=%g m; variation cells follow density; applies to newly generated meshes, run dyn_regenmesh)",
 			newDensity, 256.f / newDensity, 128.f / newDensity, 256.f / newDensity);
 	else
-		nlinfo("DYNTEXTURE: density override cleared (per-environment cfg; applies to newly bound meshes)");
+		nlinfo("DYNTEXTURE: density override cleared (per-environment cfg; variation cells follow density; applies to newly generated meshes, run dyn_regenmesh)");
 	return true;
 }
 

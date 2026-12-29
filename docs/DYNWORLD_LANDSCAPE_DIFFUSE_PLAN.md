@@ -44,8 +44,9 @@ debug command.
 - **Repeat is global, not per texture.** One scale uniform per region draw; all
   submeshes of a region share it. The FP triplanar fetch uses `texCoord0.xyz`
   directly (`dyn_landscape_fp.glsl`).
-- **Variation cells**: 1 m world-aligned cells (`s_variationCellVoxels = 2` voxels),
-  one cell = one full texture occurrence at the 1 m repeat; per-cell variation
+- **Variation cells**: originally 1 m world-aligned cells (`s_variationCellVoxels = 2`
+  voxels; now density-aligned, see D1 cell alignment), one cell = one full texture
+  occurrence at the 1 m repeat; per-cell variation
   slots with adjacency guarantees (steepness-gated 2D/3D torus tables — see
   `docs/DynLandscapeTextureVariations.md` § 2). The cell design assumes the 1 m
   repeat.
@@ -82,18 +83,20 @@ A/B choice becomes preset values of one knob:
 - **Debug command**: `dyn_texturedensity [<px/m>]` — inspect/tune live, applies to
   newly bound meshes (same pattern as the existing `dyn_texturevariations` knob).
 
-**Hard constraint (cell alignment)**: the variation cells are 1 m and assume the
-repeat does not exceed the cell size — a repeat > 1 m cuts textures mid-pattern
-(the artifact the cell system was built to avoid). `repeat_m = tilePixels /
-density > 1 m` whenever `density < tilePixels`. So:
-- 256px tiles need `density ≥ 256` to keep their cell alignment (default 256 sits
-  exactly on the boundary: repeat = 1 m = one full occurrence per cell);
-- 128px picks compose into the 256px patch atlas (D5), so they also need
-  `density ≥ 256` to keep the 1 m cell aligned to the 256px atlas repeat;
-- lower densities (e.g. 64, the stock-literal value) **require a cell-size
-  rework** — the existing `dyn_texturevariations <groups> <cellVoxels>` knob can
-  raise the cell size to match (cell = 2× repeat), at the cost of coarser
-  variation patches. Recorded as a known limit, not silently broken.
+**Cell alignment (resolved in implementation)**: the variation cell side must be
+a whole number of bound-texture repeats so cell borders coincide with the
+texture tile grid; a fixed 1 m cell cuts occurrences whenever `repeat_m =
+tilePixels / density > 1 m` (density < 256). `CRegionMesh::variationCellMetersForBiome`
+therefore derives the cell side automatically from the effective density: the
+smallest integer multiple of the 256px-domain repeat (`256 / density`) that is at
+least 1 m (density 256+ → 1 m, 128 → 2 m, 64 → 4 m; non-divisors round up to a
+whole number of periods). 256px tiles and the 128px patch atlas (D5) share the
+256px repeat domain, so both stay aligned; single 128px fallback tiles repeat
+twice as fast and are also a whole number of periods per cell. The cell size is
+resolved per biome, so per-environment densities remain aligned. A manual
+`dyn_texturevariations <groups> <cellVoxels>` override (0 = auto) remains
+available for diagnostics. `dyn_texturedensity` therefore needs `dyn_regenmesh`
+to apply both the new cell grid and the new binding repeat.
 
 ### D2 — Per-submesh repeat scale via vertex attribute
 The repeat correction must be **per bound tile resolution**, but the VP currently
@@ -186,8 +189,8 @@ no regression in the variation guarantees.
   the density ratio is 2:1, matching §2. The scale (`voxelSize × 2^lod`) keeps
   the repeat world-aligned at every LOD (far LODs keep 1 slot). Sandbox visual
   measurement still to run with the rest of P3.
-- **P1 implemented**: `TextureDensity` cfg key (default 256, all 5 shipped env
-  cfgs declare 256), `dyn_texturedensity` debug command, `Empty` vertex channel
+- **P1 implemented**: `TextureDensity` cfg key (default 256; the shipped env
+  cfgs were subsequently set to 128), `dyn_texturedensity` debug command, `Empty` vertex channel
   widened to Float3 (`x` alpha, `y` variation index, `z` repeat factor),
   `bindRegionMeshTexture` stages `TextureDensity / tilePixelSize` per submesh
   (top wins, else side), VP multiplies `texcoord0` by `empty.z` (GLSL + vp1
@@ -205,6 +208,13 @@ no regression in the variation guarantees.
   `PatchAtlasSelectsFour128VariantsCyclically`,
   `PatchAtlasCyclesWhenFewerThanFour128Variants` and
   `Disable128RestoresLegacy256PoolAndNoAtlas` (material test suite 9/9).
+- **Cell-alignment fix (2026-12-29)**: switching `TextureDensity` to 128 made
+  textures look cut at cell borders because the variation cells stayed 1 m while
+  the 256px-domain repeat became 2 m. `CRegionMesh::variationCellMetersForBiome`
+  now aligns the cell side to the per-biome effective density (2 m at 128, 4 m
+  at 64, 1 m at 256+); `dyn_texturevariations` cell argument became an optional
+  manual override (0 = auto), and `dyn_texturedensity` logs the resulting cell
+  size and requires `dyn_regenmesh`.
 - **P3 pending**: sandbox visual pass (default unchanged 256px, 128px 1 m patch
   showing four variants, `dyn_texturedensity 64` live change, mode 9 +
   production floor/cliff spots, distant LOD check) and final close-out.

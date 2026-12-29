@@ -191,12 +191,46 @@ uint CRegionMesh::s_variationGroups = 32;
 // across f-desert + f-desertalternatif -- with the old 16 cap only the
 // first base name's bank-ordered head would ever render. The
 // dyn_texturevariations knob shares the same 32 max.
-// Variation cell side, in lod-0 voxel units. 2 voxels = 1 m: the fragment
-// stage maps the world-aligned diffuse with a 1 m repeat, so a 1 m cell
-// shows EXACTLY one full texture occurrence, cell borders coincide with the
-// texture tile grid (no mid-occurrence cuts at patch boundaries).
-uint CRegionMesh::s_variationCellVoxels = 2;
+// Variation cell side override, in lod-0 voxel units. 0 = automatic: the
+// cell side is the smallest integer multiple of the bound 256px-domain
+// texture repeat (256 / TextureDensity) that is at least 1 m, so cell
+// borders always coincide with the texture tile grid at any density (no
+// mid-occurrence cuts at patch boundaries). 128px single-tile fallbacks
+// repeat twice as fast, so the same cell is also a whole number of their
+// periods. Manual override (dyn_texturevariations <groups> <cellVoxels>)
+// wins when non-zero.
+uint CRegionMesh::s_variationCellVoxelsOverride = 0;
 float CRegionMesh::s_textureDensityOverride = 0.f;
+
+float CRegionMesh::textureDensityForBiome(Voxel::BiomeType biome)
+{
+	if (s_textureDensityOverride > 0.f)
+		return s_textureDensityOverride;
+	const CEnvironmentDefinition* envDef = CMaterialLibrary::instance().getEnvironmentDef(biome);
+	const float density = envDef != NULL ? envDef->getTextureDensity() : CEnvironmentDefinition::DefaultTextureDensity;
+	return density > 0.f ? density : CEnvironmentDefinition::DefaultTextureDensity;
+}
+
+float CRegionMesh::variationCellMetersForBiome(Voxel::BiomeType biome)
+{
+	const float voxelSize0 = CSectorLod::getVoxelSize(0);
+	if (s_variationCellVoxelsOverride > 0)
+		return (float)s_variationCellVoxelsOverride * voxelSize0;
+
+	const float density = textureDensityForBiome(biome);
+	const float repeatMeters = 256.f / density;
+	if (!(repeatMeters > 0.f))
+		return 2.f * voxelSize0;
+
+	// Keep the historical minimum cell side (1 m at the default 0.5 m lod0
+	// voxel) and pick the smallest integer number of texture periods above
+	// it: 256px tiles and the 128px 2x2 atlas both have a 256px repeat domain.
+	const float minCellMeters = 2.f * voxelSize0;
+	float periods = ceilf(minCellMeters / repeatMeters - 1e-4f);
+	if (periods < 1.f)
+		periods = 1.f;
+	return periods * repeatMeters;
+}
 
 namespace
 {
@@ -204,19 +238,18 @@ namespace
 	// The quantization sample is the RAW centroid: NO noise displacement.
 	// History (removed 2026-11-22): the cell-quantization used to sample a
 	// value-noise-jittered position (~40% of a cell) for organic boundaries —
-	// but the fragment stage's diffuse UVs are world-aligned with a 1 m
-	// repeat, so jittered cell borders cut the texture pattern mid-occurrence
+	// but the fragment stage's diffuse UVs are world-aligned with a repeating
+	// texture, so jittered cell borders cut the texture pattern mid-occurrence
 	// ("cut" repeats, saw-shaped patch contours). With the cell side set to
-	// the texture repeat size and raw grid-aligned quantization, cell
-	// borders coincide with the texture tile grid: every cell shows exactly
-	// one full texture occurrence. cellMeters is lod-independent and the
+	// a whole number of texture repeats and raw grid-aligned quantization,
+	// cell borders coincide with the texture tile grid: every cell shows
+	// complete texture occurrences. cellMeters is lod-independent and the
 	// quantization world-space, so the same world area yields the same cell
 	// at every lod.
 	void variationCellOf(const TDecodedVertex* const* triVertices, uint meshLod,
-		const NLMISC::CVectorI& worldOrigin, sint32 (&cell)[3])
+		const NLMISC::CVectorI& worldOrigin, float cellMeters, sint32 (&cell)[3])
 	{
 		const float scale = CSectorLod::getVoxelSize(meshLod) * pow(2.f, (float)meshLod);
-		const float cellMeters = (float)CRegionMesh::s_variationCellVoxels * CSectorLod::getVoxelSize(0);
 		float world[3];
 		for (uint i = 0; i < 3; ++i)
 			world[i] = 0.f;
@@ -785,8 +818,28 @@ void CRegionMesh::initMesh(const TDecodedMesh& decodedMesh, uint meshLod, const 
 		// slot afterwards, or folding without limit) keeps that adjacency
 		// guarantee exactly at the count the family actually cycles through.
 		// pickVariation(slot) then indexes the pool directly (slot < W <= V).
-		sint32 cell[3];
-		variationCellOf(triVertices, meshLod, worldOrigin, cell);
+		// Cell side is per biome (env cfg TextureDensity may differ); reuse the
+		// quantization when the corner materials share a biome, the common case.
+		sint32 cells[3][3];
+		for (uint i = 0; i < 3; ++i)
+		{
+			bool shared = false;
+			for (uint j = 0; j < i; ++j)
+			{
+				if (matUsed[j].getBiome() == matUsed[i].getBiome())
+				{
+					for (uint k = 0; k < 3; ++k)
+						cells[i][k] = cells[j][k];
+					shared = true;
+					break;
+				}
+			}
+			if (!shared)
+			{
+				variationCellOf(triVertices, meshLod, worldOrigin,
+					variationCellMetersForBiome(matUsed[i].getBiome()), cells[i]);
+			}
+		}
 
 		// Surface steepness gates which slot field the triangle uses. On
 		// near-horizontal surfaces (all of the walkable terrain) the
@@ -808,7 +861,7 @@ void CRegionMesh::initMesh(const TDecodedMesh& decodedMesh, uint meshLod, const 
 			uint slotCount = variantCountOf(matUsed[i]);
 			if (slotCount > groupCount)
 				slotCount = groupCount;
-			effGroup[i] = variationSlotOf(cell, slotCount, steepSurface);
+			effGroup[i] = variationSlotOf(cells[i], slotCount, steepSurface);
 		}
 
 		// add triangle for the first material

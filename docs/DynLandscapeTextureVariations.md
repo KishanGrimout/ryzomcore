@@ -85,16 +85,23 @@ reference).
   the legacy `dyn_landscape.vp1` mirrors the extra `MUL R0, R0, v[7].zzzz`.
   The FP triplanar fetches consume `texCoord0.xyz` unchanged, so the factor
   applies uniformly to `m_textures`, `m_texturesSides` and `m_texturesTop`.
-- **Cell-alignment limit**: variation cells are still 1 m (`s_variationCellVoxels = 2`).
-  A repeat > 1 m (density < boundTilePixels, e.g. 64 px/m) cuts texture
-  occurrences at cell borders; raise `dyn_texturevariations` cell size
-  (`cell = 2×repeat`) or keep density ≥ 256. Default 256 keeps both 256px tiles
-  and the 128px patch atlas aligned at 1 m; at density 128 the atlas spans 2 m
-  (one quadrant per 1 m cell) and lower densities cut inside quadrants unless
-  the cell size is raised.
+- **Cell alignment (automatic since 2026-12-29)**: the variation cell side now
+  follows the effective `TextureDensity` instead of being fixed at 1 m. Auto
+  mode picks the smallest integer multiple of the bound 256px-domain repeat
+  (`256 / density`) that is at least 1 m (`CRegionMesh::variationCellMetersForBiome`):
+  density 256+ → 1 m, 128 → 2 m, 64 → 4 m (non-divisor densities round up to a
+  whole number of texture periods, e.g. 192 → 1.333 m, 300 → 1.707 m). Cell
+  borders therefore always coincide with the texture tile grid, so lowering
+  density does not cut occurrences at patch borders. The 128px patch quadrants
+  are half the atlas repeat, so the same cell is also a whole number of their
+  periods. `s_variationCellVoxelsOverride` (manual `dyn_texturevariations
+  <groups> <cellVoxels>`, 0 = auto) still forces a raw size for diagnostics.
+  Cell side is computed per biome, so per-environment densities stay aligned
+  even when they differ.
 - **Live tuning**: `dyn_texturedensity [<px/m>]` overrides density for newly
-  bound meshes (`0` clears back to per-env cfg); no arg dumps per-environment
-  effective densities and repeat distances.
+  generated meshes (`0` clears back to per-env cfg; run `dyn_regenmesh` so cell
+  and texture binding both follow the new density); no arg dumps per-environment
+  effective densities, repeat distances and the resulting variation cell size.
 
 ## 2. Extraction: variation cells and slot fields (`ryzom/client/src/dynworld/region_mesh.cpp`)
 
@@ -103,14 +110,16 @@ LOD and on re-extraction. `IRegionMesh::initMesh(decodedMesh, meshLod,
 worldOrigin)` receives the LOD-stable world origin
 (`CSectorLod::idToWorldPos`); far LODs (meshLod ≥ 2) keep 1 slot (no split).
 
-- **Cells (quantization).** Triangles are grouped per world-space cell of
-  `s_variationCellVoxels = 2` voxels = 1 m: **one cell = one 1 m × 1 m
-  world-aligned square = exactly one full occurrence of the bound texture**
-  (for 128px picks that occurrence is the 2x2 patch atlas = four 128px variants;
-  cell borders coincide with the texture grid; the value-noise jitter that
-  used to cut occurrences mid-pattern was removed). A whole triangle joins one
-  cell — boundaries follow the triangulation, visible only as tiny edge
-  serrations.
+- **Cells (quantization).** Triangles are grouped per world-space cell whose
+  side is `variationCellMetersForBiome` = the smallest integer multiple of the
+  256px-domain texture repeat (`256 / TextureDensity`) at least 1 m (1 m at
+  density 256, 2 m at 128, 4 m at 64): **one cell covers a whole number of
+  texture occurrences** (for 128px picks the 2×2 patch atlas is one 256px-domain
+  occurrence = four 128px quadrants; cell borders coincide with the texture
+  grid; the value-noise jitter that used to cut occurrences mid-pattern was
+  removed). A whole triangle joins one cell — boundaries follow the
+  triangulation, visible only as tiny edge serrations. The cell side is
+  resolved per corner biome (env cfg `TextureDensity` may differ per biome).
 - **Per-set slot count.** `W = min(groupCount, variantCountOf(family))`,
   `groupCount = s_variationGroups = 32` on lod 0/1 (the cap must cover the
   merged pool; the historical 16 cut the tail of every set whose merged pool
@@ -205,10 +214,10 @@ they are never reintroduced:
 
 | Command | Effect |
 |---|---|
-| `dyn_texturevariations [<groups> [<cellVoxels>]]` | inspect/tune the split (default 32 groups, cellVoxels 2; max 32); `0` disables; applies to newly generated meshes |
+| `dyn_texturevariations [<groups> [<cellVoxels\|0=auto>]]` | inspect/tune the split (default 32 groups; cell auto-aligned to `TextureDensity`, manual override in lod0 voxels max 64, `0` = auto); groups `0` disables; applies to newly generated meshes |
 | `dyn_variationdebug` | toggles shader debug mode 9: colors each patch by the bound tile's index in its set's merged pool (32-hue cos palette — **two adjacent patches with the same color render the same picked variant/atlas rotation**; a 128px patch displays four variants from that starting quadrant); dark gray = unbound |
 | `dyn_variationpools` | dumps per (material, biome) family: base name, pool size, 256-subset size, 128px on/off state, pick order (to `client.log`; NeL truncates long lines) — since 2026-12-29 `pickPool` is the merged full pool unless `dyn_diffuse128 0` |
-| `dyn_texturedensity [<px/m>]` | inspect/tune the diffuse texture density (px/m); no arg dumps per-environment cfg/effective density and 128/256 repeat metres; `<n>` sets a live override, `0` clears it; applies to newly bound meshes |
+| `dyn_texturedensity [<px/m>]` | inspect/tune the diffuse texture density (px/m); no arg dumps per-environment cfg/effective density, 128/256 repeat metres and the aligned variation cell size; `<n>` sets a live override, `0` clears it; applies to newly generated meshes (`dyn_regenmesh`) |
 | `dyn_diffuse128 [0\|1]` | diagnostic A/B switch: ON (default) = merged 128+256 variation pools with the 128px 2x2 patch atlas; OFF = legacy 256px-only pools (when available) and no patch atlas; clears the atlas cache; applies to newly generated meshes (`dyn_regenmesh`) |
 
 Also `dyn_landscape.cpp`'s vegetable dump reports the *rendered* tile, so it
