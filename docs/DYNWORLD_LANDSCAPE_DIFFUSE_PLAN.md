@@ -68,11 +68,11 @@ The repeat of a bound tile becomes `repeat_m = tilePixels / TextureDensity`, so 
 **single configurable number** (pixels per metre) covers every option — the former
 A/B choice becomes preset values of one knob:
 
-| `TextureDensity` | 128px repeat | 256px repeat | Density | Equivalent to |
+| `TextureDensity` | 128px patch (4 variants) repeat | 256px repeat | Density | Equivalent to |
 |---|---|---|---|---|
-| 256 (default) | 0.5 m | 1 m | 256 px/m | option A — current 256px look preserved |
-| 128 | 1 m | 2 m | 128 px/m | intermediate |
-| 64 | 2 m | 4 m | 64 px/m | option B — wiki-literal stock density |
+| 256 (default) | 1 m (four 0.5 m quadrants) | 1 m | 256 px/m | option A — current 256px look preserved |
+| 128 | 2 m (four 1 m quadrants) | 2 m | 128 px/m | intermediate |
+| 64 | 4 m (four 2 m quadrants) | 4 m | 64 px/m | option B — wiki-literal stock density |
 
 **Configuration plumbing**:
 - **Cfg key**: optional `TextureDensity = <px/m>;` in the **environment cfg**
@@ -88,7 +88,8 @@ repeat does not exceed the cell size — a repeat > 1 m cuts textures mid-patter
 density > 1 m` whenever `density < tilePixels`. So:
 - 256px tiles need `density ≥ 256` to keep their cell alignment (default 256 sits
   exactly on the boundary: repeat = 1 m = one full occurrence per cell);
-- 128px tiles need `density ≥ 128`;
+- 128px picks compose into the 256px patch atlas (D5), so they also need
+  `density ≥ 256` to keep the 1 m cell aligned to the 256px atlas repeat;
 - lower densities (e.g. 64, the stock-literal value) **require a cell-size
   rework** — the existing `dyn_texturevariations <groups> <cellVoxels>` knob can
   raise the cell size to match (cell = 2× repeat), at the cost of coarser
@@ -127,6 +128,21 @@ repeat factor multiplies on top; far LODs (≥ 2) keep 1 slot and the same repea
 logic applies. Verify in validation that distant LODs do not shimmer from the
 resolution-dependent repeat (mipmapping should handle it; flag if not).
 
+### D5 — 128px variants compose a 2x2 patch atlas
+A bound **128px** tile is no longer repeated as a single image. The four 128px
+variants of the family are composed into a 256x256 2x2 RGBA atlas (four distinct
+128px quadrants), bound instead of the single tile, and rotated cyclically from
+the picked variant index so adjacent patches keep distinct arrangements. The
+repeat factor uses the atlas pixel domain (256px), so at the default 256 px/m one
+1 m patch displays all four 128px variants once each instead of repeating one
+128px tile 4x. Families with fewer than four 128px variants cycle/repeat the
+available variants (one variant reproduces the old tiled look exactly); families
+with more than four use a cyclic four-variant window starting at the picked
+variant. 256px tiles bind directly as before. The atlas is cached per ordered
+season-postfixed source list and loaded lazily at driver generate time
+(`CDynLandscape::findDiffusePatchAtlasTexture` /
+`CDynDiffusePatchAtlasTexture`), mirroring the microvegetation merged atlas.
+
 ## 4. Phases & acceptance criteria
 
 ### P0 — Measurement & characterization
@@ -145,11 +161,14 @@ unit tests for the staging (where feasible in
 forced 128px family renders at half the repeat distance; `dyn_texturedensity 64`
 visibly changes the repeat live.
 
-### P2 — Re-enable 128px in pools (D3)
-Switch `pickPool()` back to the full pool. **Acceptance**: `dyn_variationpools`
-shows merged pools; sandbox validation with `dyn_variationdebug` (mode 9) and the
-production view: no blur penalty on 128px patches, adjacent-cell guarantee intact
- (§ 3 of `docs/DynLandscapeTextureVariations.md`), no new tiling patterns.
+### P2 — Re-enable 128px in pools (D3/D5)
+Switch `pickPool()` back to the full pool and compose the four 128px variants into
+a 2x2 patch atlas (D5). **Acceptance**: `dyn_variationpools` shows merged pools;
+unit coverage for cyclic atlas variant selection; sandbox validation with
+`dyn_variationdebug` (mode 9) and the production view: no blur penalty on 128px
+patches, four different 128px variants visible inside a 1 m patch at default
+density, adjacent-cell guarantee intact (§ 3 of
+`docs/DynLandscapeTextureVariations.md`), no new tiling patterns.
 
 ### P3 — Validation & documentation
 Full sandbox pass (floor + cliff spots, all biomes if time allows), update
@@ -173,10 +192,16 @@ no regression in the variation guarantees.
   `test_dynworld_material_definition.cpp`, cfg parse/default/real/invalid in
   `test_dynworld_environment_definition.cpp`; client `Release` build green.
 - **P2 implemented**: `pickPool()` returns the merged full pool; tests updated;
-  `m_variations256` retained for dump classification only.
-- **P3 pending**: sandbox visual pass (default unchanged 256px, forced 128px
-  half repeat, `dyn_texturedensity 64` live change, mode 9 + production
-  floor/cliff spots, distant LOD check) and final close-out.
+  `m_variations256` retained for dump classification only. 128px picks now bind
+  a cached dynworld-composed 2x2 256x256 RGBA atlas of the family's 128px
+  variants (`CMaterialTextureDef::pickPatchAtlasTiles`, cyclic quadrant rotation
+  from the picked variant, `CDynLandscape::findDiffusePatchAtlasTexture` /
+  `CDynDiffusePatchAtlasTexture`); the repeat factor uses the 256px atlas domain.
+  256px picks bind unchanged. Unit tests: `PatchAtlasSelectsFour128VariantsCyclically`
+  and `PatchAtlasCyclesWhenFewerThanFour128Variants` (material test suite 8/8).
+- **P3 pending**: sandbox visual pass (default unchanged 256px, 128px 1 m patch
+  showing four variants, `dyn_texturedensity 64` live change, mode 9 +
+  production floor/cliff spots, distant LOD check) and final close-out.
 
 ## 5. Open questions
 

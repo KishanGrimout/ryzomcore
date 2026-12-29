@@ -5,7 +5,9 @@ each (material, biome) tile family instead of a single tile, and spreads the
 variants across terrain triangles deterministically so the world-aligned
 texture grid does not read as tiling. The world-space repeat is
 resolution-aware since 2026-12-29 (`docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md`):
-both 128px and 256px tiles render at the configured pixel density. Finalized
+both 128px and 256px tiles render at the configured pixel density, and 128px
+picks bind a composed 2x2 atlas of the four 128px variants so one 1 m patch
+shows all four instead of repeating a single 128px tile 4x. Finalized
 2026-11-22; the decision history lives in
 `docs/DYNWORLD_TEXTURE_VARIATIONS_PLAN.md` (closed; this doc is the canonical
 reference).
@@ -46,25 +48,44 @@ reference).
 - **Density target**: optional environment cfg var `TextureDensity = <px/m>;`
   (default 256, parsed by `CEnvironmentDefinition`; all shipped environment
   cfgs declare 256). The world repeat of a bound tile is
-  `tilePixels / TextureDensity` metres; pixel density is equal for every
+  `boundTilePixels / TextureDensity` metres; pixel density is equal for every
   resolution. At the default 256: 256px repeat = 1 m (former look unchanged,
-  factor 1.0), 128px repeat = 0.5 m (factor 2.0).
+  factor 1.0), 128px patch atlas repeat = 1 m (factor 1.0).
+- **128px patch atlas (2026-12-29)**: a submesh picking a **128px** tile binds
+  a composed 256x256 2x2 RGBA atlas instead of repeating that one tile. The
+  four quadrants are the family's 128px variants cyclically rotated to start at
+  the picked variant (`CMaterialTextureDef::pickPatchAtlasTiles`, quadrant order
+  TL/TR/BL/BR), so one 1 m patch at default density shows four different 128px
+  variants once each (each quadrant is 0.5 m at 256 px/m), and adjacent slots
+  get different arrangements. Families with fewer than four 128px variants
+  cycle/repeat their available variants (one variant reproduces the prior
+  tiled look); families with more than four use a cyclic four-variant window.
+  The atlas is cached by ordered, season-postfixed source list in
+  `CDynLandscape::m_diffusePatchAtlases` and loaded lazily in
+  `CDynDiffusePatchAtlasTexture::doGenerate` (`CDynLandscape::findDiffusePatchAtlasTexture`);
+  the tile-bank cache is cleared on `clear()` / `loadBankFiles()`. Missing
+  sources fall back to the first valid quadrant. 256px picks bind directly as
+  before.
 - **Staging**: `bindRegionMeshTexture` computes
-  `repeatFactor = TextureDensity / tilePixels` for the picked tile and stages
-  it per vertex in the `Empty` channel `.z` (channel widened to Float3:
-  x = alpha, y = variation index, z = repeat factor). `CRegionSubMesh::m_repeatFactor`
-  mirrors the value. The factor is per submesh (one bound tile family); top
-  wins when both top and side resolve, else the bound side.
+  `repeatFactor = TextureDensity / boundTilePixels` for the picked tile (256
+  for a 128px patch atlas or a 256px tile, 128 only for an un-atlased fallback)
+  and stages it per vertex in the `Empty` channel `.z` (channel widened to
+  Float3: x = alpha, y = variation index, z = repeat factor).
+  `CRegionSubMesh::m_repeatFactor` mirrors the value. The factor is per submesh
+  (one bound tile family); top wins when both top and side resolve, else the
+  bound side.
 - **Shader**: `dyn_landscape_vp.glsl` computes
   `texCoord0 = vec4(position.xyz * landscapeParams.y * empty.z, empty.y)`;
   the legacy `dyn_landscape.vp1` mirrors the extra `MUL R0, R0, v[7].zzzz`.
   The FP triplanar fetches consume `texCoord0.xyz` unchanged, so the factor
   applies uniformly to `m_textures`, `m_texturesSides` and `m_texturesTop`.
 - **Cell-alignment limit**: variation cells are still 1 m (`s_variationCellVoxels = 2`).
-  A repeat > 1 m (density < tilePixels, e.g. 64 px/m) cuts texture occurrences
-  at cell borders; raise `dyn_texturevariations` cell size (`cell = 2×repeat`)
-  or keep density ≥ tilePixels. Default 256 keeps 256px aligned at 1 m and
-  128px divides the 1 m cell evenly at 0.5 m.
+  A repeat > 1 m (density < boundTilePixels, e.g. 64 px/m) cuts texture
+  occurrences at cell borders; raise `dyn_texturevariations` cell size
+  (`cell = 2×repeat`) or keep density ≥ 256. Default 256 keeps both 256px tiles
+  and the 128px patch atlas aligned at 1 m; at density 128 the atlas spans 2 m
+  (one quadrant per 1 m cell) and lower densities cut inside quadrants unless
+  the cell size is raised.
 - **Live tuning**: `dyn_texturedensity [<px/m>]` overrides density for newly
   bound meshes (`0` clears back to per-env cfg); no arg dumps per-environment
   effective densities and repeat distances.
@@ -79,7 +100,8 @@ worldOrigin)` receives the LOD-stable world origin
 - **Cells (quantization).** Triangles are grouped per world-space cell of
   `s_variationCellVoxels = 2` voxels = 1 m: **one cell = one 1 m × 1 m
   world-aligned square = exactly one full occurrence of the bound texture**
-  (cell borders coincide with the texture grid; the value-noise jitter that
+  (for 128px picks that occurrence is the 2x2 patch atlas = four 128px variants;
+  cell borders coincide with the texture grid; the value-noise jitter that
   used to cut occurrences mid-pattern was removed). A whole triangle joins one
   cell — boundaries follow the triangulation, visible only as tiny edge
   serrations.
@@ -178,7 +200,7 @@ they are never reintroduced:
 | Command | Effect |
 |---|---|
 | `dyn_texturevariations [<groups> [<cellVoxels>]]` | inspect/tune the split (default 32 groups, cellVoxels 2; max 32); `0` disables; applies to newly generated meshes |
-| `dyn_variationdebug` | toggles shader debug mode 9: colors each patch by the bound tile's index in its set's merged pool (32-hue cos palette — **two adjacent patches with the same color render the same image**); dark gray = unbound |
+| `dyn_variationdebug` | toggles shader debug mode 9: colors each patch by the bound tile's index in its set's merged pool (32-hue cos palette — **two adjacent patches with the same color render the same picked variant/atlas rotation**; a 128px patch displays four variants from that starting quadrant); dark gray = unbound |
 | `dyn_variationpools` | dumps per (material, biome) family: base name, pool size, 256-subset size, pick order (to `client.log`; NeL truncates long lines) — since 2026-12-29 `pickPool` is the merged full pool |
 | `dyn_texturedensity [<px/m>]` | inspect/tune the diffuse texture density (px/m); no arg dumps per-environment cfg/effective density and 128/256 repeat metres; `<n>` sets a live override, `0` clears it; applies to newly bound meshes |
 
@@ -197,7 +219,8 @@ cannot contradict the renderer.
 
 - Unit suite: `ryzom_dynworld_material_definition_test`
   (`ryzom/tools/server/test_modules/game_share_test/`,
-  `test_dynworld_material_definition.cpp`), 6 tests — see
+  `test_dynworld_material_definition.cpp`), 8 tests (includes the 128px patch
+  atlas cyclic selection / fewer-than-four cycling cases) — see
   `docs/UnitTesting.md` for the test-home rules. Run:
   `PATH="/d/Programmation/ryzomcore/pipeline/client_dev/local:$PATH"
   build/bin/Release/ryzom_dynworld_material_definition_test.exe`.

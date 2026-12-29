@@ -197,6 +197,42 @@ uint CMaterialTextureDef::tilePixelSize(const CTileBank& tileBank, uint16 tileIn
 	return 128u;
 }
 
+bool CMaterialTextureDef::pickPatchAtlasTiles(const CTileBank& tileBank, uint32 pickPoolIndex, uint16 outTiles[4]) const
+{
+	if (outTiles == nullptr)
+		return false;
+	const std::vector<uint16>& pool = pickPool();
+	if (pickPoolIndex >= pool.size())
+		return false;
+	const uint16 pickedTile = pool[pickPoolIndex];
+	if (tilePixelSize(tileBank, pickedTile) != 128u)
+		return false;
+
+	std::vector<uint16> variants128;
+	variants128.reserve(pool.size());
+	for (uint16 tileIndex : pool)
+	{
+		if (tilePixelSize(tileBank, tileIndex) == 128u)
+			variants128.push_back(tileIndex);
+	}
+	if (variants128.empty())
+		return false;
+
+	uint start = 0;
+	for (uint i = 0; i < variants128.size(); ++i)
+	{
+		if (variants128[i] == pickedTile)
+		{
+			start = i;
+			break;
+		}
+	}
+	// 2x2 quadrant order: TL, TR, BL, BR.
+	for (uint q = 0; q < 4; ++q)
+		outTiles[q] = variants128[(start + q) % variants128.size()];
+	return true;
+}
+
 uint16 CMaterialTextureDef::pickVariation(uint32 seed) const
 {
 	// Draw from pickPool(): the full merged deduplicated pool (128px and

@@ -285,6 +285,7 @@ void	CDynLandscapeUser::loadBankFiles(const std::string &tileBankFile, const std
 
 	// Clear the bank
 	landscape.TileBank.clear();
+	static_cast<CDynLandscape&>(landscape).clearDiffusePatchAtlasTextures();
 
 	// First, load the banks.
 	//=======================
@@ -494,6 +495,7 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 			const CMaterialDefinition* matDef = CMaterialLibrary::instance().getMaterialDef(submesh->m_materialType);
 			const CMaterialTextureSet* textSet = matDef->getTextureSet(submesh->m_materialBiome);
 			CTileBank& tileBank = _Landscape->getLandscape().TileBank;
+			CDynLandscape& dynLandscape = static_cast<CDynLandscape&>(_Landscape->getLandscape());
 			const uint variationSlot = subIdx % groupCount;
 
 			// Diffuse texture density in pixels per metre
@@ -506,12 +508,68 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 			if (!(textureDensity > 0.f))
 				textureDensity = CEnvironmentDefinition::DefaultTextureDensity;
 
-			// Per-submesh repeat factor = TextureDensity / tilePixels, so
-			// 128px and 256px tiles render at equal pixel density. Q2: the
-			// factor is uniform across the submesh's bound textures (top,
-			// side, top-fallback lists); top wins when both resolve.
+			// Per-submesh repeat factor = TextureDensity / boundTilePixels, so
+			// every bound texture renders at equal pixel density. 128px tiles
+			// bind a composed 2x2 atlas (256px = four 128px variants in one
+			// patch; see pickPatchAtlasTiles), whose repeat domain is 256px.
+			// Q2: the factor is uniform across the submesh's bound textures
+			// (top, side, top-fallback lists); top wins when both resolve.
 			bool repeatFactorSet = false;
 			float repeatFactor = 1.f;
+
+			auto bindDiffuse = [&](const CMaterialTextureDef& textDef, uint16 tileID,
+				NLMISC::CSmartPtr<ITexture>& outTexture, float& outTilePixels, sint& outVariantIdx) -> bool
+			{
+				outVariantIdx = -1;
+				CTile* tile = tileBank.getTile(tileID);
+				if (tile == nullptr)
+					return false;
+
+				// Position of the picked tile inside the family's pick
+				// pool = the bound image's identity (same-pool invariant:
+				// scan pickPool(), the pool pickVariation drew from). The
+				// FP variation-index debug view colors by this value and
+				// the atlas rotation starts at this variant.
+				const std::vector<uint16>& pickPool = textDef.pickPool();
+				for (uint v = 0; v < pickPool.size(); ++v)
+				{
+					if (pickPool[v] == tileID)
+					{
+						outVariantIdx = (sint)v;
+						break;
+					}
+				}
+
+				uint16 atlasTiles[4];
+				if (outVariantIdx >= 0
+					&& textDef.pickPatchAtlasTiles(tileBank, (uint32)outVariantIdx, atlasTiles))
+				{
+					std::vector<std::string> atlasSources;
+					atlasSources.reserve(4);
+					bool atlasValid = true;
+					for (uint q = 0; q < 4; ++q)
+					{
+						CTile* atlasTile = tileBank.getTile(atlasTiles[q]);
+						if (atlasTile == nullptr)
+						{
+							atlasValid = false;
+							break;
+						}
+						atlasSources.push_back(tileBank.getAbsPath() + atlasTile->getRelativeFileName(CTile::diffuse));
+					}
+					if (atlasValid)
+					{
+						outTexture = dynLandscape.findDiffusePatchAtlasTexture(atlasSources);
+						outTilePixels = (float)CMaterialTextureDef::PatchAtlasPixels;
+						return outTexture != nullptr;
+					}
+				}
+
+				const std::string& textName = tile->getRelativeFileName(CTile::diffuse);
+				outTexture = _Landscape->getLandscape().findTileTexture(tileBank.getAbsPath() + textName, false);
+				outTilePixels = (float)CMaterialTextureDef::tilePixelSize(tileBank, tileID);
+				return true;
+			};
 
 			if (!textSet->m_textures.empty())
 			{
@@ -519,28 +577,14 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 				uint16 tileID = textDef.pickVariation(variationSlot);
 				if (tileID != 0xFFFFu)
 				{
-					// Position of the picked tile inside the family's pick
-					// pool = the bound image's identity: equal indices on
-					// adjacent patches mean the same texture is rendered
-					// twice (the FP variation-index debug view colors by
-					// this). Same-pool invariant: scan pickPool(), the pool
-					// pickVariation drew from.
+					float tilePixels = 256.f;
 					sint variantIdx = -1;
-					const std::vector<uint16>& pickPool = textDef.pickPool();
-					for (uint v = 0; v < pickPool.size(); ++v)
+					if (bindDiffuse(textDef, tileID, submesh->DiffuseTop, tilePixels, variantIdx))
 					{
-						if (pickPool[v] == tileID)
-						{
-							variantIdx = (sint)v;
-							break;
-						}
+						submesh->m_variationIndex = (float)variantIdx;
+						repeatFactor = textureDensity / tilePixels;
+						repeatFactorSet = true;
 					}
-					submesh->m_variationIndex = (float)variantIdx;
-					CTile* tile = tileBank.getTile(tileID);
-					const std::string& textName = tile->getRelativeFileName(CTile::diffuse);
-					submesh->DiffuseTop = _Landscape->getLandscape().findTileTexture(tileBank.getAbsPath() + textName, false);
-					repeatFactor = textureDensity / (float)CMaterialTextureDef::tilePixelSize(tileBank, tileID);
-					repeatFactorSet = true;
 				}
 			}
 
@@ -550,13 +594,15 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 				uint16 tileID = textDef.pickVariation(variationSlot);
 				if (tileID != 0xFFFFu)
 				{
-					CTile* tile = tileBank.getTile(tileID);
-					const std::string& textName = tile->getRelativeFileName(CTile::diffuse);
-					submesh->DiffuseSide = _Landscape->getLandscape().findTileTexture(tileBank.getAbsPath() + textName, false);
-					if (!repeatFactorSet)
+					float tilePixels = 256.f;
+					sint sideVariantIdx = -1;
+					if (bindDiffuse(textDef, tileID, submesh->DiffuseSide, tilePixels, sideVariantIdx))
 					{
-						repeatFactor = textureDensity / (float)CMaterialTextureDef::tilePixelSize(tileBank, tileID);
-						repeatFactorSet = true;
+						if (!repeatFactorSet)
+						{
+							repeatFactor = textureDensity / tilePixels;
+							repeatFactorSet = true;
+						}
 					}
 				}
 			}
@@ -932,10 +978,12 @@ NLMISC_COMMAND(dyn_texturevariations, "Set/inspect the mesh texture variation sp
 }
 
 // Diffuse texture density tuning (docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md
-// D1): world-space repeat of a bound tile = tilePixels / density metres, so
-// 128px and 256px tiles render at the same pixel density. Density comes from
-// each environment cfg's TextureDensity (default 256 px/m); this command
-// overrides it live for newly bound meshes (0 restores the cfg values).
+// D1/D5): world-space repeat of a bound texture = boundTilePixels / density
+// metres, so 128px and 256px tiles render at the same pixel density. 128px
+// picks bind a composed 2x2 atlas of the four 128px variants (256px repeat
+// domain, each quadrant 128px/density metres). Density comes from each
+// environment cfg's TextureDensity (default 256 px/m); this command overrides
+// it live for newly bound meshes (0 restores the cfg values).
 NLMISC_COMMAND(dyn_texturedensity, "Set/inspect the diffuse texture density in pixels per metre", "[<px/m>]")
 {
 	if (args.empty())
@@ -953,9 +1001,9 @@ NLMISC_COMMAND(dyn_texturedensity, "Set/inspect the diffuse texture density in p
 			const float density = CRegionMesh::s_textureDensityOverride > 0.f
 				? CRegionMesh::s_textureDensityOverride
 				: envDef->getTextureDensity();
-			nlinfo("DYNTEXTURE: env %u '%s': cfg=%g px/m effective=%g px/m (128px repeat=%g m, 256px repeat=%g m)",
+			nlinfo("DYNTEXTURE: env %u '%s': cfg=%g px/m effective=%g px/m (128px patch atlas=%g m with %g m quadrants, 256px tile=%g m)",
 				envId, envDef->getName(), envDef->getTextureDensity(), density,
-				128.f / density, 256.f / density);
+				256.f / density, 128.f / density, 256.f / density);
 		}
 		return true;
 	}
@@ -968,8 +1016,8 @@ NLMISC_COMMAND(dyn_texturedensity, "Set/inspect the diffuse texture density in p
 	}
 	CRegionMesh::s_textureDensityOverride = newDensity;
 	if (newDensity > 0.f)
-		nlinfo("DYNTEXTURE: density=%g px/m (live override; 128px repeat=%g m, 256px repeat=%g m; applies to newly bound meshes)",
-			newDensity, 128.f / newDensity, 256.f / newDensity);
+		nlinfo("DYNTEXTURE: density=%g px/m (live override; 128px patch atlas=%g m with %g m quadrants, 256px tile=%g m; applies to newly bound meshes)",
+			newDensity, 256.f / newDensity, 128.f / newDensity, 256.f / newDensity);
 	else
 		nlinfo("DYNTEXTURE: density override cleared (per-environment cfg; applies to newly bound meshes)");
 	return true;

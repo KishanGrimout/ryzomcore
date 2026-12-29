@@ -124,6 +124,81 @@ TEST(DynworldMaterialDefinition, FallsBackTo128WhenNo256Variant)
 	EXPECT_EQ(def.pickVariation(1234u), def.m_variations[0]);
 }
 
+TEST(DynworldMaterialDefinition, PatchAtlasSelectsFour128VariantsCyclically)
+{
+	CTileBank bank;
+	const sint tileSetIndex = bank.addTileSet("test");
+	CTileSet* tileSet = bank.getTileSet(tileSetIndex);
+	ASSERT_NE(tileSet, nullptr);
+
+	addTile128(bank, *tileSet, "j-test-128-a-01.dds");
+	addTile128(bank, *tileSet, "j-test-128-a-02.dds");
+	addTile128(bank, *tileSet, "j-test-128-a-03.dds");
+	addTile128(bank, *tileSet, "j-test-128-a-04.dds");
+	addTile256(bank, *tileSet, "j-test-256-a-01.dds");
+	addTile256(bank, *tileSet, "j-test-256-a-02.dds");
+	bank.computeXRef();
+
+	CMaterialTextureSet set;
+	set.m_biomeId = 0;
+	set.m_textures.push_back(CMaterialTextureDef("j-test"));
+	set.bindMaterials(bank);
+
+	const CMaterialTextureDef& def = set.m_textures[0];
+	const std::vector<uint16>& pool = def.pickPool();
+	ASSERT_EQ(pool.size(), 6u);
+	ASSERT_EQ(CMaterialTextureDef::tilePixelSize(bank, pool[0]), 128u);
+
+	uint16 tiles[4];
+	ASSERT_TRUE(def.pickPatchAtlasTiles(bank, 0, tiles));
+	EXPECT_EQ(tiles[0], pool[0]);
+	EXPECT_EQ(tiles[1], pool[1]);
+	EXPECT_EQ(tiles[2], pool[2]);
+	EXPECT_EQ(tiles[3], pool[3]);
+
+	// Adjacent variation slots rotate the quadrant arrangement: starting
+	// from variant 2 wraps back around the four 128px variants.
+	ASSERT_TRUE(def.pickPatchAtlasTiles(bank, 1, tiles));
+	EXPECT_EQ(tiles[0], pool[1]);
+	EXPECT_EQ(tiles[1], pool[2]);
+	EXPECT_EQ(tiles[2], pool[3]);
+	EXPECT_EQ(tiles[3], pool[0]);
+
+	// 256px picks bind directly (no atlas composed), out-of-range rejects.
+	EXPECT_FALSE(def.pickPatchAtlasTiles(bank, 4, tiles));
+	EXPECT_FALSE(def.pickPatchAtlasTiles(bank, 99, tiles));
+}
+
+TEST(DynworldMaterialDefinition, PatchAtlasCyclesWhenFewerThanFour128Variants)
+{
+	CTileBank bank;
+	const sint tileSetIndex = bank.addTileSet("test");
+	CTileSet* tileSet = bank.getTileSet(tileSetIndex);
+	ASSERT_NE(tileSet, nullptr);
+
+	addTile128(bank, *tileSet, "j-sparse-128-a-01.dds");
+	addTile128(bank, *tileSet, "j-sparse-128-a-02.dds");
+	addTile256(bank, *tileSet, "j-sparse-256-a-01.dds");
+	bank.computeXRef();
+
+	CMaterialTextureSet set;
+	set.m_biomeId = 0;
+	set.m_textures.push_back(CMaterialTextureDef("j-sparse"));
+	set.bindMaterials(bank);
+
+	const CMaterialTextureDef& def = set.m_textures[0];
+	const std::vector<uint16>& pool = def.pickPool();
+	ASSERT_EQ(pool.size(), 3u);
+
+	uint16 tiles[4];
+	ASSERT_TRUE(def.pickPatchAtlasTiles(bank, 1, tiles));
+	EXPECT_EQ(tiles[0], pool[1]);
+	EXPECT_EQ(tiles[1], pool[0]);
+	EXPECT_EQ(tiles[2], pool[1]);
+	EXPECT_EQ(tiles[3], pool[0]);
+	EXPECT_FALSE(def.pickPatchAtlasTiles(bank, 2, tiles));
+}
+
 TEST(DynworldMaterialDefinition, UnboundVariationIsInvalid)
 {
 	const CMaterialTextureDef def("never-bound");

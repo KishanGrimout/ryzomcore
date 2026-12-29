@@ -260,6 +260,16 @@ public:
 	const NL3D::CTileVegetableDesc* resolveVegetDescForGroup(Voxel::BiomeType biome, Voxel::MaterialType material,
 		EVegetSurfaceCategory category) const;
 
+	/// Composed 2x2 128px variation atlas for diffuse submeshes, cached by
+	/// ordered source filenames (already season-postfixed by the tile bank).
+	/// Returns the cached texture when present, else creates a lazy
+	/// CDynDiffusePatchAtlasTexture (loaded/composed at the driver's
+	/// generate() call). At default density (256 px/m) the 256px atlas repeats
+	/// once per 1 m variation cell, showing four 128px variants per patch.
+	NL3D::ITexture* findDiffusePatchAtlasTexture(const std::vector<std::string>& sourceNames);
+	/// Drop the diffuse patch atlas cache (bank reload / landscape clear).
+	void clearDiffusePatchAtlasTextures();
+
 	/// Merged microvegetation atlas: install the 2x2
 	/// composition of the ecosystem atlases declared by the environment cfgs
 	/// (VegetAtlas/VegetAtlasQuarter) as the manager's stage-1 texture, using
@@ -321,6 +331,11 @@ private:
 	/// Season postfix ("", "_Sp"/"_Su"/"_Au"/"_Wi") recorded by
 	/// setVegetSeasonPostfix, applied to the vegetable banks at load time.
 	std::string m_vegetSeasonPostfix;
+
+	/// Cache of composed 2x2 128px variation atlases, keyed by ordered source
+	/// filenames (season-postfixed). Owns the strong refs while cached;
+	/// submeshes keep their own CSmartPtr.
+	std::map<std::string, NLMISC::CSmartPtr<NL3D::ITexture>> m_diffusePatchAtlases;
 
 	/// Merged-atlas remap record: shape name -> atlas quarter it was remapped
 	/// to. Mutable: ensureVegetShapeAtlasRemap is const

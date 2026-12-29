@@ -348,6 +348,7 @@ void CDynLandscape::clear()
 	clearVegetableBlocks();
 	clearVegetSideBanks();
 	clearGeneratedMeshes();
+	clearDiffusePatchAtlasTextures();
 	CLandscape::clear();
 }
 
@@ -917,6 +918,121 @@ namespace
 			swap(merged);
 		}
 	};
+
+	// Composed 2x2 atlas of four 128px diffuse variants (256x256 RGBA). Sources
+	// are already season-postfixed by the tile bank and resolved through CPath
+	// at generate time (driver upload), like CTextureFile. Missing sources
+	// fall back to the first valid quadrant, so a family with fewer than four
+	// 128px variants still composes a valid atlas.
+	class CDynDiffusePatchAtlasTexture : public ITexture
+	{
+	public:
+		NLMISC_DECLARE_CLASS(CDynDiffusePatchAtlasTexture);
+		CDynDiffusePatchAtlasTexture() {}
+		explicit CDynDiffusePatchAtlasTexture(const std::vector<std::string>& sourceNames)
+			: _SourceNames(sourceNames)
+		{
+			setFilterMode(ITexture::Linear, ITexture::LinearMipMapLinear);
+			setWrapS(ITexture::Repeat);
+			setWrapT(ITexture::Repeat);
+		}
+
+	private:
+		std::vector<std::string> _SourceNames;
+
+	public:
+		virtual void doGenerate(bool async) override
+		{
+			(void)async;
+			CBitmap cells[4];
+			bool loaded[4] = { false, false, false, false };
+			uint cellWidth = 0;
+			uint cellHeight = 0;
+			int firstLoaded = -1;
+			const uint sourceCount = std::min<uint>((uint)_SourceNames.size(), 4u);
+			for (uint q = 0; q < sourceCount; ++q)
+			{
+				if (_SourceNames[q].empty())
+					continue;
+				const std::string sourcePath = CPath::lookup(_SourceNames[q], false, false);
+				if (sourcePath.empty())
+				{
+					nlwarning("3D: dynlandscape: diffuse patch atlas source '%s' not found (quadrant %u)",
+						_SourceNames[q].c_str(), q);
+					continue;
+				}
+				CIFile file(sourcePath);
+				if (!cells[q].load(file) || cells[q].getWidth() == 0)
+				{
+					nlwarning("3D: dynlandscape: failed to load diffuse patch atlas source '%s'", sourcePath.c_str());
+					continue;
+				}
+				if (!cells[q].convertToType(CBitmap::RGBA))
+				{
+					nlwarning("3D: dynlandscape: failed to convert diffuse patch atlas source '%s' to RGBA", sourcePath.c_str());
+					continue;
+				}
+				if (firstLoaded < 0)
+				{
+					firstLoaded = (int)q;
+					cellWidth = cells[q].getWidth();
+					cellHeight = cells[q].getHeight();
+				}
+				else if (cells[q].getWidth() != cellWidth || cells[q].getHeight() != cellHeight)
+				{
+					nlwarning("3D: dynlandscape: diffuse patch atlas source '%s' size %ux%u mismatch (expected %ux%u)",
+						sourcePath.c_str(), cells[q].getWidth(), cells[q].getHeight(), cellWidth, cellHeight);
+					continue;
+				}
+				loaded[q] = true;
+			}
+
+			CBitmap merged;
+			if (firstLoaded < 0)
+			{
+				merged.resize(1, 1);
+				memset(&merged.getPixels(0)[0], 0, 4);
+				merged.getPixels(0)[3] = 255;
+			}
+			else
+			{
+				merged.resize(cellWidth * 2, cellHeight * 2);
+				for (uint q = 0; q < 4; ++q)
+				{
+					const uint source = (q < sourceCount && loaded[q]) ? q : (uint)firstLoaded;
+					merged.blit(&cells[source], (q % 2) * cellWidth, (q / 2) * cellHeight);
+				}
+			}
+			merged.buildMipMaps();
+
+			swap(merged);
+		}
+	};
+}
+
+// ****************************************************************************
+NL3D::ITexture* CDynLandscape::findDiffusePatchAtlasTexture(const std::vector<std::string>& sourceNames)
+{
+	if (sourceNames.empty())
+		return nullptr;
+	std::string key;
+	for (const std::string& name : sourceNames)
+	{
+		key += name;
+		key += '\n';
+	}
+	auto it = m_diffusePatchAtlases.find(key);
+	if (it != m_diffusePatchAtlases.end())
+		return it->second;
+	ITexture* texture = new CDynDiffusePatchAtlasTexture(sourceNames);
+	texture->setTextureCategory(_TextureTileCategory);
+	m_diffusePatchAtlases[key] = texture;
+	return texture;
+}
+
+void CDynLandscape::clearDiffusePatchAtlasTextures()
+{
+	m_diffusePatchAtlases.clear();
 }
 
 // ****************************************************************************

@@ -52,6 +52,19 @@ public:
 	/// token (legacy bed banks leave the XRef untyped), else 128.
 	static uint tilePixelSize(const NL3D::CTileBank& tileBank, uint16 tileIndex);
 
+	/// Side length of the composed 2x2 patch atlas (in pixels and in tiles).
+	static const uint PatchAtlasSize = 2;
+	static const uint PatchAtlasPixels = 256;
+
+	/// Ordered 128px tiles for the 2x2 patch atlas of pickPool()[pickPoolIndex].
+	/// Returns false when the picked tile is not a 128px tile (256px tiles bind
+	/// directly). Otherwise fills outTiles[0..3] with the family's 128px
+	/// variants cyclically starting at the picked variant, so a 1 m patch at
+	/// the default density shows four different 128px variants and adjacent
+	/// variation slots rotate the quadrant arrangement. Families with fewer
+	/// than four 128px variants cycle/repeat the available ones.
+	bool pickPatchAtlasTiles(const NL3D::CTileBank& tileBank, uint32 pickPoolIndex, uint16 outTiles[4]) const;
+
 	/// Pick the tile to render for a texture-variation slot. Draws from
 	/// pickPool(). Distinct seeds below the candidate count map to distinct
 	/// tiles, so callers use the spatial variation slot index as seed (see
