@@ -47,7 +47,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 
 using namespace std;
 using namespace NLMISC;
@@ -1078,7 +1077,7 @@ namespace
 	// True when the desc's distType list offers at least one species allowed
 	// by the environment config for the entry: unified rule mode requires a
 	// matching `Veget` rule (and, when given, overlap with the bucket's
-	// slope/height bounds), legacy mode uses the category whitelist (no
+	// height bounds), legacy mode uses the category whitelist (no
 	// whitelist var = unfiltered non-empty list).
 	bool vegetDescPlantsAllowedSpecies(const CEnvironmentDefinition* envDef, EVegetSurfaceCategory whitelistCategory,
 		const NL3D::CTileVegetableDesc* desc, uint distType, const CVegetBucket* bucket = nullptr)
@@ -1095,8 +1094,7 @@ namespace
 				if (rule == nullptr)
 					continue;
 				if (bucket != nullptr
-					&& !vegetRuleOverlapsRanges(*rule, bucket->SlopeMinDegrees, bucket->SlopeMaxDegrees,
-						bucket->ZMin - waterZ, bucket->ZMax - waterZ))
+					&& !vegetRuleOverlapsHeightRange(*rule, bucket->ZMin - waterZ, bucket->ZMax - waterZ))
 					continue;
 				return true;
 			}
@@ -1110,47 +1108,6 @@ namespace
 				return true;
 		}
 		return false;
-	}
-
-	uint32 vegetHashMix(uint32 h, uint32 value)
-	{
-		value *= 0x9E3779B1u;
-		value ^= value >> 16;
-		h ^= value;
-		h *= 0x85EBCA6Bu;
-		h ^= h >> 13;
-		h *= 0xC2B2AE35u;
-		h ^= h >> 16;
-		return h;
-	}
-
-	uint32 vegetFloatHashBits(float value)
-	{
-		uint32 bits;
-		std::memcpy(&bits, &value, sizeof(bits));
-		return bits;
-	}
-
-	// Deterministic acceptance draw for one candidate instance: mixes the
-	// normalized shape key, the bucket's quantized cell center, the candidate
-	// index and its generated UV. No RNG/manager state is touched, so the
-	// accepted set is identical across clients and after re-extraction.
-	float vegetHashUnit(const std::string& shapeKey, const CVector& bucketCenter, uint index,
-		const CVector2f& uv)
-	{
-		uint32 h = 2166136261u;
-		for (const unsigned char c : shapeKey)
-		{
-			h ^= c;
-			h *= 16777619u;
-		}
-		h = vegetHashMix(h, vegetFloatHashBits(bucketCenter.x));
-		h = vegetHashMix(h, vegetFloatHashBits(bucketCenter.y));
-		h = vegetHashMix(h, vegetFloatHashBits(bucketCenter.z));
-		h = vegetHashMix(h, (uint32)index);
-		h = vegetHashMix(h, vegetFloatHashBits(uv.x));
-		h = vegetHashMix(h, vegetFloatHashBits(uv.y));
-		return (float)(h & 0x00FFFFFFu) * (1.f / 16777216.f);
 	}
 } // namespace
 
@@ -1277,16 +1234,15 @@ void CDynVegetableBlock::createIgForDistType(TBucketEntry& entry, uint distType,
 	// the vegetables declared for exactly that band) and keep species allowed
 	// by the unified `Veget` rules (or the legacy whitelist fallback). In
 	// rule mode the species' stock CVegetable is copied locally so the cfg
-	// density multiplier and angle neutralization never touch the shared
-	// desc; the cfg slope rule is the sole slope control.
+	// density multiplier never touches the shared desc. Slope control stays
+	// with the stock desc angle modulation: generateGroup always receives
+	// the real bucket normal, exactly like the stock landscape, so
+	// same-name desc entries with different angle types (ground/ceiling
+	// variants) keep their distinct placement bands.
 	struct TLocalSpecies
 	{
 		CVegetable Veget;
 		const CVegetRule* Rule = nullptr;
-		/// Rule mode: synthetic surface normal whose z is the desc's stock
-		/// angle middle so CVegetable::generateGroup's own angle factor is 1
-		/// and the cfg slope rule is the sole slope control.
-		CVector GenerateNormal;
 	};
 	std::vector<TLocalSpecies> allowedVegetables;
 	for (const CVegetable& veget : entry.TileVegetDesc->getVegetableList(distType))
@@ -1297,7 +1253,7 @@ void CDynVegetableBlock::createIgForDistType(TBucketEntry& entry, uint distType,
 			rule = entry.EnvDef->findVegetRule(veget.ShapeName);
 			if (rule == nullptr)
 				continue;
-			if (!vegetRuleOverlapsRanges(*rule, entry.Bucket->SlopeMinDegrees, entry.Bucket->SlopeMaxDegrees,
+			if (!vegetRuleOverlapsHeightRange(*rule,
 					entry.Bucket->ZMin - DynWater::planeWorldZ(), entry.Bucket->ZMax - DynWater::planeWorldZ()))
 				continue;
 		}
@@ -1309,37 +1265,29 @@ void CDynVegetableBlock::createIgForDistType(TBucketEntry& entry, uint distType,
 		TLocalSpecies local;
 		local.Veget = veget;
 		local.Rule = rule;
-		local.GenerateNormal = entry.Bucket->Normal;
-		if (useRules)
+		if (useRules && rule->Density != 1.f)
 		{
-			float midZ = (local.Veget.getCosAngleMin() + local.Veget.getCosAngleMax()) * 0.5f;
-			midZ = std::max(-1.f, std::min(1.f, midZ));
-			const float midXY = sqrtf(std::max(0.f, 1.f - midZ * midZ));
-			local.GenerateNormal.set(midXY, 0.f, midZ); // stock angleFact == 1
-			if (rule->Density != 1.f)
-			{
-				local.Veget.Density.Abs *= rule->Density;
-				local.Veget.Density.Rand *= rule->Density;
-				if (local.Veget.MaxDensity >= 0.f)
-					local.Veget.MaxDensity *= rule->Density;
-			}
+			local.Veget.Density.Abs *= rule->Density;
+			local.Veget.Density.Rand *= rule->Density;
+			if (local.Veget.MaxDensity >= 0.f)
+				local.Veget.MaxDensity *= rule->Density;
 		}
 		allowedVegetables.push_back(local);
 	}
 	if (allowedVegetables.empty())
 		return; // nothing for this band: no IG (budget unaffected)
 
-	// Generate candidate UVs stock-style (bucket = generating patch), then
+	// Generate candidate UVs stock-style (bucket = generating patch, real
+	// bucket normal so the desc's own angle modulation applies), then
 	// resolve each candidate to its exact world position and landing facet
-	// normal and apply the cfg rule (slope feather * height range gate) with
-	// a deterministic position/shape/UV hash draw. Only accepted candidates
-	// are reserved and emitted.
+	// normal and apply the cfg height gate. Only accepted candidates are
+	// reserved and emitted.
 	const uint distAddSeed = entry.TileVegetDesc->getVegetableSeed(distType);
 	std::vector<std::vector<CVector2f>> instanceUVArray(allowedVegetables.size());
 	for (uint v = 0; v < allowedVegetables.size(); ++v)
 	{
 		allowedVegetables[v].Veget.generateGroup(entry.Bucket->Center,
-			allowedVegetables[v].GenerateNormal, entry.Bucket->Area, v + distAddSeed, instanceUVArray[v]);
+			entry.Bucket->Normal, entry.Bucket->Area, v + distAddSeed, instanceUVArray[v]);
 	}
 
 	struct TCandidate
@@ -1360,18 +1308,11 @@ void CDynVegetableBlock::createIgForDistType(TBucketEntry& entry, uint distType,
 		{
 			CVector instancePos, instanceNormal;
 			vegetBucketResolvePosition(*entry.Bucket, instanceUV[j], instancePos, instanceNormal);
-			float weight = 1.f;
-			if (useRules && species.Rule != nullptr)
-				weight = evaluateVegetRuleWeight(*species.Rule, instanceNormal, instancePos.z - waterZ);
-			if (weight <= 0.f)
+			// Height gate only (0/1): slope control is the stock desc angle
+			// modulation, evaluated by generateGroup above.
+			if (useRules && species.Rule != nullptr
+				&& evaluateVegetRuleWeight(*species.Rule, instancePos.z - waterZ) <= 0.f)
 				continue;
-			if (weight < 1.f)
-			{
-				const float draw = vegetHashUnit(species.Rule != nullptr ? species.Rule->ShapeName : std::string(),
-					entry.Bucket->Center, j, instanceUV[j]);
-				if (draw >= weight)
-					continue;
-			}
 			TCandidate candidate;
 			candidate.Pos = instancePos;
 			candidate.Normal = instanceNormal;
@@ -1388,7 +1329,13 @@ void CDynVegetableBlock::createIgForDistType(TBucketEntry& entry, uint distType,
 
 	// Water state of the surface group: submerged facets plant in the
 	// underwater layer (stock CVegetable::UnderWater), dry ones above.
-	const CVegetable::TVegetableWater waterState = entry.UnderWater ? CVegetable::UnderWater : CVegetable::AboveWater;
+	// Buckets whose member triangles straddle the water plane emulate the
+	// stock IntersectWater state: their instances render without the ZSort
+	// distance fade (stock tiles intersecting a water shape, see
+	// CVegetableManager::getRdrPassInfoForShape).
+	CVegetable::TVegetableWater waterState = entry.UnderWater ? CVegetable::UnderWater : CVegetable::AboveWater;
+	if (vegetBucketStraddlesWaterPlane(*entry.Bucket, waterZ))
+		waterState = CVegetable::IntersectWater;
 
 	// Remap every emitted shape's Tex0 into the merged atlas BEFORE compiling
 	// the first instance of it (Tex0 is copied into the vegetable VBs at
@@ -1415,7 +1362,8 @@ void CDynVegetableBlock::createIgForDistType(TBucketEntry& entry, uint distType,
 
 	// Then generate the real instances from the cached accepted positions.
 	// Lighting: white ambient, diffuse shade from the landing facet slope;
-	// water state from the surface group (submerged facets plant underwater).
+	// water state from the surface group (submerged facets plant underwater,
+	// straddling buckets use the IntersectWater no-fade state).
 	const CRGBAF ambientF(1.f, 1.f, 1.f, 1.f);
 	const float blendDistMax = (distType + 1) * NL3D_VEGETABLE_BLOCK_ELTDIST;
 	// NB: the "late-create fade" experiment (shift the blend window to start
@@ -1784,14 +1732,13 @@ void CDynLandscape::dumpVegetableData() const
 		{
 			if (rule.HasHeight)
 			{
-				nlinfo("DYNVEGET:   rule shape='%s' slope=%.1f..%.1f slope_blend=%.1f height=%.2f..%.2f density=%.3f",
-					rule.ShapeName.c_str(), rule.SlopeMin, rule.SlopeMax, rule.SlopeBlend,
-					rule.HeightMin, rule.HeightMax, rule.Density);
+				nlinfo("DYNVEGET:   rule shape='%s' height=%.2f..%.2f density=%.3f",
+					rule.ShapeName.c_str(), rule.HeightMin, rule.HeightMax, rule.Density);
 			}
 			else
 			{
-				nlinfo("DYNVEGET:   rule shape='%s' slope=%.1f..%.1f slope_blend=%.1f height=any density=%.3f",
-					rule.ShapeName.c_str(), rule.SlopeMin, rule.SlopeMax, rule.SlopeBlend, rule.Density);
+				nlinfo("DYNVEGET:   rule shape='%s' height=any density=%.3f",
+					rule.ShapeName.c_str(), rule.Density);
 			}
 		}
 	}

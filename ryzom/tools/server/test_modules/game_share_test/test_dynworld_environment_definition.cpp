@@ -761,47 +761,42 @@ TEST(DynworldEnvironmentDefinitionTest, ShippedEnvironmentCfgsHaveVegetRules)
     }
 
     // lakes: the shared Tryker_Plage desc mixes land and marine shapes; the
-    // rules keep land species dry, marine species underwater, and confine the
-    // tall algae to their shallow band below the water surface.
+    // rules keep land species above water, marine species below, and confine
+    // the tall algae to their deep band below the water surface. Slope is not
+    // cfg-driven anymore (the stock desc angle modulation decides it).
     CEnvironmentDefinition lakes;
     lakes.initialize((envDir + "/lakes.cfg").c_str());
     const CVegetRule* palm = lakes.findVegetRule("tr_palm.veget");
     ASSERT_NE(palm, nullptr);
     EXPECT_TRUE(palm->HasHeight);
-    EXPECT_FLOAT_EQ(palm->HeightMin, 0.f);
-    EXPECT_FLOAT_EQ(palm->SlopeMin, 0.f);
-    EXPECT_FLOAT_EQ(palm->SlopeMax, 90.f);
+    EXPECT_FLOAT_EQ(palm->HeightMin, -5.f);
+    EXPECT_FLOAT_EQ(palm->HeightMax, -1.f);
     const CVegetRule* anemone = lakes.findVegetRule("TR_Anemone");
     ASSERT_NE(anemone, nullptr);
     EXPECT_TRUE(anemone->HasHeight);
     EXPECT_FLOAT_EQ(anemone->HeightMin, -1000.f);
-    EXPECT_FLOAT_EQ(anemone->HeightMax, 0.f);
+    EXPECT_FLOAT_EQ(anemone->HeightMax, -10.f);
     const CVegetRule* alga = lakes.findVegetRule("TR_Alga_A.veget");
     ASSERT_NE(alga, nullptr);
     EXPECT_TRUE(alga->HasHeight);
-    EXPECT_FLOAT_EQ(alga->HeightMin, -3.f);
-    EXPECT_FLOAT_EQ(alga->HeightMax, -0.5f);
-    EXPECT_FLOAT_EQ(alga->SlopeMin, 0.f);
-    EXPECT_FLOAT_EQ(alga->SlopeMax, 30.f);
-    EXPECT_FLOAT_EQ(alga->SlopeBlend, 5.f);
+    EXPECT_FLOAT_EQ(alga->HeightMin, -10.f);
+    EXPECT_FLOAT_EQ(alga->HeightMax, -3.f);
     EXPECT_FLOAT_EQ(alga->Density, 1.f);
     // duplicate shape keys resolve case/suffix-insensitively
     EXPECT_EQ(lakes.findVegetRule("tr_alga_a.VEGET"), alga);
     EXPECT_EQ(lakes.findVegetRule("Unknown_Shape.veget"), nullptr);
 
-    // forest: flat ground species are dry+gentle, cliff/marsh species cover
-    // all slopes.
+    // forest: ground species are above water, cliff/marsh species unrestricted.
     CEnvironmentDefinition forest;
     forest.initialize((envDir + "/forest.cfg").c_str());
     const CVegetRule* fleur = forest.findVegetRule("Ju_FleurA.veget");
     ASSERT_NE(fleur, nullptr);
     EXPECT_TRUE(fleur->HasHeight);
-    EXPECT_FLOAT_EQ(fleur->SlopeMin, 0.f);
-    EXPECT_FLOAT_EQ(fleur->SlopeMax, 45.f);
+    EXPECT_FLOAT_EQ(fleur->HeightMin, 0.f);
+    EXPECT_FLOAT_EQ(fleur->HeightMax, 1000.f);
     const CVegetRule* liane = forest.findVegetRule("Ju_LianeSolA.veget");
     ASSERT_NE(liane, nullptr);
     EXPECT_FALSE(liane->HasHeight);
-    EXPECT_FLOAT_EQ(liane->SlopeMax, 90.f);
 }
 
 // Unified `Veget` list parsing: key=value attributes, defaults, malformed
@@ -822,19 +817,17 @@ TEST(DynworldEnvironmentDefinitionTest, VegetRulesAreParsed)
         << "BigFlora = { 101 };\n"
         << "SmallFlora = { 202 };\n"
         << "Veget = {\n"
-        << "  \"Foo_A.veget slope=10..40 slope_blend=3 height=-2.5..1.5 density=0.5\",\n"
+        << "  \"Foo_A.veget height=-2.5..1.5 density=0.5\",\n"
         << "  \"barB\",\n"
-        << "  \"Dup slope=0..20\",\n"
-        << "  \"dup slope=10..30\",\n"
-        << "  \"BadRange slope=50..10\",\n"
-        << "  \"BadSlopeLow slope=-1..10\",\n"
-        << "  \"BadSlopeHigh slope=0..181\",\n"
-        << "  \"BadHeight height=2..1\",\n"
+        << "  \"Dup height=0..20\",\n"
+        << "  \"dup height=10..30\",\n"
+        << "  \"BadRange height=50..10\",\n"
         << "  \"DegenerateHeight height=2..2\",\n"
-        << "  \"BadBlend slope_blend=-1\",\n"
+        << "  \"BadSlope slope=10..40\",\n"
+        << "  \"BadBlend slope_blend=3\",\n"
         << "  \"BadDensity density=0\",\n"
         << "  \"BadKey bogus=1\",\n"
-        << "  \"BadSyntax slope\"\n"
+        << "  \"BadSyntax height\"\n"
         << "};\n";
     configFile.close();
 
@@ -847,9 +840,6 @@ TEST(DynworldEnvironmentDefinitionTest, VegetRulesAreParsed)
 
     const CVegetRule* foo = environment.findVegetRule("FOO_A");
     ASSERT_NE(foo, nullptr);
-    EXPECT_FLOAT_EQ(foo->SlopeMin, 10.f);
-    EXPECT_FLOAT_EQ(foo->SlopeMax, 40.f);
-    EXPECT_FLOAT_EQ(foo->SlopeBlend, 3.f);
     EXPECT_TRUE(foo->HasHeight);
     EXPECT_FLOAT_EQ(foo->HeightMin, -2.5f);
     EXPECT_FLOAT_EQ(foo->HeightMax, 1.5f);
@@ -857,16 +847,19 @@ TEST(DynworldEnvironmentDefinitionTest, VegetRulesAreParsed)
 
     const CVegetRule* bar = environment.findVegetRule("barb.veget");
     ASSERT_NE(bar, nullptr);
-    EXPECT_FLOAT_EQ(bar->SlopeMin, 0.f);
-    EXPECT_FLOAT_EQ(bar->SlopeMax, 90.f);
-    EXPECT_FLOAT_EQ(bar->SlopeBlend, 5.f);
     EXPECT_FALSE(bar->HasHeight);
     EXPECT_FLOAT_EQ(bar->Density, 1.f);
 
     const CVegetRule* dup = environment.findVegetRule("dup");
     ASSERT_NE(dup, nullptr);
-    EXPECT_FLOAT_EQ(dup->SlopeMin, 0.f);
-    EXPECT_FLOAT_EQ(dup->SlopeMax, 20.f); // first wins
+    EXPECT_TRUE(dup->HasHeight);
+    EXPECT_FLOAT_EQ(dup->HeightMin, 0.f);
+    EXPECT_FLOAT_EQ(dup->HeightMax, 20.f); // first wins
+
+    // slope/slope_blend are no longer rule attributes: such entries are
+    // rejected like any unknown key.
+    EXPECT_EQ(environment.findVegetRule("BadSlope"), nullptr);
+    EXPECT_EQ(environment.findVegetRule("BadBlend"), nullptr);
 
     // Degenerate min == max is accepted as a single height slice (warned).
     const CVegetRule* slice = environment.findVegetRule("DegenerateHeight");
@@ -906,148 +899,55 @@ TEST(DynworldEnvironmentDefinitionTest, EmptyVegetRulesPlantNothing)
     EXPECT_EQ(environment.findVegetRule("Anything.veget"), nullptr);
 }
 
-// Pure slope/height rule evaluation helpers.
-TEST(DynworldEnvironmentDefinitionTest, VegetRuleWeightsAndFeather)
+// Pure height rule evaluation helpers. Slope is not cfg-driven anymore:
+// it comes from the stock desc angle modulation (CVegetable::generateGroup
+// with the real surface normal).
+TEST(DynworldEnvironmentDefinitionTest, VegetRuleWeights)
 {
-    const NLMISC::CVector flat(0.f, 0.f, 1.f);
-    const NLMISC::CVector ceiling(0.f, 0.f, -1.f);
-    const NLMISC::CVector wall(1.f, 0.f, 0.f);
-    auto slopeNormal = [](float deg) {
-        const float rad = deg * 3.14159265358979323846f / 180.f;
-        return NLMISC::CVector(std::sin(rad), 0.f, std::cos(rad));
-    };
-    const float invSqrt2 = 0.70710678f;
-    const NLMISC::CVector slope45(invSqrt2, 0.f, invSqrt2);
-
-    EXPECT_NEAR(vegetNormalSlopeDegrees(flat), 0.f, 1e-3f);
-    EXPECT_NEAR(vegetNormalSlopeDegrees(slope45), 45.f, 1e-3f);
-    EXPECT_NEAR(vegetNormalSlopeDegrees(wall), 90.f, 1e-3f);
-    EXPECT_NEAR(vegetNormalSlopeDegrees(ceiling), 180.f, 1e-3f);
-
-    // Ground rule 0..45, blend 5: weight ramps inward from both edges,
-    // full 1 on [5..40], 0 outside (and at the edges).
-    CVegetRule ground;
-    ground.SlopeMin = 0.f;
-    ground.SlopeMax = 45.f;
-    ground.SlopeBlend = 5.f;
-    EXPECT_NEAR(evaluateVegetRuleWeight(ground, flat, 0.f), 0.f, 1e-3f); // edge
-    EXPECT_NEAR(evaluateVegetRuleWeight(ground, slopeNormal(2.5f), 0.f), 0.5f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(ground, slopeNormal(5.f), 0.f), 1.f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(ground, slopeNormal(40.f), 0.f), 1.f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(ground, slopeNormal(42.5f), 0.f), 0.5f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(ground, slopeNormal(45.f), 0.f), 0.f, 1e-3f); // edge
-    EXPECT_NEAR(evaluateVegetRuleWeight(ground, wall, 0.f), 0.f, 1e-3f);
-
-    // Wall rule 45..90, blend 5: full 1 on [50..85].
-    CVegetRule wallRule;
-    wallRule.SlopeMin = 45.f;
-    wallRule.SlopeMax = 90.f;
-    wallRule.SlopeBlend = 5.f;
-    EXPECT_NEAR(evaluateVegetRuleWeight(wallRule, slope45, 0.f), 0.f, 1e-3f); // edge
-    EXPECT_NEAR(evaluateVegetRuleWeight(wallRule, slopeNormal(47.5f), 0.f), 0.5f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(wallRule, slopeNormal(50.f), 0.f), 1.f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(wallRule, slopeNormal(85.f), 0.f), 1.f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(wallRule, slopeNormal(87.5f), 0.f), 0.5f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(wallRule, wall, 0.f), 0.f, 1e-3f);
-
-    // Overhang rule 90..180, blend 5: full 1 on [95..175], ceiling edge 0.
-    CVegetRule overhang;
-    overhang.SlopeMin = 90.f;
-    overhang.SlopeMax = 180.f;
-    overhang.SlopeBlend = 5.f;
-    EXPECT_NEAR(evaluateVegetRuleWeight(overhang, wall, 0.f), 0.f, 1e-3f); // edge
-    EXPECT_NEAR(evaluateVegetRuleWeight(overhang, slopeNormal(92.5f), 0.f), 0.5f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(overhang, slopeNormal(95.f), 0.f), 1.f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(overhang, slopeNormal(175.f), 0.f), 1.f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(overhang, slopeNormal(177.5f), 0.f), 0.5f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(overhang, ceiling, 0.f), 0.f, 1e-3f); // edge
-    EXPECT_NEAR(evaluateVegetRuleWeight(overhang, slope45, 0.f), 0.f, 1e-3f);
-
-    // slope_blend is clamped to half the range (here 5): the two inward
-    // ramps meet at the midpoint instead of crossing.
-    CVegetRule narrow;
-    narrow.SlopeMin = 10.f;
-    narrow.SlopeMax = 20.f;
-    narrow.SlopeBlend = 100.f;
-    EXPECT_NEAR(evaluateVegetRuleWeight(narrow, slopeNormal(10.f), 0.f), 0.f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(narrow, slopeNormal(12.5f), 0.f), 0.5f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(narrow, slopeNormal(15.f), 0.f), 1.f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(narrow, slopeNormal(17.5f), 0.f), 0.5f, 1e-3f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(narrow, slopeNormal(20.f), 0.f), 0.f, 1e-3f);
-
-    // slope_blend == 0 is a hard gate: weight 1 throughout the declared range.
-    CVegetRule hard;
-    hard.SlopeMin = 10.f;
-    hard.SlopeMax = 20.f;
-    hard.SlopeBlend = 0.f;
-    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(hard, slopeNormal(10.f), 0.f), 1.f);
-    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(hard, slopeNormal(15.f), 0.f), 1.f);
-    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(hard, slopeNormal(20.f), 0.f), 1.f);
-    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(hard, slopeNormal(9.9f), 0.f), 0.f);
-    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(hard, slopeNormal(20.1f), 0.f), 0.f);
+    // No height range: unrestricted, weight 1 everywhere.
+    CVegetRule any;
+    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(any, -1000.f), 1.f);
+    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(any, 0.f), 1.f);
+    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(any, 1000.f), 1.f);
 
     // Height range is a hard uniform gate relative to the water plane.
     CVegetRule algae;
-    algae.SlopeMin = 0.f;
-    algae.SlopeMax = 90.f;
-    algae.SlopeBlend = 0.f;
     algae.HasHeight = true;
     algae.HeightMin = -3.f;
     algae.HeightMax = -0.5f;
-    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, flat, -3.f), 1.f);
-    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, flat, -0.5f), 1.f);
-    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, flat, -1.75f), 1.f);
-    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, flat, -3.01f), 0.f);
-    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, flat, -0.49f), 0.f);
-    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, flat, 0.f), 0.f);
+    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, -3.f), 1.f);
+    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, -0.5f), 1.f);
+    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, -1.75f), 1.f);
+    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, -3.01f), 0.f);
+    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, -0.49f), 0.f);
+    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, 0.f), 0.f);
 
-    // Combined: slope weight * height gate (height fail wins).
-    EXPECT_NEAR(evaluateVegetRuleWeight(wallRule, slopeNormal(47.5f), -1.f), 0.5f, 1e-3f);
-    wallRule.HasHeight = true;
-    wallRule.HeightMin = 0.f;
-    wallRule.HeightMax = 10.f;
-    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(wallRule, slopeNormal(47.5f), -1.f), 0.f);
-    EXPECT_NEAR(evaluateVegetRuleWeight(wallRule, slopeNormal(47.5f), 2.f), 0.5f, 1e-3f);
-
-    // Feasibility overlap uses the declared slope support and rejects
-    // disjoint height/slope buckets.
-    CVegetRule rule;
-    rule.SlopeMin = 45.f;
-    rule.SlopeMax = 90.f;
-    rule.SlopeBlend = 5.f;
-    rule.HasHeight = true;
-    rule.HeightMin = -3.f;
-    rule.HeightMax = -0.5f;
-    EXPECT_TRUE(vegetRuleOverlapsRanges(rule, 50.f, 60.f, -2.f, -1.f));
-    EXPECT_TRUE(vegetRuleOverlapsRanges(rule, 40.f, 50.f, -2.f, -1.f));
-    EXPECT_FALSE(vegetRuleOverlapsRanges(rule, 40.f, 44.9f, -2.f, -1.f));
-    EXPECT_FALSE(vegetRuleOverlapsRanges(rule, 50.f, 60.f, 0.f, 5.f));
-    float supportMin, supportMax;
-    vegetRuleSlopeSupport(rule, supportMin, supportMax);
-    EXPECT_FLOAT_EQ(supportMin, 45.f);
-    EXPECT_FLOAT_EQ(supportMax, 90.f);
+    // Feasibility overlap uses the height range and rejects disjoint buckets.
+    EXPECT_TRUE(vegetRuleOverlapsHeightRange(algae, -2.f, -1.f));
+    EXPECT_TRUE(vegetRuleOverlapsHeightRange(algae, -3.f, -3.f)); // touching
+    EXPECT_TRUE(vegetRuleOverlapsHeightRange(algae, -0.5f, 5.f)); // touching
+    EXPECT_FALSE(vegetRuleOverlapsHeightRange(algae, 0.f, 5.f));
+    EXPECT_FALSE(vegetRuleOverlapsHeightRange(algae, -5.f, -4.f));
+    EXPECT_TRUE(vegetRuleOverlapsHeightRange(any, 0.f, 5.f)); // no height: always feasible
 }
+
+
 
 // Height weighting is a uniform inclusive range gate: across a dense height
 // lattice every in-band sample has weight 1 and every out-of-band sample 0
-// (no peak/falloff; boundaries inclusive). Uses the shipped lakes tall-algae
-// band shape (-3..-0.5 m relative to the water plane).
+// (no peak/falloff; boundaries inclusive).
 TEST(DynworldEnvironmentDefinitionTest, VegetRuleUniformHeightLattice)
 {
     CVegetRule algae;
-    algae.SlopeMin = 0.f;
-    algae.SlopeMax = 90.f;
-    algae.SlopeBlend = 0.f;
     algae.HasHeight = true;
     algae.HeightMin = -3.f;
     algae.HeightMax = -0.5f;
-    const NLMISC::CVector flat(0.f, 0.f, 1.f);
 
     uint inBand = 0, outOfBand = 0, fractional = 0;
     for (int i = -1000; i <= 1000; ++i)
     {
         const float h = float(i) * 0.005f; // -5.000 .. 5.000 in 5 mm steps
-        const float weight = evaluateVegetRuleWeight(algae, flat, h);
+        const float weight = evaluateVegetRuleWeight(algae, h);
         const bool expectedIn = (h >= -3.f && h <= -0.5f);
         if (expectedIn)
         {
@@ -1065,6 +965,6 @@ TEST(DynworldEnvironmentDefinitionTest, VegetRuleUniformHeightLattice)
     EXPECT_EQ(fractional, 0u); // uniform 0/1 gate, no curve
     EXPECT_GT(inBand, 0u);
     EXPECT_GT(outOfBand, 0u);
-    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, flat, -3.f), 1.f);
-    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, flat, -0.5f), 1.f);
+    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, -3.f), 1.f);
+    EXPECT_FLOAT_EQ(evaluateVegetRuleWeight(algae, -0.5f), 1.f);
 }

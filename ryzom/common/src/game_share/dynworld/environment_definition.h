@@ -60,17 +60,15 @@ enum class EVegetSurfaceCategory : uint8
 
 /**
  * One `Veget` placement rule (docs/DYNWORLD_MICROVEG_RULES_PLAN.md):
- * a microvegetation shape bound to a signed surface-slope range and an
- * optional root-height range relative to the shared water plane.
+ * a microvegetation shape bound to an optional root-height range relative
+ * to the shared water plane and an optional density multiplier.
  *
- * - Slope is in degrees between the landing facet normal and +Z:
- *   0 = flat up-facing, 90 = vertical wall, >90 = overhanging/ceiling,
- *   180 = flat ceiling.  The declared range [SlopeMin, SlopeMax] is the
- *   true support (outside = 0).  Inside it, `SlopeBlend` feathers the weight
- *   inward from both edges: 0 at SlopeMin/SlopeMax, linear to 1 at
- *   SlopeMin+blend / SlopeMax-blend, 1 in between, where
- *   blend = min(SlopeBlend, (SlopeMax-SlopeMin)/2).  `SlopeBlend = 0` is a
- *   hard gate (1 throughout the declared range).
+ * Slope control is deliberately NOT cfg-driven: it comes from the stock
+ * vegetable desc angle modulation (CVegetable::setAngleGround/Wall/Ceiling),
+ * which CVegetable::generateGroup evaluates with the real surface normal,
+ * exactly like the stock landscape does. This also keeps same-name desc
+ * entries with different angle types (ground vs ceiling variants) distinct.
+ *
  * - Height is the instance root Z minus DynWater::planeWorldZ(), in metres:
  *   negative underwater, 0 at the water surface, positive above water.
  *   Absent (`HasHeight == false`) means no height restriction; present is a
@@ -81,30 +79,18 @@ struct CVegetRule
 {
 	/// Normalized shape key: trimmed, optional `.veget` stripped, lower-case.
 	std::string ShapeName;
-	float SlopeMin = 0.f;
-	float SlopeMax = 90.f;
-	float SlopeBlend = 5.f;
 	bool HasHeight = false;
 	float HeightMin = 0.f;
 	float HeightMax = 0.f;
 	float Density = 1.f;
 };
 
-/// Signed slope angle in degrees of a facet normal relative to +Z (0..180).
-float vegetNormalSlopeDegrees(const NLMISC::CVector& normal);
+/// Rule weight in [0,1] for one instance: the uniform height gate (0 or 1).
+float evaluateVegetRuleWeight(const CVegetRule& rule, float heightRelativeToWater);
 
-/// Declared inclusive slope support [outMin, outMax] (clamped to 0..180).
-void vegetRuleSlopeSupport(const CVegetRule& rule, float& outMin, float& outMax);
-
-/// Combined rule weight in [0,1] for one instance (slope feather * height gate).
-float evaluateVegetRuleWeight(const CVegetRule& rule, const NLMISC::CVector& normal,
-	float heightRelativeToWater);
-
-/// Cheap feasibility test: can any facet whose slope lies in
-/// [slopeMinDeg, slopeMaxDeg] and whose height (relative to water) lies in
-/// [heightMinRel, heightMaxRel] receive a non-zero weight under the rule?
-bool vegetRuleOverlapsRanges(const CVegetRule& rule, float slopeMinDeg, float slopeMaxDeg,
-	float heightMinRel, float heightMaxRel);
+/// Cheap feasibility test: can an instance whose height (relative to water)
+/// lies in [heightMinRel, heightMaxRel] receive a non-zero weight under the rule?
+bool vegetRuleOverlapsHeightRange(const CVegetRule& rule, float heightMinRel, float heightMaxRel);
 
 /**
  * One flora-list entry: sheet id plus the authored placement parameters

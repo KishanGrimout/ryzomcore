@@ -192,7 +192,6 @@ void computeVegetPlacements(const TDecodedMesh& mesh, const CVegetSurfaceTable& 
 		const bool steep = fabsf(normal.z) < 0.7f;
 		const float facetZ = (p0.z + p1.z + p2.z) / 3.f;
 		const bool underWater = facetZ < DynWater::planeWorldZ();
-		const float facetSlopeDeg = vegetNormalSlopeDegrees(normal);
 		EVegetSurfaceCategory category;
 		if (steep)
 		{
@@ -203,8 +202,9 @@ void computeVegetPlacements(const TDecodedMesh& mesh, const CVegetSurfaceTable& 
 		else
 		{
 			// Flat cliff-material tops stay bare; downward-facing flat
-			// overhangs/ceilings are admitted (signed slope rules address
-			// them above 90 deg). Non-cliff flat facets keep the water split.
+			// overhangs/ceilings are admitted so the desc's own ceiling-angle
+			// entries can plant there (stock angle modulation decides).
+			// Non-cliff flat facets keep the water split.
 			if (isCliff && normal.z > 0.7f)
 				continue;
 			category = underWater ? EVegetSurfaceCategory::UnderWater : EVegetSurfaceCategory::AboveWater;
@@ -227,15 +227,11 @@ void computeVegetPlacements(const TDecodedMesh& mesh, const CVegetSurfaceTable& 
 			bucket.SurfaceCenter.set(0.f, 0.f, 0.f);
 			bucket.ZMin = std::min(p0.z, std::min(p1.z, p2.z));
 			bucket.ZMax = std::max(p0.z, std::max(p1.z, p2.z));
-			bucket.SlopeMinDegrees = facetSlopeDeg;
-			bucket.SlopeMaxDegrees = facetSlopeDeg;
 		}
 		else
 		{
 			bucket.ZMin = std::min(bucket.ZMin, std::min(p0.z, std::min(p1.z, p2.z)));
 			bucket.ZMax = std::max(bucket.ZMax, std::max(p0.z, std::max(p1.z, p2.z)));
-			bucket.SlopeMinDegrees = std::min(bucket.SlopeMinDegrees, facetSlopeDeg);
-			bucket.SlopeMaxDegrees = std::max(bucket.SlopeMaxDegrees, facetSlopeDeg);
 		}
 		bucket.TriAreas.push_back(area);
 		bucket.TriCorners.push_back(p0);
@@ -335,4 +331,10 @@ void vegetBucketResolvePosition(const CVegetBucket& bucket, const CVector2f& uv,
 	else
 		normal.set(0.f, 0.f, 1.f);
 	outNormal = normal;
+}
+
+// ****************************************************************************
+bool vegetBucketStraddlesWaterPlane(const CVegetBucket& bucket, float waterZ)
+{
+	return bucket.ZMin < waterZ && bucket.ZMax > waterZ;
 }

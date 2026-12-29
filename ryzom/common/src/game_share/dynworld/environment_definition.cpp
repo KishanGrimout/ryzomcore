@@ -121,31 +121,11 @@ bool parseFloatRange(const std::string& value, float& outMin, float& outMax)
 }
 
 /// Parses one `key=value` attribute of a `Veget` rule entry. Returns false
-/// on an unknown key or out-of-range/malformed value (the entry is skipped).
+/// on an unknown key (slope/slope_blend included: slope control comes from
+/// the stock desc angle modulation, not the cfg) or out-of-range/malformed
+/// value (the entry is skipped).
 bool parseVegetRuleAttribute(const std::string& key, const std::string& value, CVegetRule& rule)
 {
-	if (key == "slope")
-	{
-		float minSlope, maxSlope;
-		if (!parseFloatRange(value, minSlope, maxSlope))
-			return false;
-		if (minSlope < 0.f || maxSlope > 180.f || minSlope > maxSlope)
-			return false;
-		if (minSlope == maxSlope)
-			nlwarning("CEnvironmentDefinition: degenerate Veget slope range %g..%g (single-angle support)",
-				minSlope, maxSlope);
-		rule.SlopeMin = minSlope;
-		rule.SlopeMax = maxSlope;
-		return true;
-	}
-	if (key == "slope_blend")
-	{
-		float blend;
-		if (!parseFiniteFloat(value, blend) || blend < 0.f)
-			return false;
-		rule.SlopeBlend = blend;
-		return true;
-	}
 	if (key == "height")
 	{
 		float minHeight, maxHeight;
@@ -174,59 +154,18 @@ bool parseVegetRuleAttribute(const std::string& key, const std::string& value, C
 
 } // namespace
 
-float vegetNormalSlopeDegrees(const NLMISC::CVector& normal)
-{
-	const float len = normal.norm();
-	float z = (len > 1e-12f) ? normal.z / len : 1.f;
-	if (z > 1.f) z = 1.f;
-	if (z < -1.f) z = -1.f;
-	return acosf(z) * (180.f / 3.14159265358979323846f);
-}
-
-void vegetRuleSlopeSupport(const CVegetRule& rule, float& outMin, float& outMax)
-{
-	// The declared inclusive range is the true support; slope_blend only
-	// feathers the weight inward from these edges.
-	outMin = std::max(0.f, std::min(180.f, rule.SlopeMin));
-	outMax = std::max(outMin, std::min(180.f, rule.SlopeMax));
-}
-
-float evaluateVegetRuleWeight(const CVegetRule& rule, const NLMISC::CVector& normal,
-	float heightRelativeToWater)
+float evaluateVegetRuleWeight(const CVegetRule& rule, float heightRelativeToWater)
 {
 	if (rule.HasHeight && (heightRelativeToWater < rule.HeightMin || heightRelativeToWater > rule.HeightMax))
 		return 0.f;
-
-	// Angle comparisons tolerate acos/trig rounding so a boundary facet is
-	// still inside its inclusive rule (and degenerate single-angle slices
-	// remain reachable). 1e-4 deg is far below any geometric distinction.
-	const float slopeEps = 1e-4f;
-	const float slope = vegetNormalSlopeDegrees(normal);
-	if (slope < rule.SlopeMin - slopeEps || slope > rule.SlopeMax + slopeEps)
-		return 0.f;
-
-	// Linear feather inward from both bounds: 0 at the edge, 1 at the inner
-	// edge, full 1 inside. Clamped to half the range so the two ramps never
-	// cross; slope_blend == 0 is a hard gate.
-	const float blend = std::max(0.f, std::min(rule.SlopeBlend, (rule.SlopeMax - rule.SlopeMin) * 0.5f));
-	if (blend <= 0.f)
-		return 1.f;
-	if (slope < rule.SlopeMin + blend)
-		return std::max(0.f, (slope - rule.SlopeMin) / blend);
-	if (slope > rule.SlopeMax - blend)
-		return std::max(0.f, (rule.SlopeMax - slope) / blend);
 	return 1.f;
 }
 
-bool vegetRuleOverlapsRanges(const CVegetRule& rule, float slopeMinDeg, float slopeMaxDeg,
-	float heightMinRel, float heightMaxRel)
+bool vegetRuleOverlapsHeightRange(const CVegetRule& rule, float heightMinRel, float heightMaxRel)
 {
-	if (rule.HasHeight && (heightMaxRel < rule.HeightMin || heightMinRel > rule.HeightMax))
-		return false;
-	float supportMin, supportMax;
-	vegetRuleSlopeSupport(rule, supportMin, supportMax);
-	const float slopeEps = 1e-4f;
-	return !(slopeMaxDeg < supportMin - slopeEps || slopeMinDeg > supportMax + slopeEps);
+	if (!rule.HasHeight)
+		return true;
+	return !(heightMaxRel < rule.HeightMin || heightMinRel > rule.HeightMax);
 }
 
 void CEnvironmentDefinition::parseFloraList(const char* varName, std::vector<CFloraEntry>& entries, std::vector<uint32>& sheetIds)

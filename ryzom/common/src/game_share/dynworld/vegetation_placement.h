@@ -110,16 +110,13 @@ struct CVegetBucket
 	NLMISC::CVector Normal;
 	/// Sum of the member triangle areas, in m^2. Equals sum(TriAreas).
 	float Area;
-	/// Additive feasibility bounds over the member triangles: ZMin/ZMax
-	/// are the min/max corner world Z, SlopeMinDegrees/SlopeMaxDegrees the
-	/// min/max signed facet slope (see vegetNormalSlopeDegrees; 0 flat
-	/// up-facing, 90 wall, >90 overhang/ceiling). Used only to skip buckets
-	/// that cannot overlap any cfg rule; instance filtering uses the exact
-	/// resolved landing facet/position.
+	/// Additive feasibility bounds over the member triangles: ZMin/ZMax are
+	/// the min/max corner world Z. Used to skip buckets that cannot overlap
+	/// any cfg height rule, and to detect buckets straddling the water plane
+	/// (stock IntersectWater emulation); instance filtering uses the exact
+	/// resolved landing position.
 	float ZMin = 0.f;
 	float ZMax = 0.f;
-	float SlopeMinDegrees = 0.f;
-	float SlopeMaxDegrees = 0.f;
 	/// Member triangle areas, in mesh-index order (one per member triangle).
 	std::vector<float> TriAreas;
 	/// Member triangle corners in world space, 3 per member triangle (stride
@@ -130,7 +127,8 @@ struct CVegetBucket
 /// All plantable buckets of one (biome, material, surface category, water
 /// state) surface. The category is the legacy desc-family split (steep /
 /// flat); `Veget` rules replace the per-category species whitelist by
-/// evaluating each resolved instance's facet slope and height. UnderWater is
+/// evaluating each resolved instance's root height against the water plane
+/// (slope control stays with the stock desc angle modulation). UnderWater is
 /// the stock CVegetable water state for the bucket's instances (true for
 /// submerged facets, including submerged cliff faces).
 struct CVegetSurfaceGroup
@@ -193,5 +191,12 @@ void computeVegetPlacements(const TDecodedMesh& mesh, const uint8 (&soilIds)[Veg
 /// \param outNormal the landing triangle's face normal (orientation basis).
 void vegetBucketResolvePosition(const CVegetBucket& bucket, const NLMISC::CVector2f& uv,
 	NLMISC::CVector& outPos, NLMISC::CVector& outNormal);
+
+/// True when the bucket's member triangles straddle the water plane
+/// (ZMin < waterZ < ZMax). The client maps this to the stock
+/// CVegetable::IntersectWater state: straddling buckets render their
+/// instances without the ZSort distance fade, like stock tiles that
+/// intersect a water shape (nel/src/3d/vegetable_manager.cpp).
+bool vegetBucketStraddlesWaterPlane(const CVegetBucket& bucket, float waterZ);
 
 #endif

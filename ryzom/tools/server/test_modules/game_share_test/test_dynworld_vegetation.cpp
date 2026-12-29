@@ -522,7 +522,7 @@ void addWall(TDecodedMesh& mesh, float x0, float x1, float z0, float z1, const V
 }
 
 /// A downward-facing flat ceiling quad in the XY plane at height z (normal
-/// -Z, signed slope 180 deg), all corners carrying the same voxel.
+/// -Z), all corners carrying the same voxel.
 void addCeilingQuad(TDecodedMesh& mesh, float x0, float y0, float x1, float y1, const Voxel& voxel, float z)
 {
 	const uint32 i00 = mesh.addVertex(makeDecodedVertex(x0, y0, z, voxel));
@@ -643,9 +643,12 @@ TEST(DynworldVegetationPlacementTest, CliffMaterialFlatUpwardTopExcluded)
 	EXPECT_TRUE(set.empty());
 }
 
-TEST(DynworldVegetationPlacementTest, SignedSlopeBoundsPerFacet)
+TEST(DynworldVegetationPlacementTest, BucketHeightBoundsAndWaterStraddle)
 {
-	// flat up: 0 deg; wall: 90 deg; flat ceiling: 180 deg
+	// ZMin/ZMax are the min/max corner world Z of the member triangles; the
+	// straddle predicate drives the stock IntersectWater emulation at commit.
+	const float waterZ = DynWater::planeWorldZ(); // 0.25 m: half a voxel above sample 0
+	// flat up surface at z=1: tight Z bounds, fully above the plane
 	{
 		TDecodedMesh mesh;
 		addSoilSurface(mesh, 2, makeRawVoxel(0, SoilMaterial), 1.f);
@@ -655,11 +658,12 @@ TEST(DynworldVegetationPlacementTest, SignedSlopeBoundsPerFacet)
 		ASSERT_EQ(set.Groups.size(), 1u);
 		for (const CVegetBucket& b : set.Groups[0].Buckets)
 		{
-			EXPECT_NEAR(b.SlopeMinDegrees, 0.f, 1e-3f);
-			EXPECT_NEAR(b.SlopeMaxDegrees, 0.f, 1e-3f);
-			EXPECT_GT(b.ZMax, DynWater::planeWorldZ());
+			EXPECT_NEAR(b.ZMin, 1.f, 1e-4f);
+			EXPECT_NEAR(b.ZMax, 1.f, 1e-4f);
+			EXPECT_FALSE(vegetBucketStraddlesWaterPlane(b, waterZ));
 		}
 	}
+	// wall spanning z=1..3: Z bounds cover the span, fully above the plane
 	{
 		TDecodedMesh mesh;
 		addWall(mesh, 0.f, 2.f, 1.f, 3.f, makeRawVoxel(0, SoilMaterial));
@@ -669,22 +673,50 @@ TEST(DynworldVegetationPlacementTest, SignedSlopeBoundsPerFacet)
 		ASSERT_EQ(set.Groups.size(), 1u);
 		for (const CVegetBucket& b : set.Groups[0].Buckets)
 		{
-			EXPECT_NEAR(b.SlopeMinDegrees, 90.f, 1e-3f);
-			EXPECT_NEAR(b.SlopeMaxDegrees, 90.f, 1e-3f);
+			EXPECT_NEAR(b.ZMin, 1.f, 1e-4f);
+			EXPECT_NEAR(b.ZMax, 3.f, 1e-4f);
+			EXPECT_FALSE(vegetBucketStraddlesWaterPlane(b, waterZ));
 		}
 	}
+	// wall crossing the water plane (z=-1..1): straddles
 	{
 		TDecodedMesh mesh;
-		addCeilingSurface(mesh, 2, makeRawVoxel(0, SoilMaterial), 1.f);
+		addWall(mesh, 0.f, 2.f, -1.f, 1.f, makeRawVoxel(0, SoilMaterial));
 		CDynVegetPlacementSet set;
 		CVegetSurfaceTable table = makeSurfaceTable();
 		computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
 		ASSERT_EQ(set.Groups.size(), 1u);
 		for (const CVegetBucket& b : set.Groups[0].Buckets)
 		{
-			EXPECT_NEAR(b.SlopeMinDegrees, 180.f, 1e-3f);
-			EXPECT_NEAR(b.SlopeMaxDegrees, 180.f, 1e-3f);
+			EXPECT_NEAR(b.ZMin, -1.f, 1e-4f);
+			EXPECT_NEAR(b.ZMax, 1.f, 1e-4f);
+			EXPECT_TRUE(vegetBucketStraddlesWaterPlane(b, waterZ));
 		}
+	}
+	// ceiling at z=-1: tight bounds, fully below the plane
+	{
+		TDecodedMesh mesh;
+		addCeilingSurface(mesh, 2, makeRawVoxel(0, SoilMaterial), -1.f);
+		CDynVegetPlacementSet set;
+		CVegetSurfaceTable table = makeSurfaceTable();
+		computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
+		ASSERT_EQ(set.Groups.size(), 1u);
+		for (const CVegetBucket& b : set.Groups[0].Buckets)
+		{
+			EXPECT_NEAR(b.ZMin, -1.f, 1e-4f);
+			EXPECT_NEAR(b.ZMax, -1.f, 1e-4f);
+			EXPECT_FALSE(vegetBucketStraddlesWaterPlane(b, waterZ));
+		}
+	}
+	// direct predicate checks: fully below, and exactly at the plane (not straddling)
+	{
+		CVegetBucket b;
+		b.ZMin = -2.f;
+		b.ZMax = -0.5f;
+		EXPECT_FALSE(vegetBucketStraddlesWaterPlane(b, waterZ));
+		b.ZMin = waterZ;
+		b.ZMax = waterZ;
+		EXPECT_FALSE(vegetBucketStraddlesWaterPlane(b, waterZ));
 	}
 }
 
@@ -704,7 +736,8 @@ TEST(DynworldVegetationPlacementTest, DownwardCeilingFacetsAdmittedAboveAndBelow
 		EXPECT_NEAR(totalArea(set), 4.f, 1e-4f);
 	}
 	// cliff-material ceiling: admitted (only flat up-facing cliff tops are
-	// excluded; downward ceilings are handled by signed slope rules)
+	// excluded; downward ceilings stay plantable for the desc's ceiling-angle
+	// entries via the stock angle modulation)
 	{
 		TDecodedMesh mesh;
 		addCeilingSurface(mesh, 2, makeRawVoxel(0, CliffMaterial), 1.f);
