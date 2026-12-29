@@ -306,3 +306,13 @@ exact world position and facet normal.
   overhang/ceiling orientation + lighting with a `slope=90..180` probe rule,
   texture-family sanity) and cfg tuning based on that validation. `dyn_vegetdump`
   reports the effective per-biome rules for that check.
+- 2026-12-29: design revision after in-engine validation (Ju_HerbeHauteA
+  planting its 4x-tall ceiling desc variant on flat ground): the cfg slope
+  attributes are dropped (`slope=`/`slope_blend=` are now rejected as unknown
+  keys) and slope placement returns to the stock desc angle modulation
+  (`generateGroup` with the real bucket normal, as in `CPatchVegetable`),
+  which also restores the ground/ceiling disambiguation of same-name desc
+  entries. The uniform height gate and the density multiplier are kept. Stock
+  `IntersectWater` is emulated for buckets straddling the water plane (their
+  instances render without the ZSort distance fade). Knowledge consolidated
+  in `docs/DynMicroVegetation.md`.

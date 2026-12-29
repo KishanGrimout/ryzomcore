@@ -233,36 +233,39 @@ is modified):
   (water-state/falaise classification, mud/cliff admission, legacy
   overload stays soil-only).
 
-### Unified per-shape placement rules (implemented 2026-12-24)
+### Unified per-shape placement rules (height/density only, slope stock-driven)
 
 The per-category whitelists are replaced by one quoted `Veget` rule list per
 environment cfg (`ryzom/common/data_leveldesign/dynworld/environments/*.cfg`,
-parsed by `CEnvironmentDefinition`, model `CVegetRule`). Every species is
-bound to an explicit signed slope range and an optional root-height range
-relative to the shared water plane; shapes absent from the list plant
-nothing when `Veget` is declared.
+parsed by `CEnvironmentDefinition`, model `CVegetRule`). Every listed species
+gets an optional root-height range relative to the shared water plane and an
+optional density multiplier; shapes absent from the list plant nothing when
+`Veget` is declared.
 
-- **Cfg grammar.** `"Shape[.veget] [slope=min..max] [slope_blend=deg]
-  [height=min..max] [density=f]"` - space-separated `key=value` attributes,
-  shape matching case-insensitive and suffix-optional (same normalizer as
-  the whitelist). List entries carrying attributes must be quoted (NeL list
-  typing, `docs/DynFlora.md` § 1). Defaults: `slope=0..90`,
-  `slope_blend=5`, `height` absent = unrestricted, `density=1`. Malformed
-  entries (unknown key, bad number/range, `slope` outside `0..180`,
-  `slope min > max`, `height min > max`, `density <= 0`) warn and skip only
-  that entry; duplicate shapes keep the first and warn; degenerate
-  `slope min == max` or `height min == max` are accepted with a
-  single-angle/single-height-slice warning. No cfg load is aborted.
-- **Slope (signed).** `slope = acos(clamp(normal.z, -1, 1)) * 180/pi`
-  degrees between the landing facet normal and `+Z`: `0` = flat upward,
-  `90` = vertical wall, `>90` = downward overhang/ceiling, `180` = flat
-  ceiling. The declared inclusive range `[min, max]` is the true support
-  (outside = weight `0`). `blend = min(slope_blend, (max - min) / 2)`:
-  weight ramps linearly inward from `0` at each declared edge to `1` at the
-  inner edges and is `1` in between; `slope_blend = 0` is a hard `0/1` gate.
-  Slope comparisons carry a `1e-4°` tolerance so boundary facets stay
-  inclusive despite trig/acos rounding (and single-angle slices remain
-  reachable). Rules with `max <= 90` never plant overhangs.
+- **Cfg grammar.** `"Shape[.veget] [height=min..max] [density=f]"` -
+  space-separated `key=value` attributes, shape matching case-insensitive and
+  suffix-optional (same normalizer as the whitelist). List entries carrying
+  attributes must be quoted (NeL list typing, `docs/DynFlora.md` § 1).
+  `height` absent = unrestricted, `density=1`. **Slope is not a cfg
+  attribute anymore** (2026-12-29 revision): `slope=`/`slope_blend=` entries
+  are rejected as unknown keys. Slope placement comes from the stock desc
+  angle modulation instead (below). Malformed entries (unknown key, bad
+  number/range, `height min > max`, `density <= 0`) warn and skip only that
+  entry; duplicate shapes keep the first and warn; a degenerate
+  `height min == max` is accepted with a single-height-slice warning. No cfg
+  load is aborted.
+- **Slope = stock desc angle modulation (2026-12-29).**
+  `CVegetable::generateGroup` is always called with the real bucket normal,
+  exactly like the stock landscape (`CPatchVegetable`): each desc entry's own
+  `setAngleGround/Wall/Ceiling` curve (`angleFact`, hard-zero outside its cos
+  range) decides the slope density. This restores the stock
+  ground/wall/ceiling separation, including the disambiguation of same-name
+  desc entries with different angle types (`jungle_foretsol.vegetset` carries
+  a ground and a ceiling `Ju_HerbeHauteA` entry; the ceiling variant's
+  z-scale reaches 4x and planted on flat ground while the 2026-12-24 cfg
+  slope rule neutralized the angle modulation - the "way taller grass" bug).
+  The cfg `Veget` list remains the species membership gate (a listed shape
+  still plants only where its resolved desc offers it).
 - **Height (uniform water-relative gate).** `h = instancePos.z -
   DynWater::planeWorldZ()` in metres: negative underwater, `0` at the water
   surface, positive above. When `height=min..max` is present the weight is
@@ -270,62 +273,59 @@ nothing when `Veget` is declared.
   peak/falloff curve); absent means no height restriction. A species whose
   range crosses `0` plants on both sides, with the water state still coming
   from the surface group's `UnderWater` flag (`CVegetable::UnderWater` vs
-  `AboveWater`).
+  `AboveWater`). The gate is evaluated per generated candidate at commit
+  time on the resolved landing position; there is no fractional weight and
+  no hash draw anymore.
 - **Density multiplier.** `density=f` scales a local copy of the desc
   `CVegetable` (`Density.Abs`, `Density.Rand`, and positive `MaxDensity` by
   `f`); the shared desc is never mutated. It is linear in generated count
   (the manager global density still applies afterwards).
-- **Commit-time per-instance evaluation.** `CDynVegetableBlock::init`
-  resolves the per-band desc list and skips buckets whose additive
-  `ZMin/ZMax` and signed `SlopeMinDegrees/SlopeMaxDegrees` bounds cannot
-  overlap any rule (`vegetRuleOverlapsRanges`). `createIgForDistType`
-  resolves each band's species through `findVegetRule` (desc must also
-  offer the shape), copies the `CVegetable`, applies `density=`, neutralizes
-  the stock `CVegetable` angle-density modulation by calling
-  `generateGroup` with a synthetic normal whose `z` is the species'
-  `(getCosAngleMin() + getCosAngleMax()) / 2` (so `angleFact == 1` and the
-  cfg slope rule is the sole slope control), then for each generated UV
-  resolves the exact landing position/facet normal with
-  `vegetBucketResolvePosition`, computes
-  `weight = evaluateVegetRuleWeight(rule, normal, pos.z - waterZ)`, and
-  accepts fractional weights by comparing against a deterministic hash in
-  `[0,1)` mixing the normalized shape name, bucket center, candidate index
-  and UV. No RNG/manager state is consumed. Accepted positions/normals are
-  cached; `reserveIgAddInstances` reserves exactly the accepted counts and
-  empty results create no IG or consume commit budget. This preserves the
-  existing group/bucket layout, texture-family/water split and sector-cache
-  data format (no chunk-cache version bump).
+- **Commit-time evaluation.** `CDynVegetableBlock::init` resolves the
+  per-band desc list and skips buckets whose additive `ZMin/ZMax` bounds
+  cannot overlap any rule's height range (`vegetRuleOverlapsHeightRange`).
+  `createIgForDistType` resolves each band's species through `findVegetRule`
+  (desc must also offer the shape), copies the `CVegetable`, applies
+  `density=`, generates candidates stock-style with the real bucket normal,
+  resolves each candidate with `vegetBucketResolvePosition`, applies the
+  height gate, then reserves exactly the accepted counts and emits the
+  instances. Empty results create no IG or consume commit budget. The
+  deterministic-hash fractional acceptance of the 2026-12-24 version is gone
+  (the gate is 0/1 only). Placement stays deterministic: same voxel data +
+  same cfgs => identical instances.
+- **IntersectWater emulation (2026-12-29).** Stock classifies landscape
+  tiles against water shapes into AboveWater/UnderWater/**IntersectWater**
+  and renders straddling tiles' instances without the ZSort distance fade
+  (`CVegetableManager::getRdrPassInfoForShape`). Dyn buckets now emulate
+  this: when a bucket's member triangles straddle the water plane
+  (`ZMin < planeWorldZ() < ZMax`, `vegetBucketStraddlesWaterPlane`), its
+  instances plant with `CVegetable::IntersectWater` instead of the group's
+  binary Above/Under state. All other buckets keep the geometric binary
+  split (facet centroid vs the plane; voxel terrain has no per-tile authored
+  flag like stock landscape data).
 - **Overhang/ceiling support.** `computeVegetPlacements` keeps the
   `fabsf(normal.z) < 0.7` desc texture-family split and water-state group
-  split, but records signed slope bounds per bucket and admits
-  cliff-material facets unless they are up-facing flat tops
-  (`isCliff && normal.z > 0.7`). Downward ceilings and overhangs can
-  therefore be planted by rules covering `>90°`; instance basis is built
-  from the resolved landing facet normal (local `+Z` points down for a
-  ceiling). Flat ceiling facets still resolve descs through the top/non-side
-  family (unchanged classification); visual orientation/lighting of ceiling
-  instances needs in-engine check with a `slope=90..180` probe rule.
+  split, and admits cliff-material facets unless they are up-facing flat
+  tops (`isCliff && normal.z > 0.7`): downward ceilings and overhangs can be
+  planted by the desc's own ceiling-angle entries through the stock angle
+  modulation. Instance basis is built from the resolved landing facet normal
+  (local `+Z` points down for a ceiling).
 - **Legacy fallback.** If an environment cfg declares no `Veget` var at all
   (and no whitelist vars), the unfiltered legacy behavior remains; if it
   declares only the old `VegetAboveWater`/`VegetUnderWater`/`VegetFalaise`
-  lists, the legacy category whitelist path stays active unchanged. If
-  both `Veget` and whitelist vars are present, `Veget` wins and a warning
-  notes the ignored lists.
+  lists, the legacy category whitelist path stays active unchanged. If both
+  `Veget` and whitelist vars are present, `Veget` wins and a warning notes
+  the ignored lists.
 - **Shipped cfg migration.** All five shipped cfgs (`forest`, `jungle`,
-  `desert`, `lakes`, `prime_roots`) now declare `Veget` and no legacy
-  `Veget*` lists. Initial rules mirror the former category membership:
-  above-water-only species `slope=0..45 height=0..1000` (or `0..90
-  height=0..1000` where the old dry support included steep facets);
-  falaise-only `slope=45..90 height=0..1000`; underwater-only `slope=0..90
-  height=-1000..0`; species present in all / mixed underwater+falaise
-  categories `slope=0..90` without height (a single rectangle cannot
-  express every legacy union exactly; tune per biome as needed). Lakes tall
-  algae (`TR_Alga_A..D`) use the shallow band `slope=0..30 height=-3..-0.5`.
-  Values are starting points for visual tuning, not immutable legacy pins.
-- **Debug.** `dyn_vegetdump` now logs the effective placement rules per
-  biome before the material/desc resolution dump: `unified Veget rules=N`
-  plus one line per rule (`shape`, `slope`, `slope_blend`, `height` or
-  `any`, `density`), or `LEGACY whitelist mode` with the filter counts.
+  `desert`, `lakes`, `prime_roots`) declare `Veget` rules carrying height
+  and/or density attributes only. 2026-12-29 notes: the lakes entries
+  `TR_Egg`/`TR_Polype`/`TR_cucumber` (previously skipped as malformed
+  `slope=-90..90`) now parse and plant; the `TR_Seastar` height typo
+  `height=-10..0-1` was fixed to `height=-10..-1`. Values remain starting
+  points for visual tuning.
+- **Debug.** `dyn_vegetdump` logs the effective placement rules per biome
+  before the material/desc resolution dump: `unified Veget rules=N` plus one
+  line per rule (`shape`, `height` or `any`, `density`), or `LEGACY
+  whitelist mode` with the filter counts.
 
 ### Merged microveget atlas (one stage-1 texture for all biomes)
 
@@ -765,3 +765,52 @@ Validation (2026-12-24, Release): `ryzom_dynworld_environment_definition_test`
 `ryzom_client_dev_r.exe` builds clean. In-engine visual validation (per-biome
 tuning, overhang/ceiling orientation/lighting with a `slope=90..180` probe,
 height-band appearance) still pending.
+
+### 2026-12-29 — slope control back to stock, IntersectWater emulation
+
+In-engine report: Ju_HerbeHauteA way taller since the 2026-12-24 unified
+rules. Root cause (binary audit of `jungle_foretsol*.vegetset`, all season
+variants): distType 4 carries TWO same-name `Ju_HerbeHauteA.veget` entries — a
+ground one (Sz 0.25..1.25) and a **ceiling** one (Sz 1.0..4.0). The 2026-12-24
+commit neutralized the stock angle modulation (synthetic normal forcing
+`angleFact == 1`) so the cfg slope rule became the sole slope control, but the
+rule lookup is by shape name: both entries matched the same `slope=0..45`
+rule and the 4x ceiling variant planted on flat ground. Stock kept the
+entries apart through their own angle bands.
+
+Design revision (user decision: keep the height gate, drop cfg slope, emulate
+IntersectWater, stock look):
+
+- **Cfg slope removed.** `Veget` grammar is now `"Shape[.veget]
+  [height=min..max] [density=f]"`; `slope=`/`slope_blend=` are rejected as
+  unknown keys. Slope placement returns to the stock desc angle modulation:
+  `createIgForDistType` always calls `generateGroup` with the real bucket
+  normal (`CVegetable::generateGroupEx` angleFact), exactly like
+  `CPatchVegetable`. This also restores the ground/ceiling disambiguation of
+  same-name desc entries (scan of all 160 shipped vegsets: only
+  `jungle_foretsol` Ju_HerbeHauteA and `tryker_vegethaute` TR_Tree mix angle
+  types under one name; TR_Tree is not in any cfg list).
+- **Height gate + density kept.** Per-candidate uniform 0/1 height gate on the
+  resolved root position; density multiplier on a local desc copy. The
+  deterministic-hash fractional acceptance is gone (no fractional weights
+  anymore); placement stays deterministic.
+- **IntersectWater emulation.** Buckets whose `ZMin/ZMax` straddle
+  `DynWater::planeWorldZ()` (`vegetBucketStraddlesWaterPlane`) plant with
+  `CVegetable::IntersectWater`: their instances render without the ZSort
+  distance fade, like stock tiles intersecting a water shape. Note: a facet
+  crossing the plane can split into two water-state groups (centroid rule),
+  each bucket still spanning the plane and straddling it.
+- **Cfg notes.** lakes `TR_Egg`/`TR_Polype`/`TR_cucumber` (previously skipped
+  as malformed `slope=-90..90`) now parse and plant; `TR_Seastar` height typo
+  `height=-10..0-1` fixed to `height=-10..-1` (please confirm the intended
+  band). Pre-existing stale pins in
+  `test_dynworld_environment_definition.cpp::ShippedEnvironmentCfgsHaveVegetRules`
+  (palm/alga/anemone heights did not match lakes.cfg) were corrected to the
+  actual cfg values.
+
+Validation (2026-12-29, Release, direct-exe with `redist\nel_tools_win_x64`
+on PATH): all 14 current `ryzom_dynworld_*_test.exe` suites green
+(environment_definition 17/17, vegetation 23/23 incl. the new
+BucketHeightBoundsAndWaterStraddle test); `ryzom_client` builds clean
+(`ryzom_client_dev_r.exe` links). In-engine visual validation still pending
+(jungle/forest tall grass, lakeshore fade behavior at the water plane).
