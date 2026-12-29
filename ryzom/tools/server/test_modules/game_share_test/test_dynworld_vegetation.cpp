@@ -678,20 +678,23 @@ TEST(DynworldVegetationPlacementTest, BucketHeightBoundsAndWaterStraddle)
 			EXPECT_FALSE(vegetBucketStraddlesWaterPlane(b, waterZ));
 		}
 	}
-	// wall crossing the water plane (z=-1..1): straddles
+	// wall crossing the water plane (z=-1..1): the two triangles land in
+	// different water-state groups (centroid split at the plane), but each
+	// bucket spans the full z range and straddles the plane
 	{
 		TDecodedMesh mesh;
 		addWall(mesh, 0.f, 2.f, -1.f, 1.f, makeRawVoxel(0, SoilMaterial));
 		CDynVegetPlacementSet set;
 		CVegetSurfaceTable table = makeSurfaceTable();
 		computeVegetPlacements(mesh, table, CVector::Null, 1.f, set);
-		ASSERT_EQ(set.Groups.size(), 1u);
-		for (const CVegetBucket& b : set.Groups[0].Buckets)
-		{
-			EXPECT_NEAR(b.ZMin, -1.f, 1e-4f);
-			EXPECT_NEAR(b.ZMax, 1.f, 1e-4f);
-			EXPECT_TRUE(vegetBucketStraddlesWaterPlane(b, waterZ));
-		}
+		ASSERT_EQ(set.Groups.size(), 2u);
+		for (const CVegetSurfaceGroup& g : set.Groups)
+			for (const CVegetBucket& b : g.Buckets)
+			{
+				EXPECT_NEAR(b.ZMin, -1.f, 1e-4f);
+				EXPECT_NEAR(b.ZMax, 1.f, 1e-4f);
+				EXPECT_TRUE(vegetBucketStraddlesWaterPlane(b, waterZ));
+			}
 	}
 	// ceiling at z=-1: tight bounds, fully below the plane
 	{
