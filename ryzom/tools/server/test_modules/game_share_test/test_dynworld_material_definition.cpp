@@ -41,6 +41,22 @@ namespace
 		tileSet.addTile256(indexInTileSet, bank);
 		tileSet.setTile256(indexInTileSet, name, CTile::diffuse, bank);
 	}
+
+	// Restores the global 128px-variation switch (default true) even when an
+	// assertion exits the test early.
+	struct CScoped128Variations
+	{
+		bool Previous;
+		explicit CScoped128Variations(bool enable)
+			: Previous(CMaterialTextureDef::use128Variations())
+		{
+			CMaterialTextureDef::setUse128Variations(enable);
+		}
+		~CScoped128Variations()
+		{
+			CMaterialTextureDef::setUse128Variations(Previous);
+		}
+	};
 }
 
 TEST(DynworldMaterialDefinition, BindSplitsVariationsByResolution)
@@ -197,6 +213,70 @@ TEST(DynworldMaterialDefinition, PatchAtlasCyclesWhenFewerThanFour128Variants)
 	EXPECT_EQ(tiles[2], pool[1]);
 	EXPECT_EQ(tiles[3], pool[0]);
 	EXPECT_FALSE(def.pickPatchAtlasTiles(bank, 2, tiles));
+}
+
+TEST(DynworldMaterialDefinition, Disable128RestoresLegacy256PoolAndNoAtlas)
+{
+	CTileBank bank;
+	const sint tileSetIndex = bank.addTileSet("test");
+	CTileSet* tileSet = bank.getTileSet(tileSetIndex);
+	ASSERT_NE(tileSet, nullptr);
+
+	addTile128(bank, *tileSet, "j-legacy-128-a-01.dds");
+	addTile128(bank, *tileSet, "j-legacy-128-a-02.dds");
+	addTile256(bank, *tileSet, "j-legacy-256-a-01.dds");
+	addTile256(bank, *tileSet, "j-legacy-256-a-02.dds");
+	bank.computeXRef();
+
+	CMaterialTextureSet set;
+	set.m_biomeId = 0;
+	set.m_textures.push_back(CMaterialTextureDef("j-legacy"));
+	set.bindMaterials(bank);
+
+	const CMaterialTextureDef& def = set.m_textures[0];
+	ASSERT_EQ(def.m_variations.size(), 4u);
+	ASSERT_EQ(def.m_variations256.size(), 2u);
+
+	// Default: merged pool, 128px picks compose the 2x2 patch atlas.
+	EXPECT_TRUE(CMaterialTextureDef::use128Variations());
+	EXPECT_TRUE(def.pickPool() == def.m_variations);
+	uint16 tiles[4];
+	EXPECT_TRUE(def.pickPatchAtlasTiles(bank, 0, tiles));
+
+	// Disabled: legacy 256px-only pool, no atlas composition.
+	{
+		CScoped128Variations disable128(false);
+		EXPECT_FALSE(CMaterialTextureDef::use128Variations());
+		EXPECT_TRUE(def.pickPool() == def.m_variations256);
+		EXPECT_EQ(def.pickVariation(0), def.m_variations256[0]);
+		EXPECT_EQ(def.pickVariation(1), def.m_variations256[1]);
+		EXPECT_EQ(def.pickVariation(2), def.m_variations256[0]);
+		EXPECT_FALSE(def.pickPatchAtlasTiles(bank, 0, tiles));
+	}
+
+	// A family without any 256px tile still falls back to its 128px pool, but
+	// the legacy toggle also suppresses the 128px patch atlas.
+	CMaterialTextureDef only128("j-only128");
+	{
+		CTileBank bank128;
+		const sint ts = bank128.addTileSet("test");
+		CTileSet* set128 = bank128.getTileSet(ts);
+		ASSERT_NE(set128, nullptr);
+		addTile128(bank128, *set128, "j-only128-128-a-01.dds");
+		bank128.computeXRef();
+		CMaterialTextureSet onlySet;
+		onlySet.m_biomeId = 0;
+		onlySet.m_textures.push_back(only128);
+		onlySet.bindMaterials(bank128);
+		const CMaterialTextureDef& bound = onlySet.m_textures[0];
+		EXPECT_TRUE(bound.m_variations256.empty());
+
+		CScoped128Variations disable128(false);
+		EXPECT_TRUE(bound.pickPool() == bound.m_variations);
+		EXPECT_EQ(bound.pickVariation(0), bound.m_variations[0]);
+		uint16 onlyTiles[4];
+		EXPECT_FALSE(bound.pickPatchAtlasTiles(bank128, 0, onlyTiles));
+	}
 }
 
 TEST(DynworldMaterialDefinition, UnboundVariationIsInvalid)

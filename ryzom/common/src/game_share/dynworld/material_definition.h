@@ -37,15 +37,28 @@ public:
 
 	/// The pool the variation selection draws from: the full deduplicated
 	/// pool, 128px and 256px tiles mixed (docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md
-	/// D3). The per-tile world repeat correction (tilePixels / TextureDensity,
+	/// D3), unless the 128px variants are disabled for diagnostics (see
+	/// use128Variations): then the legacy 256px-only pool is preferred when
+	/// non-empty, falling back to the full pool for families with no 256px
+	/// tile. The per-tile world repeat correction (tilePixels / TextureDensity,
 	/// staged in the vertex repeat factor) makes both resolutions render at
-	/// the same pixel density, so no 256px preference is needed.
+	/// the same pixel density, so no 256px preference is needed in normal use.
 	/// pickVariation, the carve-time fold count and the debug-view index must
 	/// all read THIS same pool (same-pool invariant, see CRegionMesh::initMesh).
 	const std::vector<uint16>& pickPool() const
 	{
+		if (!s_use128Variations && !m_variations256.empty())
+			return m_variations256;
 		return m_variations;
 	}
+
+	/// Global diagnostic switch for 128px diffuse variations (default true).
+	/// true : merged 128+256 pool; 128px picks compose the 2x2 patch atlas.
+	/// false: legacy behavior — 256px-only pool when available, no patch atlas
+	///        (128px tiles only render as a single-tile fallback for families
+	///        without any 256px variant). Applies to newly generated meshes.
+	static bool use128Variations() { return s_use128Variations; }
+	static void setUse128Variations(bool enable) { s_use128Variations = enable; }
 
 	/// Pixel width/height of a bank tile's diffuse bitmap: 256 when the bank
 	/// XRef classifies it as _256x256 or its diffuse name carries the -256-
@@ -72,6 +85,9 @@ public:
 	/// hence never repeat the same tile). Returns 0xFFFF when nothing is
 	/// bound.
 	uint16 pickVariation(uint32 seed) const;
+
+private:
+	static bool s_use128Variations;
 };
 
 class CMaterialTextureSet

@@ -1043,11 +1043,12 @@ NLMISC_COMMAND(dyn_variationdebug, "Toggle the texture-variation-index debug vie
 // Ground truth for the variation-index debug view: per (material, biome)
 // family, every bound texture def with its base name, the full deduped pool
 // size (all resolutions), the 256px-subset size, the size of the ACTIVE pick
-// pool (pickPool: full merged pool, 128px + 256px) and the full pick
-// order with the actual tile filenames (the -128-/-256- token in each name
-// gives the resolution). Correlate a color region from mode 9 to a pool
-// position in this dump. NEL truncates a log line at ~1.1 KB — read the
-// head of long picks=[...] lists.
+// pool (pickPool: merged 128+256, or the 256-only legacy pool when 128px
+// variants are disabled via dyn_diffuse128) and the full pick order with the
+// actual tile filenames (the -128-/-256- token in each name gives the
+// resolution). Correlate a color region from mode 9 to a pool position in
+// this dump. NEL truncates a log line at ~1.1 KB — read the head of long
+// picks=[...] lists.
 NLMISC_COMMAND(dyn_variationpools, "Dump the bound texture-variation pools per (material, biome) family", "")
 {
 	extern ULandscape *Landscape;
@@ -1089,13 +1090,40 @@ NLMISC_COMMAND(dyn_variationpools, "Dump the bound texture-variation pools per (
 							picks += ", ";
 						picks += tile->getRelativeFileName(NL3D::CTile::diffuse);
 					}
-					nlinfo("DYNSHADER: mat=%s(%u) biome=%u %s[%u] base='%s' pool=%u pool256=%u pickPool=%u picks=[%s]",
+					nlinfo("DYNSHADER: mat=%s(%u) biome=%u %s[%u] base='%s' pool=%u pool256=%u pickPool=%u 128px=%s picks=[%s]",
 						matDef->getName(), matId, biomeId, passName, t, def.m_baseName.c_str(),
-						(uint)def.m_variations.size(), (uint)def.m_variations256.size(), (uint)pickPool.size(), picks.c_str());
+						(uint)def.m_variations.size(), (uint)def.m_variations256.size(), (uint)pickPool.size(),
+						CMaterialTextureDef::use128Variations() ? "on" : "off", picks.c_str());
 				}
 			}
 		}
 	}
+	return true;
+}
+
+// Diagnostic A/B switch for the 128px diffuse work: OFF restores the legacy
+// 256px-only pools (when the family has 256px tiles) and disables the 2x2
+// patch atlas, exactly like before the merged-pool change; ON restores the
+// merged pool + patch atlas. Applies to newly generated meshes — run
+// dyn_regenmesh after toggling. Toggling also drops the cached patch atlases
+// (meshes still referencing them keep their own CSmartPtr until regenerated).
+NLMISC_COMMAND(dyn_diffuse128, "Enable/disable 128px diffuse variations (OFF = legacy 256px-only pools, no patch atlas)", "[0|1]")
+{
+	bool enable = !CMaterialTextureDef::use128Variations();
+	if (!args.empty())
+		enable = (args[0] != "0" && args[0] != "off" && args[0] != "false");
+	CMaterialTextureDef::setUse128Variations(enable);
+
+	extern ULandscape *Landscape;
+	CDynLandscapeUser* dynLandscape = dynamic_cast<CDynLandscapeUser*>(Landscape);
+	if (dynLandscape != nullptr)
+	{
+		static_cast<CDynLandscape&>(dynLandscape->getLandscape()->getLandscape()).clearDiffusePatchAtlasTextures();
+	}
+
+	nlinfo("DYNTEXTURE: 128px diffuse variations %s (pool=%s; applies to newly generated meshes, run dyn_regenmesh)",
+		enable ? "ON" : "OFF",
+		enable ? "merged 128+256 with 2x2 patch atlas" : "legacy 256px-only when available, no patch atlas");
 	return true;
 }
 

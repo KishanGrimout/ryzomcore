@@ -142,6 +142,9 @@ variant. 256px tiles bind directly as before. The atlas is cached per ordered
 season-postfixed source list and loaded lazily at driver generate time
 (`CDynLandscape::findDiffusePatchAtlasTexture` /
 `CDynDiffusePatchAtlasTexture`), mirroring the microvegetation merged atlas.
+Diagnostic A/B switch: `dyn_diffuse128 0` restores the legacy 256px-only pools
+and disables the atlas (`dyn_regenmesh` applies it); `dyn_diffuse128 1`
+re-enables the merged pool and atlas.
 
 ## 4. Phases & acceptance criteria
 
@@ -197,8 +200,11 @@ no regression in the variation guarantees.
   variants (`CMaterialTextureDef::pickPatchAtlasTiles`, cyclic quadrant rotation
   from the picked variant, `CDynLandscape::findDiffusePatchAtlasTexture` /
   `CDynDiffusePatchAtlasTexture`); the repeat factor uses the 256px atlas domain.
-  256px picks bind unchanged. Unit tests: `PatchAtlasSelectsFour128VariantsCyclically`
-  and `PatchAtlasCyclesWhenFewerThanFour128Variants` (material test suite 8/8).
+  256px picks bind unchanged. Diagnostic `dyn_diffuse128 [0|1]` restores the
+  legacy 256px-only pool / no-atlas behavior on demand. Unit tests:
+  `PatchAtlasSelectsFour128VariantsCyclically`,
+  `PatchAtlasCyclesWhenFewerThanFour128Variants` and
+  `Disable128RestoresLegacy256PoolAndNoAtlas` (material test suite 9/9).
 - **P3 pending**: sandbox visual pass (default unchanged 256px, 128px 1 m patch
   showing four variants, `dyn_texturedensity 64` live change, mode 9 +
   production floor/cliff spots, distant LOD check) and final close-out.

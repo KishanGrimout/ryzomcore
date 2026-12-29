@@ -36,12 +36,16 @@ reference).
 - Pool pick: `CMaterialTextureDef::pickPool()` = the **full deduplicated pool**
   (128px and 256px tiles mixed again since 2026-12-29 — the per-tile repeat
   correction equalizes pixel density, see §1.1); `pickVariation(seed)`
-  = `pickPool()[seed % size]`. `m_variations256` is kept only as a
-  classification subset for `dyn_variationpools` (`CMaterialTextureDef::tilePixelSize`
-  exposes the 128/256 classification: XRef `_256x256` or filename `-256-`).
+  = `pickPool()[seed % size]`. `m_variations256` is the 256px classification
+  subset (`CMaterialTextureDef::tilePixelSize` exposes the classification: XRef
+  `_256x256` or filename `-256-`), also used for `dyn_variationpools` and by
+  the diagnostic `dyn_diffuse128 0` legacy switch: OFF selects `m_variations256`
+  when non-empty (else the full pool), suppresses the 128px patch atlas, and
+  affects newly generated meshes (`dyn_regenmesh`).
   Same-pool invariant: `pickVariation`, the carve-time fold count
-  (`variantCountOf`) and the debug-view identity (`m_variationIndex`) all read
-  `pickPool()`.
+  (`variantCountOf`), the debug-view identity (`m_variationIndex`) and
+  `pickPatchAtlasTiles` all read `pickPool()` (the 128+256 merge is bypassed
+  consistently in legacy mode).
 
 ### 1.1 Resolution-aware world-space repeat
 
@@ -65,7 +69,9 @@ reference).
   `CDynDiffusePatchAtlasTexture::doGenerate` (`CDynLandscape::findDiffusePatchAtlasTexture`);
   the tile-bank cache is cleared on `clear()` / `loadBankFiles()`. Missing
   sources fall back to the first valid quadrant. 256px picks bind directly as
-  before.
+  before. Diagnostic switch: `dyn_diffuse128 0` restores the legacy 256px-only
+  pools and single-tile 128px fallback with no atlas (`dyn_diffuse128 1`
+  re-enables); run `dyn_regenmesh` afterwards.
 - **Staging**: `bindRegionMeshTexture` computes
   `repeatFactor = TextureDensity / boundTilePixels` for the picked tile (256
   for a 128px patch atlas or a 256px tile, 128 only for an un-atlased fallback)
@@ -201,8 +207,9 @@ they are never reintroduced:
 |---|---|
 | `dyn_texturevariations [<groups> [<cellVoxels>]]` | inspect/tune the split (default 32 groups, cellVoxels 2; max 32); `0` disables; applies to newly generated meshes |
 | `dyn_variationdebug` | toggles shader debug mode 9: colors each patch by the bound tile's index in its set's merged pool (32-hue cos palette — **two adjacent patches with the same color render the same picked variant/atlas rotation**; a 128px patch displays four variants from that starting quadrant); dark gray = unbound |
-| `dyn_variationpools` | dumps per (material, biome) family: base name, pool size, 256-subset size, pick order (to `client.log`; NeL truncates long lines) — since 2026-12-29 `pickPool` is the merged full pool |
+| `dyn_variationpools` | dumps per (material, biome) family: base name, pool size, 256-subset size, 128px on/off state, pick order (to `client.log`; NeL truncates long lines) — since 2026-12-29 `pickPool` is the merged full pool unless `dyn_diffuse128 0` |
 | `dyn_texturedensity [<px/m>]` | inspect/tune the diffuse texture density (px/m); no arg dumps per-environment cfg/effective density and 128/256 repeat metres; `<n>` sets a live override, `0` clears it; applies to newly bound meshes |
+| `dyn_diffuse128 [0\|1]` | diagnostic A/B switch: ON (default) = merged 128+256 variation pools with the 128px 2x2 patch atlas; OFF = legacy 256px-only pools (when available) and no patch atlas; clears the atlas cache; applies to newly generated meshes (`dyn_regenmesh`) |
 
 Also `dyn_landscape.cpp`'s vegetable dump reports the *rendered* tile, so it
 cannot contradict the renderer.

@@ -25,6 +25,8 @@ using namespace NL3D;
 // Include material_library.h here to access CMaterialLibrary methods
 #include "material_library.h"
 
+bool CMaterialTextureDef::s_use128Variations = true;
+
 void CMaterialDefinition::initialize(const char* defFilename)
 {
 	try
@@ -199,7 +201,7 @@ uint CMaterialTextureDef::tilePixelSize(const CTileBank& tileBank, uint16 tileIn
 
 bool CMaterialTextureDef::pickPatchAtlasTiles(const CTileBank& tileBank, uint32 pickPoolIndex, uint16 outTiles[4]) const
 {
-	if (outTiles == nullptr)
+	if (outTiles == nullptr || !s_use128Variations)
 		return false;
 	const std::vector<uint16>& pool = pickPool();
 	if (pickPoolIndex >= pool.size())
