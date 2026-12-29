@@ -66,6 +66,13 @@ reference).
   variants once each (each quadrant is 0.5 m at 256 px/m). 128px-only families
   retain the per-candidate cyclic rotations; families with fewer than four
   variants cycle/repeat the available ones.
+  **Tile-bank border sampling:** the atlas generator blits each complete source
+  bitmap into its quadrant, and the shader samples world coordinates scaled by
+  `TextureDensity / 256`; neither path crops duplicate border texels or expands
+  the UV range to compensate. The bank's identical edge/midline pixels remain
+  in the bitmap and naturally match across repeats/quadrants, but the 127/128
+  and 255/256 unique-content ratios are not corrected by the renderer. Thus the
+  stated 0.5 m quadrant and 1 m atlas/tile repeats are nominal full-image spans.
   The atlas is cached by ordered, season-postfixed source list in
   `CDynLandscape::m_diffusePatchAtlases` and loaded lazily in
   `CDynDiffusePatchAtlasTexture::doGenerate` (`CDynLandscape::findDiffusePatchAtlasTexture`);
