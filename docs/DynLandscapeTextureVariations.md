@@ -33,19 +33,23 @@ reference).
   - classifies 256-tiles into `m_variations256` by `CTileBank::getTileXRef`
     type, with a `-256-` filename-token fallback (desert bank tiles have no
     256 XRef type).
-- Pool pick: `CMaterialTextureDef::pickPool()` = the **full deduplicated pool**
-  (128px and 256px tiles mixed again since 2026-12-29 — the per-tile repeat
-  correction equalizes pixel density, see §1.1); `pickVariation(seed)`
-  = `pickPool()[seed % size]`. `m_variations256` is the 256px classification
-  subset (`CMaterialTextureDef::tilePixelSize` exposes the classification: XRef
-  `_256x256` or filename `-256-`), also used for `dyn_variationpools` and by
-  the diagnostic `dyn_diffuse128 0` legacy switch: OFF selects `m_variations256`
-  when non-empty (else the full pool), suppresses the 128px patch atlas, and
-  affects newly generated meshes (`dyn_regenmesh`).
-  Same-pool invariant: `pickVariation`, the carve-time fold count
-  (`variantCountOf`), the debug-view identity (`m_variationIndex`) and
-  `pickPatchAtlasTiles` all read `pickPool()` (the 128+256 merge is bypassed
-  consistently in legacy mode).
+- Candidate selection: `m_variations` is the full deduplicated bank-tile list;
+  `m_variations256` is its 256px classification subset (`CMaterialTextureDef::tilePixelSize`
+  uses XRef `_256x256` or filename `-256-`). In normal mode, when both
+  resolutions exist, `variationCount()` counts each 256px tile separately and
+  the entire 128px set as **one 2x2 atlas candidate**. Thus 4×128px + 10×256px
+  gives 11 candidates: one atlas pick in eleven (about 9.1%), not four in
+  fourteen. The atlas quadrants remain the four 128px variants. A family with
+  only 128px variants retains one candidate per 128px tile (different atlas
+  rotations); a family with only 256px variants is unchanged. The per-tile
+  repeat correction equalizes pixel density, see §1.1.
+  `dyn_diffuse128 0` restores legacy behavior: `m_variations256` is selected
+  when non-empty, otherwise the full 128px pool is used without patch-atlas
+  composition; changes apply to newly generated meshes (`dyn_regenmesh`).
+  Same-candidate invariant: `pickVariationIndex`, `pickVariation`, the
+  carve-time fold count (`variantCountOf`), debug-view identity
+  (`m_variationIndex`) and `pickPatchAtlasTiles` all use the same effective
+  candidate mapping.
 
 ### 1.1 Resolution-aware world-space repeat
 
@@ -55,15 +59,13 @@ reference).
   `boundTilePixels / TextureDensity` metres; pixel density is equal for every
   resolution. At the default 256: 256px repeat = 1 m (former look unchanged,
   factor 1.0), 128px patch atlas repeat = 1 m (factor 1.0).
-- **128px patch atlas (2026-12-29)**: a submesh picking a **128px** tile binds
-  a composed 256x256 2x2 RGBA atlas instead of repeating that one tile. The
-  four quadrants are the family's 128px variants cyclically rotated to start at
-  the picked variant (`CMaterialTextureDef::pickPatchAtlasTiles`, quadrant order
-  TL/TR/BL/BR), so one 1 m patch at default density shows four different 128px
-  variants once each (each quadrant is 0.5 m at 256 px/m), and adjacent slots
-  get different arrangements. Families with fewer than four 128px variants
-  cycle/repeat their available variants (one variant reproduces the prior
-  tiled look); families with more than four use a cyclic four-variant window.
+- **128px patch atlas (2026-12-29)**: the selected 128px atlas candidate binds a
+  composed 256x256 2x2 RGBA atlas instead of repeating one tile. For mixed
+  families, all 128px variants form one candidate, with a fixed quadrant order
+  (TL/TR/BL/BR); one 1 m patch at default density shows the first four 128px
+  variants once each (each quadrant is 0.5 m at 256 px/m). 128px-only families
+  retain the per-candidate cyclic rotations; families with fewer than four
+  variants cycle/repeat the available ones.
   The atlas is cached by ordered, season-postfixed source list in
   `CDynLandscape::m_diffusePatchAtlases` and loaded lazily in
   `CDynDiffusePatchAtlasTexture::doGenerate` (`CDynLandscape::findDiffusePatchAtlasTexture`);
@@ -163,7 +165,7 @@ worldOrigin)` receives the LOD-stable world origin
 | Steep, W ≥ 12 | adjacent cells (26-neighborhood) always render different tiles |
 | Steep, W = 8..11 | 18-neighborhood guaranteed; corner diagonal may repeat |
 | W ≤ 7 (rare small pools, cliff walls) | no guarantee; ~1/W scattered adjacent duplicates, uniform (unavoidable: pigeonhole) |
-| All cases | long-range repeats at the table arrangement period (32 m 3D / 64 m 2D); non-adjacent single-tile repeats always possible (finite pool) |
+| All cases | long-range repeats at the table arrangement period (32 m 3D / 64 m 2D); non-adjacent candidate repeats always possible (finite pool) |
 
 User's standing expectation: no same texture on adjacent patches **by
 design** for regular pools; no readable repetition patterns. Both validated
@@ -215,10 +217,10 @@ they are never reintroduced:
 | Command | Effect |
 |---|---|
 | `dyn_texturevariations [<groups> [<cellVoxels\|0=auto>]]` | inspect/tune the split (default 32 groups; cell auto-aligned to `TextureDensity`, manual override in lod0 voxels max 64, `0` = auto); groups `0` disables; applies to newly generated meshes |
-| `dyn_variationdebug` | toggles shader debug mode 9: colors each patch by the bound tile's index in its set's merged pool (32-hue cos palette — **two adjacent patches with the same color render the same picked variant/atlas rotation**; a 128px patch displays four variants from that starting quadrant); dark gray = unbound |
-| `dyn_variationpools` | dumps per (material, biome) family: base name, pool size, 256-subset size, 128px on/off state, pick order (to `client.log`; NeL truncates long lines) — since 2026-12-29 `pickPool` is the merged full pool unless `dyn_diffuse128 0` |
+| `dyn_variationdebug` | toggles shader debug mode 9: colors patches by effective candidate index (32-hue cos palette — adjacent same-color patches use the same 256px tile or the same 128px atlas; mixed-family atlas quadrants show the first four 128px variants); dark gray = unbound |
+| `dyn_variationpools` | dumps per (material, biome) family: raw pool size, 256-subset size, active effective-candidate count, and raw tile listing (to `client.log`; NeL truncates long lines) |
 | `dyn_texturedensity [<px/m>]` | inspect/tune the diffuse texture density (px/m); no arg dumps per-environment cfg/effective density, 128/256 repeat metres and the aligned variation cell size; `<n>` sets a live override, `0` clears it; applies to newly generated meshes (`dyn_regenmesh`) |
-| `dyn_diffuse128 [0\|1]` | diagnostic A/B switch: ON (default) = merged 128+256 variation pools with the 128px 2x2 patch atlas; OFF = legacy 256px-only pools (when available) and no patch atlas; clears the atlas cache; applies to newly generated meshes (`dyn_regenmesh`) |
+| `dyn_diffuse128 [0\|1]` | diagnostic A/B switch: ON (default) = one 128px atlas candidate plus one per 256px tile in mixed families; OFF = legacy 256px-only candidates (when available) and no patch atlas; clears the atlas cache; applies to newly generated meshes (`dyn_regenmesh`) |
 
 Also `dyn_landscape.cpp`'s vegetable dump reports the *rendered* tile, so it
 cannot contradict the renderer.
@@ -235,8 +237,8 @@ cannot contradict the renderer.
 
 - Unit suite: `ryzom_dynworld_material_definition_test`
   (`ryzom/tools/server/test_modules/game_share_test/`,
-  `test_dynworld_material_definition.cpp`), 8 tests (includes the 128px patch
-  atlas cyclic selection / fewer-than-four cycling cases) — see
+  `test_dynworld_material_definition.cpp`), 10 tests (includes the mixed-pool
+  atlas-as-one-candidate case and fewer-than-four 128px cycling) — see
   `docs/UnitTesting.md` for the test-home rules. Run:
   `PATH="/d/Programmation/ryzomcore/pipeline/client_dev/local:$PATH"
   build/bin/Release/ryzom_dynworld_material_definition_test.exe`.

@@ -17,6 +17,7 @@
 #include "material_definition.h"
 #include "nel/3d/tile_bank.h"
 
+#include <algorithm>
 #include <set>
 
 using namespace NLMISC;
@@ -199,36 +200,56 @@ uint CMaterialTextureDef::tilePixelSize(const CTileBank& tileBank, uint16 tileIn
 	return 128u;
 }
 
-bool CMaterialTextureDef::pickPatchAtlasTiles(const CTileBank& tileBank, uint32 pickPoolIndex, uint16 outTiles[4]) const
+uint CMaterialTextureDef::variationCount() const
+{
+	const std::vector<uint16>& pool = pickPool();
+	if (pool.empty())
+		return 0;
+	if (!s_use128Variations || m_variations256.empty())
+		return pool.size();
+
+	// In a mixed-resolution family the full 128px set is represented by one
+	// atlas candidate; every 256px diffuse remains an independent candidate.
+	return m_variations256.size() + (m_variations.size() > m_variations256.size() ? 1u : 0u);
+}
+
+uint CMaterialTextureDef::pickVariationIndex(uint32 seed) const
+{
+	const uint count = variationCount();
+	return count == 0 ? 0u : seed % count;
+}
+
+bool CMaterialTextureDef::pickPatchAtlasTiles(const CTileBank& tileBank, uint32 variationIndex, uint16 outTiles[4]) const
 {
 	if (outTiles == nullptr || !s_use128Variations)
 		return false;
-	const std::vector<uint16>& pool = pickPool();
-	if (pickPoolIndex >= pool.size())
-		return false;
-	const uint16 pickedTile = pool[pickPoolIndex];
-	if (tilePixelSize(tileBank, pickedTile) != 128u)
-		return false;
 
 	std::vector<uint16> variants128;
-	variants128.reserve(pool.size());
-	for (uint16 tileIndex : pool)
+	variants128.reserve(m_variations.size());
+	for (uint16 tileIndex : m_variations)
 	{
-		if (tilePixelSize(tileBank, tileIndex) == 128u)
+		if (std::find(m_variations256.begin(), m_variations256.end(), tileIndex) == m_variations256.end())
 			variants128.push_back(tileIndex);
 	}
 	if (variants128.empty())
 		return false;
 
 	uint start = 0;
-	for (uint i = 0; i < variants128.size(); ++i)
+	if (!m_variations256.empty())
 	{
-		if (variants128[i] == pickedTile)
-		{
-			start = i;
-			break;
-		}
+		// Mixed families expose the atlas once, after all direct 256px picks.
+		if (variationIndex != m_variations256.size())
+			return false;
 	}
+	else
+	{
+		// With no 256px alternative, preserve the per-128-tile rotations.
+		if (variationIndex >= variants128.size())
+			return false;
+		start = variationIndex;
+	}
+
+	(void)tileBank;
 	// 2x2 quadrant order: TL, TR, BL, BR.
 	for (uint q = 0; q < 4; ++q)
 		outTiles[q] = variants128[(start + q) % variants128.size()];
@@ -237,13 +258,26 @@ bool CMaterialTextureDef::pickPatchAtlasTiles(const CTileBank& tileBank, uint32 
 
 uint16 CMaterialTextureDef::pickVariation(uint32 seed) const
 {
-	// Draw from pickPool(): the full merged deduplicated pool (128px and
-	// 256px tiles; their per-tile repeat factor equalizes pixel density — see
-	// docs/DynLandscapeTextureVariations.md and
-	// docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md D3).
-	if (pickPool().empty())
+	const uint index = pickVariationIndex(seed);
+	if (variationCount() == 0)
 		return 0xFFFFu;
-	return pickPool()[seed % pickPool().size()];
+
+	if (!s_use128Variations && !m_variations256.empty())
+		return m_variations256[index];
+
+	if (s_use128Variations && !m_variations256.empty())
+	{
+		if (index < m_variations256.size())
+			return m_variations256[index];
+		// The atlas candidate is represented by the first distinct 128px tile.
+		for (uint16 tileIndex : m_variations)
+		{
+			if (std::find(m_variations256.begin(), m_variations256.end(), tileIndex) == m_variations256.end())
+				return tileIndex;
+		}
+	}
+
+	return m_variations[index];
 }
 
 void CMaterialTextureSet::bindSet(std::vector<CMaterialTextureDef>& matSet, const CTileBank& tileBank)

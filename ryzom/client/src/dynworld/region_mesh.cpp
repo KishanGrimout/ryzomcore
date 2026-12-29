@@ -746,11 +746,8 @@ void CRegionMesh::initMesh(const TDecodedMesh& decodedMesh, uint meshLod, const 
 	// grants groupCount slots per family). Degrades to 1 while the material
 	// library has nothing bound yet.
 	//
-	// Same-pool invariant: MUST count the SAME pool pickVariation draws from
-	// (pickPool: 256px-preferred subset, full pool as fallback). History:
-	// counting the 256-only subset here (a pre-pool-doubling leftover, fixed
-	// 2026-11-22) then the full m_variations both produced collapsed folds —
-	// the pool MUST be read through the exact same selector as pickVariation.
+	// Same-candidate invariant: MUST use the same effective candidate count
+	// as pickVariationIndex (mixed families count their 128px atlas once).
 	std::vector<uint8> variantCounts(maxEnvCount * maxMatCount, 0);
 	auto variantCountOf = [&variantCounts](Voxel mat) -> uint
 	{
@@ -764,12 +761,9 @@ void CRegionMesh::initMesh(const TDecodedMesh& decodedMesh, uint meshLod, const 
 			if (textSet != NULL && !textSet->m_textures.empty())
 			{
 				const CMaterialTextureDef& def = textSet->m_textures[0];
-				// Same-pool invariant: count the pool pickVariation draws
-				// from (pickPool: 256px tiles preferred, full pool when the
-				// family has no 256px tiles).
-				const std::vector<uint16>& candidates = def.pickPool();
-				if (!candidates.empty())
-					count = candidates.size() > 255 ? 255 : (uint8)candidates.size();
+				const uint candidates = def.variationCount();
+				if (candidates != 0)
+					count = candidates > 255 ? 255 : (uint8)candidates;
 			}
 		}
 		return count;

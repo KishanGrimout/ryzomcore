@@ -82,13 +82,13 @@ TEST(DynworldMaterialDefinition, BindSplitsVariationsByResolution)
 	EXPECT_EQ(def.m_variations.size(), 3u);
 	EXPECT_EQ(def.m_variations256.size(), 2u);
 
-	// pickPool merges both resolutions again (docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md
-	// D3): every slot below the full pool size maps to a distinct image.
+	// The mixed family has one candidate per 256px tile plus one 128px atlas.
 	EXPECT_TRUE(def.pickPool() == def.m_variations);
-	EXPECT_EQ(def.pickVariation(0), def.m_variations[0]);
-	EXPECT_EQ(def.pickVariation(1), def.m_variations[1]);
-	EXPECT_EQ(def.pickVariation(2), def.m_variations[2]);
-	EXPECT_EQ(def.pickVariation(3), def.m_variations[0]); // wraps per full pool size
+	EXPECT_EQ(def.variationCount(), 3u);
+	EXPECT_EQ(def.pickVariation(0), def.m_variations[1]);
+	EXPECT_EQ(def.pickVariation(1), def.m_variations[2]);
+	EXPECT_EQ(def.pickVariation(2), def.m_variations[0]);
+	EXPECT_EQ(def.pickVariation(3), def.m_variations[1]); // wraps per effective candidates
 	EXPECT_NE(def.pickVariation(0), def.pickVariation(1));
 	EXPECT_NE(def.pickVariation(1), def.pickVariation(2));
 	EXPECT_EQ(CMaterialTextureDef::tilePixelSize(bank, def.m_variations[0]), 128u);
@@ -140,7 +140,7 @@ TEST(DynworldMaterialDefinition, FallsBackTo128WhenNo256Variant)
 	EXPECT_EQ(def.pickVariation(1234u), def.m_variations[0]);
 }
 
-TEST(DynworldMaterialDefinition, PatchAtlasSelectsFour128VariantsCyclically)
+TEST(DynworldMaterialDefinition, MixedFamilyPatchAtlasUsesAllFour128Variants)
 {
 	CTileBank bank;
 	const sint tileSetIndex = bank.addTileSet("test");
@@ -163,26 +163,65 @@ TEST(DynworldMaterialDefinition, PatchAtlasSelectsFour128VariantsCyclically)
 	const CMaterialTextureDef& def = set.m_textures[0];
 	const std::vector<uint16>& pool = def.pickPool();
 	ASSERT_EQ(pool.size(), 6u);
-	ASSERT_EQ(CMaterialTextureDef::tilePixelSize(bank, pool[0]), 128u);
+	ASSERT_EQ(def.variationCount(), 3u);
 
 	uint16 tiles[4];
-	ASSERT_TRUE(def.pickPatchAtlasTiles(bank, 0, tiles));
+	EXPECT_FALSE(def.pickPatchAtlasTiles(bank, 0, tiles));
+	EXPECT_FALSE(def.pickPatchAtlasTiles(bank, 1, tiles));
+	ASSERT_TRUE(def.pickPatchAtlasTiles(bank, 2, tiles));
 	EXPECT_EQ(tiles[0], pool[0]);
 	EXPECT_EQ(tiles[1], pool[1]);
 	EXPECT_EQ(tiles[2], pool[2]);
 	EXPECT_EQ(tiles[3], pool[3]);
 
-	// Adjacent variation slots rotate the quadrant arrangement: starting
-	// from variant 2 wraps back around the four 128px variants.
-	ASSERT_TRUE(def.pickPatchAtlasTiles(bank, 1, tiles));
-	EXPECT_EQ(tiles[0], pool[1]);
-	EXPECT_EQ(tiles[1], pool[2]);
-	EXPECT_EQ(tiles[2], pool[3]);
-	EXPECT_EQ(tiles[3], pool[0]);
-
-	// 256px picks bind directly (no atlas composed), out-of-range rejects.
-	EXPECT_FALSE(def.pickPatchAtlasTiles(bank, 4, tiles));
+	// The mixed-family atlas is one fixed effective candidate; invalid indices reject.
+	EXPECT_FALSE(def.pickPatchAtlasTiles(bank, 3, tiles));
 	EXPECT_FALSE(def.pickPatchAtlasTiles(bank, 99, tiles));
+}
+
+TEST(DynworldMaterialDefinition, MixedFour128AndTen256UseOneAtlasCandidate)
+{
+	CTileBank bank;
+	const sint tileSetIndex = bank.addTileSet("test");
+	CTileSet* tileSet = bank.getTileSet(tileSetIndex);
+	ASSERT_NE(tileSet, nullptr);
+
+	for (uint i = 0; i < 4; ++i)
+		addTile128(bank, *tileSet, "j-frequency-128-a-" + std::to_string(i) + ".dds");
+	for (uint i = 0; i < 10; ++i)
+		addTile256(bank, *tileSet, "j-frequency-256-a-" + std::to_string(i) + ".dds");
+	bank.computeXRef();
+
+	CMaterialTextureSet set;
+	set.m_biomeId = 0;
+	set.m_textures.push_back(CMaterialTextureDef("j-frequency"));
+	set.bindMaterials(bank);
+
+	const CMaterialTextureDef& def = set.m_textures[0];
+	ASSERT_EQ(def.m_variations.size(), 14u);
+	ASSERT_EQ(def.m_variations256.size(), 10u);
+	ASSERT_EQ(def.variationCount(), 11u);
+
+	uint atlasCandidates = 0;
+	uint16 atlasTiles[4];
+	for (uint i = 0; i < def.variationCount(); ++i)
+	{
+		EXPECT_EQ(def.pickVariationIndex(i), i);
+		const bool isAtlas = def.pickPatchAtlasTiles(bank, i, atlasTiles);
+		if (isAtlas)
+		{
+			++atlasCandidates;
+			EXPECT_EQ(i, 10u);
+			EXPECT_EQ(def.pickVariation(i), def.m_variations[0]);
+			for (uint q = 0; q < 4; ++q)
+				EXPECT_EQ(atlasTiles[q], def.m_variations[q]);
+		}
+		else
+		{
+			EXPECT_EQ(def.pickVariation(i), def.m_variations256[i]);
+		}
+	}
+	EXPECT_EQ(atlasCandidates, 1u);
 }
 
 TEST(DynworldMaterialDefinition, PatchAtlasCyclesWhenFewerThanFour128Variants)
@@ -205,13 +244,15 @@ TEST(DynworldMaterialDefinition, PatchAtlasCyclesWhenFewerThanFour128Variants)
 	const CMaterialTextureDef& def = set.m_textures[0];
 	const std::vector<uint16>& pool = def.pickPool();
 	ASSERT_EQ(pool.size(), 3u);
+	ASSERT_EQ(def.variationCount(), 2u);
 
 	uint16 tiles[4];
+	EXPECT_FALSE(def.pickPatchAtlasTiles(bank, 0, tiles));
 	ASSERT_TRUE(def.pickPatchAtlasTiles(bank, 1, tiles));
-	EXPECT_EQ(tiles[0], pool[1]);
-	EXPECT_EQ(tiles[1], pool[0]);
-	EXPECT_EQ(tiles[2], pool[1]);
-	EXPECT_EQ(tiles[3], pool[0]);
+	EXPECT_EQ(tiles[0], pool[0]);
+	EXPECT_EQ(tiles[1], pool[1]);
+	EXPECT_EQ(tiles[2], pool[0]);
+	EXPECT_EQ(tiles[3], pool[1]);
 	EXPECT_FALSE(def.pickPatchAtlasTiles(bank, 2, tiles));
 }
 
@@ -237,11 +278,13 @@ TEST(DynworldMaterialDefinition, Disable128RestoresLegacy256PoolAndNoAtlas)
 	ASSERT_EQ(def.m_variations.size(), 4u);
 	ASSERT_EQ(def.m_variations256.size(), 2u);
 
-	// Default: merged pool, 128px picks compose the 2x2 patch atlas.
+	// Default: one atlas candidate follows the two direct 256px candidates.
 	EXPECT_TRUE(CMaterialTextureDef::use128Variations());
 	EXPECT_TRUE(def.pickPool() == def.m_variations);
 	uint16 tiles[4];
-	EXPECT_TRUE(def.pickPatchAtlasTiles(bank, 0, tiles));
+	EXPECT_FALSE(def.pickPatchAtlasTiles(bank, 0, tiles));
+	EXPECT_FALSE(def.pickPatchAtlasTiles(bank, 1, tiles));
+	EXPECT_TRUE(def.pickPatchAtlasTiles(bank, 2, tiles));
 
 	// Disabled: legacy 256px-only pool, no atlas composition.
 	{
@@ -316,14 +359,13 @@ TEST(DynworldMaterialDefinition, BindDeduplicatesSharedDiffuseBitmaps)
 	const CMaterialTextureDef& def = set.m_textures[0];
 	ASSERT_EQ(def.m_variations.size(), 4u); // 2x 128 + 2x 256 distinct images
 	EXPECT_EQ(def.m_variations256.size(), 2u);
-	// pickPool is the merged full pool; every slot below its size reaches a
-	// distinct image: the duplicated 128 bitmap collapsed to its first bank
-	// entry, and no slot returns a second re-declaration of image 0.
+	// The duplicate 128 diffuse collapsed to its first bank entry; the two
+	// 128 variants together occupy one candidate beside the two 256 variants.
 	EXPECT_TRUE(def.pickPool() == def.m_variations);
-	EXPECT_EQ(def.pickVariation(0), def.m_variations[0]);
-	EXPECT_EQ(def.pickVariation(1), def.m_variations[1]);
-	EXPECT_EQ(def.pickVariation(2), def.m_variations[2]);
-	EXPECT_EQ(def.pickVariation(3), def.m_variations[3]);
+	EXPECT_EQ(def.variationCount(), 3u);
+	EXPECT_EQ(def.pickVariation(0), def.m_variations[2]);
+	EXPECT_EQ(def.pickVariation(1), def.m_variations[3]);
+	EXPECT_EQ(def.pickVariation(2), def.m_variations[0]);
 	EXPECT_NE(def.pickVariation(1), def.pickVariation(0));
 	EXPECT_EQ(def.m_variations256.size(), 2u);
 }

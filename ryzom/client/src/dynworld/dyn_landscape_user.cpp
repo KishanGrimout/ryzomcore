@@ -482,10 +482,9 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 	// W = min(groupCount, variantCount) at carve time. Adjacent cells carry
 	// distinct slots (region_mesh.cpp's steepness-gated torus tables: flat
 	// surfaces are z-free, walls keep the vertical dimension; the guarantee
-	// holds up to the neighborhood actually solved), and pickVariation
-	// maps distinct slots below the candidate count to distinct tile
-	// variants, so neighboring patches never show the same texture while the
-	// family has enough variants.
+	// holds up to the neighborhood actually solved), and pickVariation maps
+	// distinct slots below the candidate count to distinct candidates, so
+	// neighboring patches never repeat a candidate when enough are available.
 	const uint groupCount = CRegionMesh::s_variationGroupCount(lod);
 	for (uint subIdx = 0; subIdx < mesh->m_submeshes.size(); ++subIdx)
 	{
@@ -522,20 +521,9 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 				if (tile == nullptr)
 					return false;
 
-				// Position of the picked tile inside the family's pick
-				// pool = the bound image's identity (same-pool invariant:
-				// scan pickPool(), the pool pickVariation drew from). The
-				// FP variation-index debug view colors by this value and
-				// the atlas rotation starts at this variant.
-				const std::vector<uint16>& pickPool = textDef.pickPool();
-				for (uint v = 0; v < pickPool.size(); ++v)
-				{
-					if (pickPool[v] == tileID)
-					{
-						outVariantIdx = (sint)v;
-						break;
-					}
-				}
+				// Key debug coloring and atlas lookup to the effective
+				// candidate, not the representative 128px bank tile.
+				outVariantIdx = (sint)textDef.pickVariationIndex(variationSlot);
 
 				uint16 atlasTiles[4];
 				if (outVariantIdx >= 0
@@ -1045,14 +1033,10 @@ NLMISC_COMMAND(dyn_variationdebug, "Toggle the texture-variation-index debug vie
 }
 
 // Ground truth for the variation-index debug view: per (material, biome)
-// family, every bound texture def with its base name, the full deduped pool
-// size (all resolutions), the 256px-subset size, the size of the ACTIVE pick
-// pool (pickPool: merged 128+256, or the 256-only legacy pool when 128px
-// variants are disabled via dyn_diffuse128) and the full pick order with the
-// actual tile filenames (the -128-/-256- token in each name gives the
-// resolution). Correlate a color region from mode 9 to a pool position in
-// this dump. NEL truncates a log line at ~1.1 KB — read the head of long
-// picks=[...] lists.
+// family, every bound texture def with its base name, raw deduped pool size,
+// 256px subset size, active effective-candidate count, and raw tile listing.
+// A mixed family counts all 128px tiles as one atlas candidate. NEL truncates
+// a log line at ~1.1 KB — read the head of long picks=[...] lists.
 NLMISC_COMMAND(dyn_variationpools, "Dump the bound texture-variation pools per (material, biome) family", "")
 {
 	extern ULandscape *Landscape;
@@ -1094,9 +1078,9 @@ NLMISC_COMMAND(dyn_variationpools, "Dump the bound texture-variation pools per (
 							picks += ", ";
 						picks += tile->getRelativeFileName(NL3D::CTile::diffuse);
 					}
-					nlinfo("DYNSHADER: mat=%s(%u) biome=%u %s[%u] base='%s' pool=%u pool256=%u pickPool=%u 128px=%s picks=[%s]",
+					nlinfo("DYNSHADER: mat=%s(%u) biome=%u %s[%u] base='%s' pool=%u pool256=%u candidates=%u 128px=%s picks=[%s]",
 						matDef->getName(), matId, biomeId, passName, t, def.m_baseName.c_str(),
-						(uint)def.m_variations.size(), (uint)def.m_variations256.size(), (uint)pickPool.size(),
+						(uint)def.m_variations.size(), (uint)def.m_variations256.size(), def.variationCount(),
 						CMaterialTextureDef::use128Variations() ? "on" : "off", picks.c_str());
 				}
 			}
@@ -1106,10 +1090,10 @@ NLMISC_COMMAND(dyn_variationpools, "Dump the bound texture-variation pools per (
 }
 
 // Diagnostic A/B switch for the 128px diffuse work: OFF restores the legacy
-// 256px-only pools (when the family has 256px tiles) and disables the 2x2
-// patch atlas, exactly like before the merged-pool change; ON restores the
-// merged pool + patch atlas. Applies to newly generated meshes — run
-// dyn_regenmesh after toggling. Toggling also drops the cached patch atlases
+// 256px-only pools (when available) and disables the patch atlas; ON uses one
+// 128px atlas candidate alongside the 256px candidates in mixed families.
+// Applies to newly generated meshes — run dyn_regenmesh after toggling.
+// Toggling also drops the cached patch atlases
 // (meshes still referencing them keep their own CSmartPtr until regenerated).
 NLMISC_COMMAND(dyn_diffuse128, "Enable/disable 128px diffuse variations (OFF = legacy 256px-only pools, no patch atlas)", "[0|1]")
 {
@@ -1127,7 +1111,7 @@ NLMISC_COMMAND(dyn_diffuse128, "Enable/disable 128px diffuse variations (OFF = l
 
 	nlinfo("DYNTEXTURE: 128px diffuse variations %s (pool=%s; applies to newly generated meshes, run dyn_regenmesh)",
 		enable ? "ON" : "OFF",
-		enable ? "merged 128+256 with 2x2 patch atlas" : "legacy 256px-only when available, no patch atlas");
+		enable ? "256px candidates plus one 128px atlas in mixed families" : "legacy 256px-only when available, no patch atlas");
 	return true;
 }
 

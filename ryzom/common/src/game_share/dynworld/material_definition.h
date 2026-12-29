@@ -35,16 +35,10 @@ public:
 	std::vector<uint16> m_variations; // TileBank tile indices (all resolutions)
 	std::vector<uint16> m_variations256; // Subset of m_variations using 256x256 tiles
 
-	/// The pool the variation selection draws from: the full deduplicated
-	/// pool, 128px and 256px tiles mixed (docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md
-	/// D3), unless the 128px variants are disabled for diagnostics (see
-	/// use128Variations): then the legacy 256px-only pool is preferred when
-	/// non-empty, falling back to the full pool for families with no 256px
-	/// tile. The per-tile world repeat correction (tilePixels / TextureDensity,
-	/// staged in the vertex repeat factor) makes both resolutions render at
-	/// the same pixel density, so no 256px preference is needed in normal use.
-	/// pickVariation, the carve-time fold count and the debug-view index must
-	/// all read THIS same pool (same-pool invariant, see CRegionMesh::initMesh).
+	/// Raw deduplicated bank pool. In normal mode a mixed-resolution family
+	/// treats all its 128px variants as one composed-atlas candidate, alongside
+	/// each individual 256px tile; see variationCount()/pickVariationIndex().
+	/// The diagnostic switch restores the legacy 256px-only pool when present.
 	const std::vector<uint16>& pickPool() const
 	{
 		if (!s_use128Variations && !m_variations256.empty())
@@ -52,8 +46,21 @@ public:
 		return m_variations;
 	}
 
+	/// Number of distinct spatial variation candidates. A mixed family gets
+	/// one candidate for its 2x2 128px atlas plus one per 256px tile. A family
+	/// containing only 128px tiles retains one candidate per tile so its atlas
+	/// quadrant order can vary between slots. This is the count used by the
+	/// mesh slot fold and must match pickVariationIndex().
+	uint variationCount() const;
+
+	/// Candidate index selected for a spatial variation seed (modulo
+	/// variationCount()). This index is the variation identity used by debug
+	/// coloring and pickPatchAtlasTiles().
+	uint pickVariationIndex(uint32 seed) const;
+
 	/// Global diagnostic switch for 128px diffuse variations (default true).
-	/// true : merged 128+256 pool; 128px picks compose the 2x2 patch atlas.
+	/// true : one atlas candidate in a mixed family; 128px-only families retain
+	///        their per-tile atlas rotations.
 	/// false: legacy behavior — 256px-only pool when available, no patch atlas
 	///        (128px tiles only render as a single-tile fallback for families
 	///        without any 256px variant). Applies to newly generated meshes.
@@ -69,21 +76,15 @@ public:
 	static const uint PatchAtlasSize = 2;
 	static const uint PatchAtlasPixels = 256;
 
-	/// Ordered 128px tiles for the 2x2 patch atlas of pickPool()[pickPoolIndex].
-	/// Returns false when the picked tile is not a 128px tile (256px tiles bind
-	/// directly). Otherwise fills outTiles[0..3] with the family's 128px
-	/// variants cyclically starting at the picked variant, so a 1 m patch at
-	/// the default density shows four different 128px variants and adjacent
-	/// variation slots rotate the quadrant arrangement. Families with fewer
-	/// than four 128px variants cycle/repeat the available ones.
-	bool pickPatchAtlasTiles(const NL3D::CTileBank& tileBank, uint32 pickPoolIndex, uint16 outTiles[4]) const;
+	/// Resolve an effective candidate index to its atlas tiles. Mixed families
+	/// have one fixed 128px atlas candidate after their 256px candidates;
+	/// 128px-only families rotate the quadrant order by candidate index.
+	/// Returns false for direct 256px candidates or when atlas use is disabled.
+	bool pickPatchAtlasTiles(const NL3D::CTileBank& tileBank, uint32 variationIndex, uint16 outTiles[4]) const;
 
-	/// Pick the tile to render for a texture-variation slot. Draws from
-	/// pickPool(). Distinct seeds below the candidate count map to distinct
-	/// tiles, so callers use the spatial variation slot index as seed (see
-	/// CRegionMesh texture variation grouping: neighbors differ by seed,
-	/// hence never repeat the same tile). Returns 0xFFFF when nothing is
-	/// bound.
+	/// Pick the representative tile for a texture-variation slot. Mixed
+	/// families return a 256px tile or the first 128px tile representing their
+	/// composed atlas. Returns 0xFFFF when nothing is bound.
 	uint16 pickVariation(uint32 seed) const;
 
 private:

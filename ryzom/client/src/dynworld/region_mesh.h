@@ -49,12 +49,11 @@ public:
 	Voxel::BiomeType m_materialBiome;
 	Voxel::MaterialType m_materialType;
 
-	// Debug: 0-based position of the tile this submesh renders inside its
-	// family's variation pool (the actual image identity — fold collisions
-	// and region-seam repeats show up as two touching patches with the same
-	// index). Set by bindRegionMeshTexture; -1 = unbound/no tile. Staged to
-	// the shaders in the Empty channel .y (read as texCoord0.w, only
-	// consumed by the FP variation-index debug view).
+	// Debug: 0-based effective candidate index bound to this submesh (a 128px
+	// atlas is one candidate in mixed families). Fold collisions and
+	// region-seam repeats show as touching patches with the same index. Set by
+	// bindRegionMeshTexture; -1 = unbound/no tile. Staged to the shaders in the
+	// Empty channel .y (read as texCoord0.w by the variation-index debug view).
 	float m_variationIndex;
 
 	// World-space repeat correction of the bound tile: TextureDensity /
@@ -95,10 +94,9 @@ public:
 	// re-extraction.
 	//
 	// The texture itself is bound per slot (bindRegionMeshTexture uses the
-	// slot index as the pickVariation seed over ALL the bank's tiles for the
-	// material -- 256px and 128px variants are distinct images, not
-	// resolutions of one another), so adjacent slots use distinct tiles
-	// without any per-surface state.
+	// slot index to select an effective candidate: each 256px tile is distinct,
+	// while all 128px tiles form one atlas candidate in mixed families), so
+	// adjacent slots use distinct candidates without per-surface state.
 	static uint s_variationGroups;
 	// Manual override of the variation cell side in lod0 voxels (1 lod0 voxel
 	// = 0.5 m). 0 = automatic: the cell side follows the effective
