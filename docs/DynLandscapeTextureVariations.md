@@ -2,10 +2,13 @@
 
 Texture-variation system of the dyn landscape: it binds the full variant pool of
 each (material, biome) tile family instead of a single tile, and spreads the
-variants across terrain triangles deterministically so the 1 m world-aligned
-texture grid does not read as tiling. Finalized 2026-11-22; the decision
-history lives in `docs/DYNWORLD_TEXTURE_VARIATIONS_PLAN.md` (closed; this doc
-is the canonical reference).
+variants across terrain triangles deterministically so the world-aligned
+texture grid does not read as tiling. The world-space repeat is
+resolution-aware since 2026-12-29 (`docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md`):
+both 128px and 256px tiles render at the configured pixel density. Finalized
+2026-11-22; the decision history lives in
+`docs/DYNWORLD_TEXTURE_VARIATIONS_PLAN.md` (closed; this doc is the canonical
+reference).
 
 ## 1. Data & binding path
 
@@ -28,11 +31,43 @@ is the canonical reference).
   - classifies 256-tiles into `m_variations256` by `CTileBank::getTileXRef`
     type, with a `-256-` filename-token fallback (desert bank tiles have no
     256 XRef type).
-- Pool pick: `CMaterialTextureDef::pickPool()` = 256-subset when non-empty,
-  else the full pool (128px tiles read blurry next to 256px); `pickVariation(seed)`
-  = `pickPool()[seed % size]`. Same-pool invariant: `pickVariation`, the
-  carve-time fold count (`variantCountOf`) and the debug-view identity
-  (`m_variationIndex`) all read `pickPool()`.
+- Pool pick: `CMaterialTextureDef::pickPool()` = the **full deduplicated pool**
+  (128px and 256px tiles mixed again since 2026-12-29 — the per-tile repeat
+  correction equalizes pixel density, see §1.1); `pickVariation(seed)`
+  = `pickPool()[seed % size]`. `m_variations256` is kept only as a
+  classification subset for `dyn_variationpools` (`CMaterialTextureDef::tilePixelSize`
+  exposes the 128/256 classification: XRef `_256x256` or filename `-256-`).
+  Same-pool invariant: `pickVariation`, the carve-time fold count
+  (`variantCountOf`) and the debug-view identity (`m_variationIndex`) all read
+  `pickPool()`.
+
+### 1.1 Resolution-aware world-space repeat
+
+- **Density target**: optional environment cfg var `TextureDensity = <px/m>;`
+  (default 256, parsed by `CEnvironmentDefinition`; all shipped environment
+  cfgs declare 256). The world repeat of a bound tile is
+  `tilePixels / TextureDensity` metres; pixel density is equal for every
+  resolution. At the default 256: 256px repeat = 1 m (former look unchanged,
+  factor 1.0), 128px repeat = 0.5 m (factor 2.0).
+- **Staging**: `bindRegionMeshTexture` computes
+  `repeatFactor = TextureDensity / tilePixels` for the picked tile and stages
+  it per vertex in the `Empty` channel `.z` (channel widened to Float3:
+  x = alpha, y = variation index, z = repeat factor). `CRegionSubMesh::m_repeatFactor`
+  mirrors the value. The factor is per submesh (one bound tile family); top
+  wins when both top and side resolve, else the bound side.
+- **Shader**: `dyn_landscape_vp.glsl` computes
+  `texCoord0 = vec4(position.xyz * landscapeParams.y * empty.z, empty.y)`;
+  the legacy `dyn_landscape.vp1` mirrors the extra `MUL R0, R0, v[7].zzzz`.
+  The FP triplanar fetches consume `texCoord0.xyz` unchanged, so the factor
+  applies uniformly to `m_textures`, `m_texturesSides` and `m_texturesTop`.
+- **Cell-alignment limit**: variation cells are still 1 m (`s_variationCellVoxels = 2`).
+  A repeat > 1 m (density < tilePixels, e.g. 64 px/m) cuts texture occurrences
+  at cell borders; raise `dyn_texturevariations` cell size (`cell = 2×repeat`)
+  or keep density ≥ tilePixels. Default 256 keeps 256px aligned at 1 m and
+  128px divides the 1 m cell evenly at 0.5 m.
+- **Live tuning**: `dyn_texturedensity [<px/m>]` overrides density for newly
+  bound meshes (`0` clears back to per-env cfg); no arg dumps per-environment
+  effective densities and repeat distances.
 
 ## 2. Extraction: variation cells and slot fields (`ryzom/client/src/dynworld/region_mesh.cpp`)
 
@@ -144,7 +179,8 @@ they are never reintroduced:
 |---|---|
 | `dyn_texturevariations [<groups> [<cellVoxels>]]` | inspect/tune the split (default 32 groups, cellVoxels 2; max 32); `0` disables; applies to newly generated meshes |
 | `dyn_variationdebug` | toggles shader debug mode 9: colors each patch by the bound tile's index in its set's merged pool (32-hue cos palette — **two adjacent patches with the same color render the same image**); dark gray = unbound |
-| `dyn_variationpools` | dumps per (material, biome) family: base name, pool size, 256-subset size, pick order (to `client.log`; NeL truncates long lines) |
+| `dyn_variationpools` | dumps per (material, biome) family: base name, pool size, 256-subset size, pick order (to `client.log`; NeL truncates long lines) — since 2026-12-29 `pickPool` is the merged full pool |
+| `dyn_texturedensity [<px/m>]` | inspect/tune the diffuse texture density (px/m); no arg dumps per-environment cfg/effective density and 128/256 repeat metres; `<n>` sets a live override, `0` clears it; applies to newly bound meshes |
 
 Also `dyn_landscape.cpp`'s vegetable dump reports the *rendered* tile, so it
 cannot contradict the renderer.
@@ -165,6 +201,8 @@ cannot contradict the renderer.
   `docs/UnitTesting.md` for the test-home rules. Run:
   `PATH="/d/Programmation/ryzomcore/pipeline/client_dev/local:$PATH"
   build/bin/Release/ryzom_dynworld_material_definition_test.exe`.
+  `ryzom_dynworld_environment_definition_test` covers the `TextureDensity`
+  cfg parse/default (`TextureDensityDefaultsAndParses`).
 - Runtime validation: sandbox client in `pipeline/client_dev/local`
   (see `docs/TestEnvironmentNotes.md`, `pipeline/client_dev/local/README_SANDBOX.md`),
   mode-9 + production views of a slope spot and a cliff spot; pools checked

@@ -377,6 +377,25 @@ void CEnvironmentDefinition::initialize(const char* defFilename)
 		}
 		catch (...) {}
 
+		// Optional diffuse texture density in pixels per metre
+		// (docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md D1). Absent or invalid
+		// keeps the default 256 px/m (the former 256px-only look).
+		try
+		{
+			CConfigFile::CVar& densityVar = m_config.getVar("TextureDensity");
+			// Cfg integer literals parse as T_INT, decimals as T_REAL; asFloat
+			// rejects T_INT (strict type check), so read each by its type.
+			const float density = densityVar.Type == CConfigFile::CVar::T_INT
+				? (float)densityVar.asInt()
+				: densityVar.asFloat();
+			if (density > 0.f)
+				m_textureDensity = density;
+			else
+				nlwarning("CEnvironmentDefinition: invalid TextureDensity %g (must be > 0); using default %g",
+					density, DefaultTextureDensity);
+		}
+		catch (...) {}
+
 		// Optional microvegetation data references. Each is parsed
 		// independently so a missing var skips nothing (older cfgs, or
 		// environments that plant nothing, stay empty/-1).

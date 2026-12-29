@@ -11,7 +11,8 @@
 // those may be declared here.
 //
 // Consumed varyings : ecPos (NeL-space eye position), texCoord0 (scaled
-//                     object position, triplanar source coordinates),
+//                     object position * per-submesh repeat factor,
+//                     triplanar source coordinates),
 //                     texCoord1 (triplanar blend weights),
 //                     texCoord2 ((object normal, w = per-vertex alpha)).
 // Samplers          : sampler0 / sampler1 (CProgramIndex::Sampler0/1 names)

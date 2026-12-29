@@ -11,6 +11,82 @@
 #include <map>
 #include <string>
 
+// Diffuse texture density (docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md D1):
+// optional TextureDensity cfg var in px/m, default 256.
+TEST(DynworldEnvironmentDefinitionTest, TextureDensityDefaultsAndParses)
+{
+    const auto filePath = std::filesystem::temp_directory_path()
+        / (std::string("ryzom_environment_texture_density_")
+            + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+            + ".cfg");
+
+    {
+        std::ofstream configFile(filePath);
+        ASSERT_TRUE(configFile.is_open());
+        configFile << "Name = \"Density Default\";\n"
+            << "Id = 18;\n"
+            << "DefaultSoil = \"Sand\";\n"
+            << "Seed = 1;\n"
+            << "WaterLevel = 0;\n"
+            << "BigFlora = { 101 };\n"
+            << "SmallFlora = { 202 };\n";
+    }
+    CEnvironmentDefinition defaultDensity;
+    defaultDensity.initialize(filePath.string().c_str());
+    EXPECT_FLOAT_EQ(defaultDensity.getTextureDensity(), 256.f);
+    EXPECT_FLOAT_EQ(defaultDensity.getTextureDensity(), CEnvironmentDefinition::DefaultTextureDensity);
+
+    {
+        std::ofstream configFile(filePath);
+        ASSERT_TRUE(configFile.is_open());
+        configFile << "Name = \"Density 64\";\n"
+            << "Id = 19;\n"
+            << "DefaultSoil = \"Sand\";\n"
+            << "Seed = 1;\n"
+            << "WaterLevel = 0;\n"
+            << "BigFlora = { 101 };\n"
+            << "SmallFlora = { 202 };\n"
+            << "TextureDensity = 64;\n";
+    }
+    CEnvironmentDefinition parsedDensity;
+    parsedDensity.initialize(filePath.string().c_str());
+    EXPECT_FLOAT_EQ(parsedDensity.getTextureDensity(), 64.f);
+
+    {
+        std::ofstream configFile(filePath);
+        ASSERT_TRUE(configFile.is_open());
+        configFile << "Name = \"Density Real\";\n"
+            << "Id = 21;\n"
+            << "DefaultSoil = \"Sand\";\n"
+            << "Seed = 1;\n"
+            << "WaterLevel = 0;\n"
+            << "BigFlora = { 101 };\n"
+            << "SmallFlora = { 202 };\n"
+            << "TextureDensity = 128.5;\n";
+    }
+    CEnvironmentDefinition realDensity;
+    realDensity.initialize(filePath.string().c_str());
+    EXPECT_FLOAT_EQ(realDensity.getTextureDensity(), 128.5f);
+
+    {
+        std::ofstream configFile(filePath);
+        ASSERT_TRUE(configFile.is_open());
+        configFile << "Name = \"Density Invalid\";\n"
+            << "Id = 20;\n"
+            << "DefaultSoil = \"Sand\";\n"
+            << "Seed = 1;\n"
+            << "WaterLevel = 0;\n"
+            << "BigFlora = { 101 };\n"
+            << "SmallFlora = { 202 };\n"
+            << "TextureDensity = 0;\n";
+    }
+    CEnvironmentDefinition invalidDensity;
+    invalidDensity.initialize(filePath.string().c_str());
+    EXPECT_FLOAT_EQ(invalidDensity.getTextureDensity(), 256.f);
+
+    std::filesystem::remove(filePath);
+}
+
 TEST(DynworldEnvironmentDefinitionTest, LoadsEnvironmentConfig)
 {
     const auto fileName = std::string("ryzom_environment_")

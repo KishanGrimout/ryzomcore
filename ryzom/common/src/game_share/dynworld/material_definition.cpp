@@ -182,11 +182,27 @@ const CMaterialTextureSet* CMaterialDefinition::getTextureSet(uint biomeId) cons
 	return nullptr;
 }
 
+uint CMaterialTextureDef::tilePixelSize(const CTileBank& tileBank, uint16 tileIndex)
+{
+	const CTile* tile = tileBank.getTile(tileIndex);
+	if (tile == nullptr)
+		return 128u;
+	const std::string& tileFilename = tile->getRelativeFileName(CTile::diffuse);
+	int tileSet = -1, number = -1;
+	CTileBank::TTileType type = CTileBank::undefined;
+	tileBank.getTileXRef((int)tileIndex, tileSet, number, type);
+	if (type == CTileBank::_256x256
+		|| tileFilename.find("-256-") != std::string::npos)
+		return 256u;
+	return 128u;
+}
+
 uint16 CMaterialTextureDef::pickVariation(uint32 seed) const
 {
-	// Draw from pickPool(): the 256px tiles when the family has any, the
-	// full pool otherwise (128px reuse suspended 2026-11-22 by user
-	// decision — see docs/DynLandscapeTextureVariations.md).
+	// Draw from pickPool(): the full merged deduplicated pool (128px and
+	// 256px tiles; their per-tile repeat factor equalizes pixel density — see
+	// docs/DynLandscapeTextureVariations.md and
+	// docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md D3).
 	if (pickPool().empty())
 		return 0xFFFFu;
 	return pickPool()[seed % pickPool().size()];
@@ -234,16 +250,13 @@ void CMaterialTextureSet::bindSet(std::vector<CMaterialTextureDef>& matSet, cons
 					continue;
 				matDef.m_variations.push_back(ts);
 
-				int tileSet = -1, number = -1;
-				CTileBank::TTileType type = CTileBank::undefined;
-				tileBank.getTileXRef((int)ts, tileSet, number, type);
-				// 256 classification: XRef type when the bank declares it,
-				// plus the -256- filename token as fallback — the legacy bed
-				// banks (e.g. desert.smallbank with f-desert-256-*.tga) leave
-				// their 256 tiles with an undefined XRef type, which emptied
-				// the 256 pool for entire biomes at runtime.
-				if (type == CTileBank::_256x256
-					|| tileFilename.find("-256-") != std::string::npos)
+				// 256 subset bookkeeping (debug/dump only since pickPool
+				// merges resolutions again): same classification as
+				// tilePixelSize — XRef type when the bank declares it, plus
+				// the -256- filename token as fallback (legacy bed banks such
+				// as desert.smallbank with f-desert-256-*.tga leave their 256
+				// tiles with an undefined XRef type).
+				if (CMaterialTextureDef::tilePixelSize(tileBank, (uint16)ts) == 256u)
 					matDef.m_variations256.push_back(ts);
 			}
 		}

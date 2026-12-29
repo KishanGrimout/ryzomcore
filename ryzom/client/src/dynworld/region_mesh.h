@@ -57,6 +57,12 @@ public:
 	// consumed by the FP variation-index debug view).
 	float m_variationIndex;
 
+	// World-space repeat correction of the bound tile: TextureDensity /
+	// tilePixels (docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md D1/D2). Set by
+	// bindRegionMeshTexture; 1.0 = unchanged world scale. Staged per vertex
+	// in the Empty channel .z and multiplied into the VP texture coords.
+	float m_repeatFactor;
+
 	NLMISC::CSmartPtr<NL3D::ITexture> DiffuseTop;
 	NLMISC::CSmartPtr<NL3D::ITexture> DiffuseSide;
 };
@@ -95,6 +101,10 @@ public:
 	// without any per-surface state.
 	static uint s_variationGroups;
 	static uint s_variationCellVoxels; // in lod0 voxels (1 lod0 voxel = 0.5 m)
+	// Live override of the diffuse texture density in pixels per metre
+	// (dyn_texturedensity debug command). 0 = use each environment's cfg
+	// TextureDensity; > 0 applies to newly bound meshes.
+	static float s_textureDensityOverride;
 	// Far lods keep a single slot per family (variation disabled there).
 	// Clamping to >= 1 also guards mesh generation against a zero-sized
 	// submesh array when the split is tuned off entirely.

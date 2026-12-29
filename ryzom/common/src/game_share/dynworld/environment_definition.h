@@ -155,6 +155,18 @@ public:
 	uint getDefaultMudId() const { return m_defaultMudId; }
 	void setDefaultMudId(uint id) { m_defaultMudId = id; }
 
+	/// Default texture density in pixels per metre when the environment cfg
+	/// does not declare TextureDensity (docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md).
+	static constexpr float DefaultTextureDensity = 256.f;
+
+	/// \name Client-side diffuse texture density (dyn landscape).
+	/// World-space repeat of a bound tile is tilePixels / TextureDensity
+	/// metres, so a 128px and a 256px tile render at the same pixel density.
+	/// Optional cfg var `TextureDensity` (px/m); defaults to 256.
+	// @{
+	float getTextureDensity() const { return m_textureDensity; }
+	// @}
+
 	/// \name Client-side microvegetation data references (dyn landscape).
 	/// Optional: empty/-1 when the cfg declares none, and the environment
 	/// then plants nothing.
@@ -267,6 +279,8 @@ private:
 	std::string m_defaultSoilName;
 	uint m_defaultSoilId;
 	uint m_defaultMudId;
+
+	float m_textureDensity = DefaultTextureDensity;
 
 	std::string m_vegetBankFile;
 	std::string m_vegetAtlasName;

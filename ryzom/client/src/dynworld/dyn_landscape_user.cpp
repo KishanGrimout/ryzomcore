@@ -495,6 +495,24 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 			const CMaterialTextureSet* textSet = matDef->getTextureSet(submesh->m_materialBiome);
 			CTileBank& tileBank = _Landscape->getLandscape().TileBank;
 			const uint variationSlot = subIdx % groupCount;
+
+			// Diffuse texture density in pixels per metre
+			// (docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md D1): live debug
+			// override wins, else the environment cfg TextureDensity.
+			const CEnvironmentDefinition* envDef = CMaterialLibrary::instance().getEnvironmentDef(submesh->m_materialBiome);
+			float textureDensity = CRegionMesh::s_textureDensityOverride > 0.f
+				? CRegionMesh::s_textureDensityOverride
+				: (envDef != nullptr ? envDef->getTextureDensity() : CEnvironmentDefinition::DefaultTextureDensity);
+			if (!(textureDensity > 0.f))
+				textureDensity = CEnvironmentDefinition::DefaultTextureDensity;
+
+			// Per-submesh repeat factor = TextureDensity / tilePixels, so
+			// 128px and 256px tiles render at equal pixel density. Q2: the
+			// factor is uniform across the submesh's bound textures (top,
+			// side, top-fallback lists); top wins when both resolve.
+			bool repeatFactorSet = false;
+			float repeatFactor = 1.f;
+
 			if (!textSet->m_textures.empty())
 			{
 				const CMaterialTextureDef& textDef = textSet->m_textures[0];
@@ -521,6 +539,8 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 					CTile* tile = tileBank.getTile(tileID);
 					const std::string& textName = tile->getRelativeFileName(CTile::diffuse);
 					submesh->DiffuseTop = _Landscape->getLandscape().findTileTexture(tileBank.getAbsPath() + textName, false);
+					repeatFactor = textureDensity / (float)CMaterialTextureDef::tilePixelSize(tileBank, tileID);
+					repeatFactorSet = true;
 				}
 			}
 
@@ -533,11 +553,17 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 					CTile* tile = tileBank.getTile(tileID);
 					const std::string& textName = tile->getRelativeFileName(CTile::diffuse);
 					submesh->DiffuseSide = _Landscape->getLandscape().findTileTexture(tileBank.getAbsPath() + textName, false);
+					if (!repeatFactorSet)
+					{
+						repeatFactor = textureDensity / (float)CMaterialTextureDef::tilePixelSize(tileBank, tileID);
+						repeatFactorSet = true;
+					}
 				}
 			}
+			submesh->m_repeatFactor = repeatFactor;
 
-			// Stage the variation index for the FP debug view: write the
-			// Empty channel .y of every vertex (x = alpha untouched —
+			// Stage the variation index and repeat factor: write the Empty
+			// channel .y/.z of every vertex (x = alpha untouched —
 			// read-modify-write per vertex, once per generated mesh).
 			NL3D::CVertexBufferReadWrite vba;
 			submesh->m_vb.lock(vba);
@@ -546,6 +572,7 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 			{
 				float* values = (float*)vba.getValueEx(NL3D::CVertexBuffer::Empty, i);
 				values[1] = submesh->m_variationIndex;
+				values[2] = submesh->m_repeatFactor;
 			}
 		}
 	}
@@ -904,6 +931,50 @@ NLMISC_COMMAND(dyn_texturevariations, "Set/inspect the mesh texture variation sp
 	return true;
 }
 
+// Diffuse texture density tuning (docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md
+// D1): world-space repeat of a bound tile = tilePixels / density metres, so
+// 128px and 256px tiles render at the same pixel density. Density comes from
+// each environment cfg's TextureDensity (default 256 px/m); this command
+// overrides it live for newly bound meshes (0 restores the cfg values).
+NLMISC_COMMAND(dyn_texturedensity, "Set/inspect the diffuse texture density in pixels per metre", "[<px/m>]")
+{
+	if (args.empty())
+	{
+		nlinfo("DYNTEXTURE: density override=%s",
+			CRegionMesh::s_textureDensityOverride > 0.f
+				? (std::to_string(CRegionMesh::s_textureDensityOverride) + " px/m (live)").c_str()
+				: "none (per-environment cfg)");
+		const CMaterialLibrary& lib = CMaterialLibrary::instance();
+		for (uint envId = 0; envId <= lib.getMaxEnvironmentId(); ++envId)
+		{
+			const CEnvironmentDefinition* envDef = lib.getEnvironmentDef(envId);
+			if (envDef == nullptr)
+				continue;
+			const float density = CRegionMesh::s_textureDensityOverride > 0.f
+				? CRegionMesh::s_textureDensityOverride
+				: envDef->getTextureDensity();
+			nlinfo("DYNTEXTURE: env %u '%s': cfg=%g px/m effective=%g px/m (128px repeat=%g m, 256px repeat=%g m)",
+				envId, envDef->getName(), envDef->getTextureDensity(), density,
+				128.f / density, 256.f / density);
+		}
+		return true;
+	}
+	float newDensity = 0.f;
+	fromString(args[0], newDensity);
+	if (newDensity < 0.f || newDensity > 4096.f)
+	{
+		nlinfo("DYNTEXTURE: invalid density %g (0 = clear override, max 4096 px/m)", newDensity);
+		return false;
+	}
+	CRegionMesh::s_textureDensityOverride = newDensity;
+	if (newDensity > 0.f)
+		nlinfo("DYNTEXTURE: density=%g px/m (live override; 128px repeat=%g m, 256px repeat=%g m; applies to newly bound meshes)",
+			newDensity, 128.f / newDensity, 256.f / newDensity);
+	else
+		nlinfo("DYNTEXTURE: density override cleared (per-environment cfg; applies to newly bound meshes)");
+	return true;
+}
+
 // Texture-variation-index debug view. Equivalent to fragment debug mode 9
 // (fragment selector lives in dyn_landscape.cpp g_shaderDebugMode, staged
 // through the NlDynLandscape UBO's w component) — dyn_shaderdebug's range
@@ -924,7 +995,7 @@ NLMISC_COMMAND(dyn_variationdebug, "Toggle the texture-variation-index debug vie
 // Ground truth for the variation-index debug view: per (material, biome)
 // family, every bound texture def with its base name, the full deduped pool
 // size (all resolutions), the 256px-subset size, the size of the ACTIVE pick
-// pool (pickPool: 256px-preferred, full pool as fallback) and the full pick
+// pool (pickPool: full merged pool, 128px + 256px) and the full pick
 // order with the actual tile filenames (the -128-/-256- token in each name
 // gives the resolution). Correlate a color region from mode 9 to a pool
 // position in this dump. NEL truncates a log line at ~1.1 KB — read the

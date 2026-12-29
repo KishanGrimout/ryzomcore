@@ -62,6 +62,7 @@ void CRegionSubMesh::reserve(uint verticesCount, uint indicesCount, Voxel::Biome
 
 	// Overwritten by bindRegionMeshTexture once textures are bound.
 	m_variationIndex = -1.f;
+	m_repeatFactor = 1.f;
 }
 
 void CRegionSubMesh::addTriangle(uint* sourceIndices, const TDecodedVertex** vertices)
@@ -129,9 +130,9 @@ void CRegionSubMesh::bindBuffers()
 	m_vb.addValueEx(NL3D::CVertexBuffer::Normal, NL3D::CVertexBuffer::Float3);
 	// Empty (alias Tangent) .x = per-vertex alpha, .y = variation index
 	// (debug staging for the FP variation-index view; defaults to -1 until
-	// bindRegionMeshTexture overwrites it — Float2, same widening the
-	// reverted mirror-variety feature used for its bits).
-	m_vb.addValueEx(NL3D::CVertexBuffer::Empty, NL3D::CVertexBuffer::Float2);
+	// bindRegionMeshTexture overwrites it), .z = per-submesh repeat factor
+	// (TextureDensity / tilePixels; defaults to 1.0 until bound). Float3.
+	m_vb.addValueEx(NL3D::CVertexBuffer::Empty, NL3D::CVertexBuffer::Float3);
 	m_vb.initEx();
 
 	m_vb.setNumVertices(m_vertices.size());
@@ -155,7 +156,7 @@ void CRegionSubMesh::bindBuffers()
 			else
 				alpha = (vertexMaterial.getBiome() >= m_materialBiome) ? 1.f : 0.f;
 
-			vba.setValueFloat2Ex(NL3D::CVertexBuffer::Empty, i, alpha, -1.f);
+			vba.setValueFloat3Ex(NL3D::CVertexBuffer::Empty, i, alpha, -1.f, 1.f);
 		}
 	}
 
@@ -195,6 +196,7 @@ uint CRegionMesh::s_variationGroups = 32;
 // shows EXACTLY one full texture occurrence, cell borders coincide with the
 // texture tile grid (no mid-occurrence cuts at patch boundaries).
 uint CRegionMesh::s_variationCellVoxels = 2;
+float CRegionMesh::s_textureDensityOverride = 0.f;
 
 namespace
 {

@@ -9,6 +9,7 @@ DP4   R1.w,   c[3],   R0;
 MOV   o[HPOS], R1;               # transformed pos
 DP4   o[FOGC].x, c[10], R0;      # fog value
 MUL   R0, R0, c[5].xxxx;         # texture scale
+MUL   R0, R0, v[7].zzzz;         # per-submesh repeat factor (tile density)
 MOV   o[TEX0], R0;               # scaled local pos
 MOV   R0, v[NRML];               # untransformed normal
 MOV   R0.w, v[7].x;              # alpha value in w

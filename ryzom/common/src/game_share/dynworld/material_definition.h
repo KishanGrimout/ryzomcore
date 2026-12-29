@@ -35,16 +35,22 @@ public:
 	std::vector<uint16> m_variations; // TileBank tile indices (all resolutions)
 	std::vector<uint16> m_variations256; // Subset of m_variations using 256x256 tiles
 
-	/// The pool the variation selection draws from: the 256px tiles when the
-	/// family has any (crisper at the shared 1 m repeat; 128px reuse suspended
-	/// 2026-11-22 by user decision), falling back to the full pool for
-	/// families/banks without 256px tiles. pickVariation, the carve-time fold
-	/// count and the debug-view index must all read THIS same pool
-	/// (same-pool invariant, see CRegionMesh::initMesh).
+	/// The pool the variation selection draws from: the full deduplicated
+	/// pool, 128px and 256px tiles mixed (docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md
+	/// D3). The per-tile world repeat correction (tilePixels / TextureDensity,
+	/// staged in the vertex repeat factor) makes both resolutions render at
+	/// the same pixel density, so no 256px preference is needed.
+	/// pickVariation, the carve-time fold count and the debug-view index must
+	/// all read THIS same pool (same-pool invariant, see CRegionMesh::initMesh).
 	const std::vector<uint16>& pickPool() const
 	{
-		return m_variations256.empty() ? m_variations : m_variations256;
+		return m_variations;
 	}
+
+	/// Pixel width/height of a bank tile's diffuse bitmap: 256 when the bank
+	/// XRef classifies it as _256x256 or its diffuse name carries the -256-
+	/// token (legacy bed banks leave the XRef untyped), else 128.
+	static uint tilePixelSize(const NL3D::CTileBank& tileBank, uint16 tileIndex);
 
 	/// Pick the tile to render for a texture-variation slot. Draws from
 	/// pickPool(). Distinct seeds below the candidate count map to distinct

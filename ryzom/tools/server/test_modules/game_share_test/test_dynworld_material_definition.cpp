@@ -66,13 +66,18 @@ TEST(DynworldMaterialDefinition, BindSplitsVariationsByResolution)
 	EXPECT_EQ(def.m_variations.size(), 3u);
 	EXPECT_EQ(def.m_variations256.size(), 2u);
 
-	// pickPool prefers the 256px tiles (128px reuse suspended 2026-11-22):
-	// distinct seeds below the 256-pool size map to distinct 256 tiles.
-	EXPECT_EQ(def.pickVariation(0), def.m_variations256[0]);
-	EXPECT_EQ(def.pickVariation(1), def.m_variations256[1]);
-	EXPECT_EQ(def.pickVariation(2), def.m_variations256[0]); // wraps per 256-pool size
+	// pickPool merges both resolutions again (docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md
+	// D3): every slot below the full pool size maps to a distinct image.
+	EXPECT_TRUE(def.pickPool() == def.m_variations);
+	EXPECT_EQ(def.pickVariation(0), def.m_variations[0]);
+	EXPECT_EQ(def.pickVariation(1), def.m_variations[1]);
+	EXPECT_EQ(def.pickVariation(2), def.m_variations[2]);
+	EXPECT_EQ(def.pickVariation(3), def.m_variations[0]); // wraps per full pool size
 	EXPECT_NE(def.pickVariation(0), def.pickVariation(1));
-	EXPECT_TRUE(def.pickPool() == def.m_variations256);
+	EXPECT_NE(def.pickVariation(1), def.pickVariation(2));
+	EXPECT_EQ(CMaterialTextureDef::tilePixelSize(bank, def.m_variations[0]), 128u);
+	EXPECT_EQ(CMaterialTextureDef::tilePixelSize(bank, def.m_variations[1]), 256u);
+	EXPECT_EQ(CMaterialTextureDef::tilePixelSize(bank, def.m_variations[2]), 256u);
 }
 
 TEST(DynworldMaterialDefinition, RebindDoesNotAccumulateVariations)
@@ -156,14 +161,16 @@ TEST(DynworldMaterialDefinition, BindDeduplicatesSharedDiffuseBitmaps)
 	const CMaterialTextureDef& def = set.m_textures[0];
 	ASSERT_EQ(def.m_variations.size(), 4u); // 2x 128 + 2x 256 distinct images
 	EXPECT_EQ(def.m_variations256.size(), 2u);
-	// pickPool is the 256 subset (preferred); every slot below its size
-	// reaches a distinct image: the duplicated 128 bitmap collapsed to its
-	// first bank entry, and no slot returns a second re-declaration of
-	// image 0.
-	EXPECT_TRUE(def.pickPool() == def.m_variations256);
-	EXPECT_EQ(def.pickVariation(0), def.m_variations256[0]);
-	EXPECT_EQ(def.pickVariation(1), def.m_variations256[1]);
+	// pickPool is the merged full pool; every slot below its size reaches a
+	// distinct image: the duplicated 128 bitmap collapsed to its first bank
+	// entry, and no slot returns a second re-declaration of image 0.
+	EXPECT_TRUE(def.pickPool() == def.m_variations);
+	EXPECT_EQ(def.pickVariation(0), def.m_variations[0]);
+	EXPECT_EQ(def.pickVariation(1), def.m_variations[1]);
+	EXPECT_EQ(def.pickVariation(2), def.m_variations[2]);
+	EXPECT_EQ(def.pickVariation(3), def.m_variations[3]);
 	EXPECT_NE(def.pickVariation(1), def.pickVariation(0));
+	EXPECT_EQ(def.m_variations256.size(), 2u);
 }
 
 // The legacy bed banks carry 256 tiles the XRef type doesn't classify as
@@ -194,6 +201,7 @@ TEST(DynworldMaterialDefinition, BindClassifies256ByNameTokenWithoutXRef)
 	const CMaterialTextureDef& def = set.m_textures[0];
 	ASSERT_EQ(def.m_variations.size(), 1u);
 	ASSERT_EQ(def.m_variations256.size(), 1u); // classified by name token
-	EXPECT_TRUE(def.pickPool() == def.m_variations256);
-	EXPECT_EQ(def.pickVariation(0), def.m_variations256[0]);
+	EXPECT_TRUE(def.pickPool() == def.m_variations);
+	EXPECT_EQ(def.pickVariation(0), def.m_variations[0]);
+	EXPECT_EQ(CMaterialTextureDef::tilePixelSize(bank, def.m_variations[0]), 256u);
 }
