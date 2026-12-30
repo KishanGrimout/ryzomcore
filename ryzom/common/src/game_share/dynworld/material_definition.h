@@ -35,14 +35,13 @@ public:
 	std::vector<uint16> m_variations; // TileBank tile indices (all resolutions)
 	std::vector<uint16> m_variations256; // Subset of m_variations using 256x256 tiles
 
-	/// Bank-owned transition metadata resolved by CMaterialTextureSet::bindSet.
+	/// Client-owned transition metadata resolved by CDynLandscape after bank binding.
 	/// m_alphaSetName is "A", "B", "C", or "D"; it is empty when no bank
 	/// transition alpha could be identified.
 	sint m_tileSetIndex;
 	std::string m_tileSetName;
 	std::string m_alphaSetName;
 	uint32 m_alphaMaskId;
-	std::string transitionMaskRelativeName(const std::string& ecoName, const std::string& seasonPostfix) const;
 	std::vector<uint32> m_displacementMapIndices;
 	std::vector<std::string> m_displacementMapNames;
 

@@ -39,14 +39,15 @@
 #include "nel/misc/file.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cfloat>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
 
 #include "game_share/dynworld/material_library.h"
 #include "game_share/dynworld/dyn_water_defs.h"
 #include "game_share/dynworld/vegetation_placement.h"
-
-#include <algorithm>
-#include <cmath>
 
 using namespace std;
 using namespace NLMISC;
@@ -186,10 +187,11 @@ namespace
 		"layout(location = 9) smooth in vec4 texCoord1;\n"
 		"layout(location = 10) smooth in vec4 texCoord2;\n"
 		"out vec4 fragColor;\n"
-		// Sampler uniforms named after CProgramIndex::Sampler0/1 so
-		// setupInitialUniforms binds material texture units 0/1 to them.
+		// Sampler uniforms named after CProgramIndex::Sampler0/1/2 so
+		// setupInitialUniforms binds material texture units 0/1/2 to them.
 		"uniform sampler2D sampler0;\n"
 		"uniform sampler2D sampler1;\n"
+		"uniform sampler2D sampler2;\n"
 		"\n";
 
 	const char *GLSLFPPrefix300es =
@@ -202,10 +204,11 @@ namespace
 		"smooth in vec4 texCoord1;\n"
 		"smooth in vec4 texCoord2;\n"
 		"out vec4 fragColor;\n"
-		// Sampler uniforms named after CProgramIndex::Sampler0/1 so
-		// setupInitialUniforms binds material texture units 0/1 to them.
+		// Sampler uniforms named after CProgramIndex::Sampler0/1/2 so
+		// setupInitialUniforms binds material texture units 0/1/2 to them.
 		"uniform sampler2D sampler0;\n"
 		"uniform sampler2D sampler1;\n"
+		"uniform sampler2D sampler2;\n"
 		"\n";
 }
 
@@ -531,26 +534,153 @@ void CDynLandscape::clearVegetSideBanks()
 	m_vegetSideBanks.clear();
 }
 
-std::string CDynLandscape::resolveTransitionMaskPath(const CMaterialTextureDef& textDef,
-	const NL3D::CTileBank& tileBank, uint16 tileId) const
+namespace
 {
-	if (textDef.m_alphaSetName.empty())
-		return std::string();
-	const NL3D::CTile* tile = tileBank.getTile(tileId);
-	if (tile == nullptr)
-		return std::string();
-	const std::string& diffuseName = tile->getRelativeFileName(NL3D::CTile::diffuse);
-	const size_t slash = diffuseName.find('/');
-	if (slash == std::string::npos)
-		return std::string();
-	const std::string ecoName = diffuseName.substr(0, slash);
+	std::string transitionAlphaSetName(const std::string& alphaName)
+	{
+		std::string fileName = alphaName;
+		const size_t separator = fileName.find_last_of("/\\");
+		if (separator != std::string::npos)
+			fileName.erase(0, separator + 1);
+		for (char& c : fileName)
+			c = (char)tolower((unsigned char)c);
 
-	std::string relative = textDef.transitionMaskRelativeName(ecoName, m_transitionSeasonPostfix);
-	std::string resolved = NLMISC::CPath::lookup(relative, false, false);
+		const std::string prefix = "alpha_noise";
+		const size_t marker = fileName.find(prefix);
+		if (marker == std::string::npos)
+			return std::string();
+
+		const size_t setPos = marker + prefix.size();
+		if (setPos >= fileName.size())
+			return std::string();
+		if (fileName[setPos] >= 'b' && fileName[setPos] <= 'd')
+			return std::string(1, (char)toupper((unsigned char)fileName[setPos]));
+		if (fileName[setPos] == 'a')
+			return "A";
+		if (fileName[setPos] == '_')
+		{
+			if (setPos + 1 < fileName.size() && fileName[setPos + 1] >= 'a' && fileName[setPos + 1] <= 'd'
+				&& setPos + 2 < fileName.size() && fileName[setPos + 2] == '_')
+				return std::string(1, (char)toupper((unsigned char)fileName[setPos + 1]));
+			return "A";
+		}
+		return std::string();
+	}
+
+	std::string transitionMaskFileName(const CMaterialTextureDef& textDef,
+		const std::string& seasonPostfix)
+	{
+		if (textDef.m_alphaSetName.empty())
+			return std::string();
+
+		std::string season = seasonPostfix;
+		for (char& c : season)
+			c = (char)tolower((unsigned char)c);
+		if (!season.empty() && season[0] == '_')
+			season.erase(0, 1);
+
+		char id[3];
+		snprintf(id, sizeof(id), "%02u", (uint)textDef.m_alphaMaskId);
+		const char setLetter = (char)tolower((unsigned char)textDef.m_alphaSetName[0]);
+		if (setLetter < 'a' || setLetter > 'd')
+			return std::string();
+
+		std::string fileName = "alpha_noise";
+		if (setLetter != 'a')
+			fileName += setLetter;
+		fileName += "_";
+		fileName += id;
+		if (!season.empty())
+			fileName += "_" + season;
+		return fileName + ".dds";
+	}
+}
+
+void CDynLandscape::bindTransitionMetadata(NL3D::CTileBank& tileBank)
+{
+	CMaterialLibrary& library = CMaterialLibrary::instance();
+	for (uint materialId = 0; materialId <= library.getMaxMaterialId(); ++materialId)
+	{
+		CMaterialDefinition* material = library.getMaterialDef(materialId);
+		if (material == nullptr)
+			continue;
+		for (uint biomeId = 0; biomeId <= library.getMaxEnvironmentId(); ++biomeId)
+		{
+			CMaterialTextureSet* textureSet = material->getTextureSet(biomeId);
+			if (textureSet == nullptr)
+				continue;
+
+			auto bindDefinitions = [&tileBank](std::vector<CMaterialTextureDef>& definitions)
+			{
+				for (CMaterialTextureDef& definition : definitions)
+				{
+					definition.m_tileSetIndex = -1;
+					definition.m_tileSetName.clear();
+					definition.m_alphaSetName.clear();
+					definition.m_displacementMapIndices.clear();
+					definition.m_displacementMapNames.clear();
+					if (definition.m_variations.empty())
+						continue;
+
+					int tileSetIndex = -1;
+					int tileNumber = -1;
+					CTileBank::TTileType tileType = CTileBank::undefined;
+					tileBank.getTileXRef(definition.m_variations[0], tileSetIndex, tileNumber, tileType);
+					if (tileSetIndex < 0 || tileSetIndex >= tileBank.getTileSetCount())
+						continue;
+
+					definition.m_tileSetIndex = tileSetIndex;
+					const CTileSet* tileSet = tileBank.getTileSet(tileSetIndex);
+					definition.m_tileSetName = tileSet->getName();
+					for (sint transition = 0; transition < CTileSet::count; ++transition)
+					{
+						const CTileSetTransition* transitionTile = tileSet->getTransition(transition);
+						if (transitionTile == nullptr)
+							continue;
+						const sint32 alphaTileIndex = transitionTile->getTile();
+						if (alphaTileIndex < 0 || alphaTileIndex >= tileBank.getTileCount())
+							continue;
+						const CTile* alphaTile = tileBank.getTile(alphaTileIndex);
+						definition.m_alphaSetName = transitionAlphaSetName(
+							alphaTile->getRelativeFileName(CTile::alpha));
+						if (!definition.m_alphaSetName.empty())
+							break;
+					}
+
+					for (uint displacement = CTileSet::FirstDisplace; displacement <= CTileSet::LastDisplace; ++displacement)
+					{
+						const uint32 mapIndex = tileSet->getDisplacementTile((CTileSet::TDisplacement)displacement);
+						if (mapIndex >= tileBank.getDisplacementMapCount())
+							continue;
+						const char* mapName = tileBank.getDisplacementMap(mapIndex);
+						if (mapName == nullptr || mapName[0] == '\0'
+							|| std::find(definition.m_displacementMapIndices.begin(), definition.m_displacementMapIndices.end(), mapIndex)
+								!= definition.m_displacementMapIndices.end())
+							continue;
+						definition.m_displacementMapIndices.push_back(mapIndex);
+						definition.m_displacementMapNames.push_back(mapName);
+					}
+				}
+			};
+
+			bindDefinitions(textureSet->m_textures);
+			bindDefinitions(textureSet->m_texturesSides);
+			bindDefinitions(textureSet->m_texturesTop);
+		}
+	}
+}
+
+std::string CDynLandscape::resolveTransitionMaskPath(const CMaterialTextureDef& textDef) const
+{
+	std::string fileName = transitionMaskFileName(textDef, m_transitionSeasonPostfix);
+	if (fileName.empty())
+		return std::string();
+
+	std::string resolved = NLMISC::CPath::lookup(fileName, false, false);
 	if (resolved.empty() && !m_transitionSeasonPostfix.empty())
 	{
-		relative = textDef.transitionMaskRelativeName(ecoName, std::string());
-		resolved = NLMISC::CPath::lookup(relative, false, false);
+		fileName = transitionMaskFileName(textDef, std::string());
+		resolved = NLMISC::CPath::lookup(fileName, false, false);
 	}
 	return resolved.empty() ? std::string() : resolved;
 }

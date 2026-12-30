@@ -21,7 +21,7 @@
   successful entry) `3D: dynlandscape vertex program available` +
   `pixel program available` (`dyn_landscape.cpp:427/457`).
 
-## 2. Client data search path (two `PreDataPath` entries, commented `[DYN_WORLD]`)
+## 2. Client data search path (dynworld runtime assets)
 
 1. `code/ryzom/client/data/shaders` — required before any dyn landscape init:
    `CDynLandscape` init does `CIFile(CPath::lookup("dyn_landscape.vp1"), true)`
@@ -34,10 +34,14 @@
    log entirely) and the library stays **empty**, which leads to the assert flood below.
    The dir is registered recursively so `environments/*.cfg` (5 biomes) and
    `materials/*.cfg` (9 materials) resolve. This dir is also what the **server** needs in
-   its `Paths` (discoverable with zero extra config there, Phase 5 verified).
+       its `Paths` (discoverable with zero extra config there, Phase 5 verified).
 
-Both entries exist as commented `[DYN_WORLD]` blocks in the client cfg sandbox; enable
-together with the dyn session routing, never partially.
+   The shaders and dynworld data entries exist as commented `[DYN_WORLD]` blocks in the
+   client cfg sandbox; enable them together with dyn session routing, never partially.
+
+   Stock tile textures and transition masks are expected in the client's existing BNP
+   packages. `CPath::lookup` indexes BNP entries by basename, so transition masks should be
+   resolved by their bank-derived basename without adding loose install directories.
 
 3. Prime-roots flora data (biome 4): `pipeline/install/primes_racines_shapes`
    (the 26 `PR_S*.shape` models) and `pipeline/install/primes_racines_maps`
@@ -53,6 +57,7 @@ together with the dyn session routing, never partially.
 | crash/EPathNotFound at world entry | `data/shaders` missing from `PreDataPath` | strict `CIFile` construction throws on missing `dyn_landscape.vp1` |
 | repeated `nlassert` flood → client Not Responding | `data_leveldesign/dynworld` missing → empty `CMaterialLibrary` → `getMaxEnvironmentId()==0` → `CBiomeManager::getBiome` computes `biome=0` → `nlassert(CMaterialLibrary::instance().isValidEnvironment(biome))` **every frame** (`biome_manager.cpp:98`) | unusable in-world state, log flood; looks like a hang |
 | `Error when loading MaterialLibrary infos` (single line, easy to miss) | throw inside `initialize()` caught by `catch(...)`; the warning may be filtered out by the log system | missing or malformed env/material cfg set |
+| black dyn terrain after a GLSL fragment-program edit | A used `samplerN` is missing from either per-profile fragment prefix (`GLSLFPPrefixSSO` / `GLSLFPPrefix300es`); NeL binds declared `sampler0..N` uniforms to matching material texture units | check shader compile diagnostics; declare every referenced sampler in both prefixes (the transition pass uses `sampler2`) |
 | per-frame `EUnknownVar` entries during material-library init | optional-var `try`/`catch` lookups (`MicroLife`, `VegetBank`, `TexturesTop`/`TexturesSides` in some material cfgs) | benign — same code+data as legacy. **Exception:** `BigFlora`/`SmallFlora` are mandatory; a missing/typo'd one aborts the rest of the environment parse (empty flora lists *and* lost `VegetBank`/`VegetAtlas`) — fixed in `prime_roots.cfg`, see `docs/DynFlora.md` §1 |
 | `Failed to open file './cache/map/....sector'` at first dyn entry | empty local `.sector` cache | benign |
 

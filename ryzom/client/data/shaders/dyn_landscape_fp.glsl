@@ -15,8 +15,8 @@
 //                     triplanar source coordinates),
 //                     texCoord1 (triplanar blend weights),
 //                     texCoord2 ((object normal, w = per-vertex alpha)).
-// Samplers          : sampler0 / sampler1 (CProgramIndex::Sampler0/1 names)
-//                     so the driver auto-binds material stage textures 0/1.
+// Samplers          : sampler0 / sampler1 / sampler2 (CProgramIndex::Sampler0/1/2
+//                     names) so the driver auto-binds material stage textures 0/1/2.
 // Consumed builtins : fogColor, fogParams, cameraWorldPos, specularTexMtx
 //                     (NlCamera); nlLights[0] is the sun. User UBO members landscapeParams
 //                     (vec4: x = tighten [unused here], y = scale [unused

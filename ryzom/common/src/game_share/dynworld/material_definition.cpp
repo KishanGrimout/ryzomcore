@@ -18,9 +18,6 @@
 #include "nel/3d/tile_bank.h"
 
 #include <algorithm>
-#include <cctype>
-#include <cstring>
-#include <cstdio>
 #include <set>
 
 using namespace NLMISC;
@@ -203,53 +200,6 @@ uint CMaterialTextureDef::tilePixelSize(const CTileBank& tileBank, uint16 tileIn
 	return 128u;
 }
 
-std::string CMaterialTextureDef::transitionMaskRelativeName(const std::string& ecoName, const std::string& seasonPostfix) const
-{
-	if (ecoName.empty() || m_alphaSetName.empty())
-		return std::string();
-
-	std::string eco = ecoName;
-	for (const char* suffix : {"_sp", "_su", "_au", "_wi"})
-	{
-		const size_t length = eco.size();
-		const size_t suffixLength = strlen(suffix);
-		if (length >= suffixLength && eco.compare(length - suffixLength, suffixLength, suffix) == 0)
-		{
-			eco.resize(length - suffixLength);
-			break;
-		}
-	}
-
-	std::string season;
-	if (!seasonPostfix.empty())
-	{
-		season = seasonPostfix;
-		for (char& c : season)
-			c = (char)std::tolower((unsigned char)c);
-		if (!season.empty() && season[0] == '_')
-			season.erase(0, 1);
-	}
-
-	char id[3];
-	snprintf(id, sizeof(id), "%02u", (uint)m_alphaMaskId);
-	const char setLetter = (char)std::tolower((unsigned char)m_alphaSetName[0]);
-	std::string folder = "transitions/alphanoise" + std::string(1, setLetter);
-	std::string file;
-	if (setLetter == 'a')
-		file = std::string("alpha_noise_") + id;
-	else
-		file = std::string("alpha_noise") + setLetter + std::string("_") + id;
-
-	std::string seasonalEco = eco;
-	if (!season.empty())
-		seasonalEco += "_" + season;
-	std::string path = seasonalEco + "/" + folder + "/" + file;
-	if (!season.empty())
-		path += "_" + season;
-	path += ".png";
-	return path;
-}
-
 uint CMaterialTextureDef::variationCount() const
 {
 	const std::vector<uint16>& pool = pickPool();
@@ -386,63 +336,6 @@ void CMaterialTextureSet::bindSet(std::vector<CMaterialTextureDef>& matSet, cons
 				if (CMaterialTextureDef::tilePixelSize(tileBank, (uint16)ts) == 256u)
 					matDef.m_variations256.push_back(ts);
 			}
-		}
-
-		if (matDef.m_variations.empty())
-			continue;
-
-		int tileSetIndex = -1;
-		int number = -1;
-		CTileBank::TTileType type = CTileBank::undefined;
-		tileBank.getTileXRef(matDef.m_variations[0], tileSetIndex, number, type);
-		if (tileSetIndex < 0 || tileSetIndex >= tileBank.getTileSetCount())
-			continue;
-
-		matDef.m_tileSetIndex = (sint)tileSetIndex;
-		const CTileSet* tileSet = tileBank.getTileSet(tileSetIndex);
-		matDef.m_tileSetName = tileSet->getName();
-
-		for (sint transition = 0; transition < CTileSet::count; ++transition)
-		{
-			const CTileSetTransition* transitionTile = tileSet->getTransition(transition);
-			if (transitionTile == nullptr)
-				continue;
-			const sint32 transitionIndex = transitionTile->getTile();
-			if (transitionIndex < 0 || transitionIndex >= tileBank.getTileCount())
-				continue;
-			const CTile* alphaTile = tileBank.getTile(transitionIndex);
-			if (alphaTile == nullptr)
-				continue;
-			const std::string& alphaName = alphaTile->getRelativeFileName(CTile::alpha);
-			std::string folded;
-			folded.reserve(alphaName.size());
-			for (char c : alphaName)
-				folded.push_back((char)std::tolower((unsigned char)c));
-			if (folded.find("alphanoisea") != std::string::npos || folded.find("alphanoise_a") != std::string::npos)
-				matDef.m_alphaSetName = "A";
-			else if (folded.find("alphanoiseb") != std::string::npos || folded.find("alphanoise_b") != std::string::npos)
-				matDef.m_alphaSetName = "B";
-			else if (folded.find("alphanoise_c") != std::string::npos || folded.find("alphanoisec") != std::string::npos)
-				matDef.m_alphaSetName = "C";
-			else if (folded.find("alphanoise_d") != std::string::npos || folded.find("alphanoised") != std::string::npos)
-				matDef.m_alphaSetName = "D";
-			if (!matDef.m_alphaSetName.empty())
-				break;
-		}
-
-		for (uint displacement = CTileSet::FirstDisplace; displacement <= CTileSet::LastDisplace; ++displacement)
-		{
-			const uint32 mapIndex = tileSet->getDisplacementTile((CTileSet::TDisplacement)displacement);
-			if (mapIndex >= tileBank.getDisplacementMapCount())
-				continue;
-			const char* mapName = const_cast<CTileBank&>(tileBank).getDisplacementMap(mapIndex);
-			if (mapName == nullptr || mapName[0] == '\0')
-				continue;
-			if (std::find(matDef.m_displacementMapIndices.begin(), matDef.m_displacementMapIndices.end(), mapIndex)
-				!= matDef.m_displacementMapIndices.end())
-				continue;
-			matDef.m_displacementMapIndices.push_back(mapIndex);
-			matDef.m_displacementMapNames.push_back(mapName);
 		}
 	}
 }

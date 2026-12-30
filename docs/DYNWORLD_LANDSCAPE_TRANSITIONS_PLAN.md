@@ -9,15 +9,17 @@
 > but shares the per-submesh repeat scale with the diffuse (see diffuse plan Q3).
 >
 > **Implementation status (2026-12-30): P0 implemented on
-> `feature/dyn-landscape-transitions`: bank binding records tile-set, alpha-set,
-> and deduplicated displacement-map metadata; `dyn_transitionpools` dumps it.
+> `feature/dyn-landscape-transitions`: client dynworld binding records tile-set,
+> alpha-set, and deduplicated displacement-map metadata; `dyn_transitionpools` dumps it.
 > P0 is green in `ryzom_dynworld_material_definition_test`. P1 adds the mid-coverage
 > ID-13 mask selection, seasonal/base fallback resolution, submesh mask binding,
 > and mask paths in `dyn_transitionpools`. P1 is green in unit tests and client build.
 > P2 adds third-sampler triplanar mask modulation with a 0/1 per-submesh enable flag
 > and unchanged linear fallback. P3 is included through season-postfixed mask lookup
-> plus base-folder fallback. P2/P3 are green in unit tests and the Release client build.
-> P4 (displacement maps) is optional and not started.
+> plus base-folder fallback. A missing `sampler2` declaration in both GLSL fragment
+> prefixes caused shader compilation failure and black terrain; the declarations are
+> now present. Client-side runtime visual validation remains pending. P4 (displacement
+> maps) is optional and not started.
 >
 > Depends on: `docs/DynLandscapeTextureVariations.md` (current variation
 > system), `docs/DYNWORLD_TEXTURE_VARIATIONS_PLAN.md` (closed, decision history),
@@ -103,8 +105,10 @@ graphics/landscape/_texture_tiles/
 Note: the season folders (`_au` etc.) carry their own `transitions/` and `displace/`
 folders and copies of the family tiles, but **only the base folders have `.bank`
 files** — seasons are applied by filename postfix at load time
-(`CDynContinent::select` → `postfixTileFilename`), so transition/displace lookups
-must be season-aware the same way diffuse lookups are.
+(`CDynContinent::select` → `postfixTileFilename`). The installed client packages the
+season-postfixed masks in its tile BNPs; resolve the filename basename with
+`CPath::lookup` so the existing BNP index selects the stock asset without a new loose
+search path.
 
 ### 2.3 How the dynworld material cfgs map onto the bank
 
@@ -175,8 +179,10 @@ Produced with `docs/scripts/analyze_alpha_masks.py` (PIL) over the
 
 ### D1 — Alpha-set source: the bank is the single source of truth
 The bank already declares the alpha set per tileset (the authored answer to issue
-#16). **Read it from the bank at bind time** (extend `bindSet` to also record, per
-`CMaterialTextureDef`, the owning tileset's alpha set + transition tile indices).
+#16). **Read it from the bank in the client dynworld binding path**, immediately
+following `CMaterialLibrary::bindMaterials` (per `CMaterialTextureDef`, record the
+owning tileset's alpha set + transition tile indices). Do not add NeL 3D linkage to
+`ryzom_gameshare` for this client-only metadata.
 **No cfg override**: the bank is the single source of truth for this mapping — a
 second config layer would only duplicate it and drift out of sync. If an authored
 assignment ever looks wrong, the fix belongs in the bank data (rebuilt with
@@ -240,9 +246,10 @@ postfix, falling back to the base folder (same pattern as
 ## 5. Phases & acceptance criteria
 
 ### P0 — Bank introspection API (no rendering change)
-Extend `CMaterialTextureDef`/`CMaterialTextureSet::bindSet` to record per base name:
-owning tileset id and its **alpha set name** (A/B/C/D), plus the tileset's
-displacement map indices for P4. Add a debug dump command (e.g.
+Extend `CMaterialTextureDef` with per-family metadata and populate it in the client
+dynworld binding path after `CMaterialLibrary::bindMaterials`: owning tileset id and
+its **alpha set name** (A/B/C/D), plus the tileset's displacement map indices for P4.
+Add a debug dump command (e.g.
 `dyn_transitionpools`) listing per (material, biome) family: base name → tileset →
 alpha set → displace count. **Acceptance**: `dyn_transitionpools` output matches
 the bank analysis in § 2.1 for all four biomes; unit tests in

@@ -147,6 +147,16 @@ const CEnvironmentDefinition* CMaterialLibrary::getEnvironmentDef(const char* en
 	return NULL;
 }
 
+CMaterialDefinition* CMaterialLibrary::getMaterialDef(uint matId)
+{
+	for (uint i = 0; i < m_materials.size(); ++i)
+	{
+		if (m_materials[i].getId() == matId)
+			return &m_materials[i];
+	}
+	return NULL;
+}
+
 const CMaterialDefinition* CMaterialLibrary::getMaterialDef(uint matId) const
 {
 	for (uint i = 0; i < m_materials.size(); ++i)

@@ -250,8 +250,8 @@ public:
 	void setVegetSeasonPostfix(const char* postfix) { m_vegetSeasonPostfix = postfix; }
 	void setTransitionSeasonPostfix(const char* postfix) { m_transitionSeasonPostfix = postfix ? postfix : ""; }
 	const std::string& getTransitionSeasonPostfix() const { return m_transitionSeasonPostfix; }
-	std::string resolveTransitionMaskPath(const CMaterialTextureDef& textDef,
-		const NL3D::CTileBank& tileBank, uint16 tileId) const;
+	void bindTransitionMetadata(NL3D::CTileBank& tileBank);
+	std::string resolveTransitionMaskPath(const CMaterialTextureDef& textDef) const;
 
 	/// Resolve the tile vegetable desc for a (biome, material, surface
 	/// category) group: the biome's ecosystem bank (environment cfg VegetBank

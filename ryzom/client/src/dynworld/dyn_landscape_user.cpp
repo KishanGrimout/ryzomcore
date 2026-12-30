@@ -318,6 +318,8 @@ void	CDynLandscapeUser::flushTiles (NLMISC::IProgressCallback &progress)
 	}
 
 	CMaterialLibrary::getInstance().bindMaterials(_Landscape->getLandscape().TileBank);
+	static_cast<CDynLandscape&>(_Landscape->getLandscape()).bindTransitionMetadata(
+		_Landscape->getLandscape().TileBank);
 
 	// Per-biome vegetable banks: every biome (jungle included) resolves its
 	// vegetable descs from the tile bank declared by its environment cfg
@@ -593,9 +595,8 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 			}
 			submesh->m_repeatFactor = repeatFactor;
 
-			// P1: resolve one bank-authored alpha mask per submesh family. The
-			// mask is kept as a texture resource now; P2 samples it in the
-			// production fragment pass. Missing/unknown masks leave it NULL.
+			// Resolve the bank-authored alpha mask by basename. Missing masks
+			// leave the submesh on the legacy linear blend.
 			submesh->AlphaMask = nullptr;
 			submesh->m_alphaMaskEnabled = 0.f;
 			submesh->m_alphaMaskPath.clear();
@@ -613,7 +614,7 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 			}
 			if (maskDef != nullptr && maskTileId != 0xFFFFu)
 			{
-				const std::string maskPath = dynLandscape.resolveTransitionMaskPath(*maskDef, tileBank, maskTileId);
+				const std::string maskPath = dynLandscape.resolveTransitionMaskPath(*maskDef);
 				if (!maskPath.empty())
 				{
 					submesh->m_alphaMaskPath = maskPath;
@@ -1129,7 +1130,6 @@ NLMISC_COMMAND(dyn_transitionpools, "Dump the bank-resolved transition metadata 
 		nlinfo("DYNSHADER: no dyn landscape (not in a dyn world session)");
 		return true;
 	}
-	const NL3D::CTileBank& tileBank = dynLandscape->getLandscape()->getLandscape().TileBank;
 	CDynLandscape& dynLand = static_cast<CDynLandscape&>(dynLandscape->getLandscape()->getLandscape());
 	const CMaterialLibrary& lib = CMaterialLibrary::instance();
 	for (uint matId = 0; matId <= lib.getMaxMaterialId(); ++matId)
@@ -1158,10 +1158,7 @@ NLMISC_COMMAND(dyn_transitionpools, "Dump the bank-resolved transition metadata 
 							displacements += ", ";
 						displacements += def.m_displacementMapNames[d];
 					}
-					uint16 maskTileId = def.pickVariation(0);
-					std::string maskPath;
-					if (maskTileId != 0xFFFFu)
-						maskPath = dynLand.resolveTransitionMaskPath(def, tileBank, maskTileId);
+					const std::string maskPath = dynLand.resolveTransitionMaskPath(def);
 					nlinfo("DYNTRANSITION: mat=%s(%u) biome=%u %s[%u] base='%s' tileset=%d/'%s' alpha=%s maskId=%u mask='%s' displace=%u [%s]",
 						matDef->getName(), matId, biomeId, passName, t, def.m_baseName.c_str(),
 						def.m_tileSetIndex, def.m_tileSetName.c_str(),

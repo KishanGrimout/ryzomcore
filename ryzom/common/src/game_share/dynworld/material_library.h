@@ -43,6 +43,7 @@ public:
 	const CEnvironmentDefinition* getEnvironmentDef(uint envId) const;
 	const CEnvironmentDefinition* getEnvironmentDef(const char* envName) const;
 
+	CMaterialDefinition* getMaterialDef(uint matId);
 	const CMaterialDefinition* getMaterialDef(uint matId) const;
 	const CMaterialDefinition* getMaterialDef(const char* matName) const;
 
