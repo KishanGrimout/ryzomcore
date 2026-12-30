@@ -64,6 +64,8 @@ public:
 
 	NLMISC::CSmartPtr<NL3D::ITexture> DiffuseTop;
 	NLMISC::CSmartPtr<NL3D::ITexture> DiffuseSide;
+	NLMISC::CSmartPtr<NL3D::ITexture> AlphaMask;
+	std::string m_alphaMaskPath;
 };
 
 class CRegionMesh : public IRegionMesh

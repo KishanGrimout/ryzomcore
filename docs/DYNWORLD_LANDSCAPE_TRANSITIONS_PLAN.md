@@ -11,7 +11,10 @@
 > **Implementation status (2026-12-30): P0 implemented on
 > `feature/dyn-landscape-transitions`: bank binding records tile-set, alpha-set,
 > and deduplicated displacement-map metadata; `dyn_transitionpools` dumps it.
-> P0 is green in `ryzom_dynworld_material_definition_test`. P1–P4 are not started.
+> P0 is green in `ryzom_dynworld_material_definition_test`. P1 adds the mid-coverage
+> ID-13 mask selection, seasonal/base fallback resolution, submesh mask binding,
+> and mask paths in `dyn_transitionpools`. P1 is green in unit tests and client build.
+> P2–P4 are not started.
 >
 > Depends on: `docs/DynLandscapeTextureVariations.md` (current variation
 > system), `docs/DYNWORLD_TEXTURE_VARIATIONS_PLAN.md` (closed, decision history),

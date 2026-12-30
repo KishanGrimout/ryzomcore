@@ -30,7 +30,7 @@ class CMaterialTextureDef
 {
 public:
 	CMaterialTextureDef(const std::string& baseName)
-		: m_baseName(baseName), m_tileSetIndex(-1) {}
+		: m_baseName(baseName), m_tileSetIndex(-1), m_alphaMaskId(13) {}
 	std::string m_baseName;
 	std::vector<uint16> m_variations; // TileBank tile indices (all resolutions)
 	std::vector<uint16> m_variations256; // Subset of m_variations using 256x256 tiles
@@ -41,6 +41,8 @@ public:
 	sint m_tileSetIndex;
 	std::string m_tileSetName;
 	std::string m_alphaSetName;
+	uint32 m_alphaMaskId;
+	std::string transitionMaskRelativeName(const std::string& ecoName, const std::string& seasonPostfix) const;
 	std::vector<uint32> m_displacementMapIndices;
 	std::vector<std::string> m_displacementMapNames;
 

@@ -531,6 +531,30 @@ void CDynLandscape::clearVegetSideBanks()
 	m_vegetSideBanks.clear();
 }
 
+std::string CDynLandscape::resolveTransitionMaskPath(const CMaterialTextureDef& textDef,
+	const NL3D::CTileBank& tileBank, uint16 tileId) const
+{
+	if (textDef.m_alphaSetName.empty())
+		return std::string();
+	const NL3D::CTile* tile = tileBank.getTile(tileId);
+	if (tile == nullptr)
+		return std::string();
+	const std::string& diffuseName = tile->getRelativeFileName(NL3D::CTile::diffuse);
+	const size_t slash = diffuseName.find('/');
+	if (slash == std::string::npos)
+		return std::string();
+	const std::string ecoName = diffuseName.substr(0, slash);
+
+	std::string relative = textDef.transitionMaskRelativeName(ecoName, m_transitionSeasonPostfix);
+	std::string resolved = NLMISC::CPath::lookup(relative, false, false);
+	if (resolved.empty() && !m_transitionSeasonPostfix.empty())
+	{
+		relative = textDef.transitionMaskRelativeName(ecoName, std::string());
+		resolved = NLMISC::CPath::lookup(relative, false, false);
+	}
+	return resolved.empty() ? std::string() : resolved;
+}
+
 void CDynLandscape::applyVegetSeasonPostfix(NL3D::CTileBank* sideBank)
 {
 	if (sideBank == nullptr || m_vegetSeasonPostfix.empty())

@@ -593,6 +593,33 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 			}
 			submesh->m_repeatFactor = repeatFactor;
 
+			// P1: resolve one bank-authored alpha mask per submesh family. The
+			// mask is kept as a texture resource now; P2 will sample it in the
+			// production fragment pass. Missing/unknown masks leave it NULL.
+			submesh->AlphaMask = nullptr;
+			submesh->m_alphaMaskPath.clear();
+			const CMaterialTextureDef* maskDef = nullptr;
+			uint16 maskTileId = 0xFFFFu;
+			if (!textSet->m_textures.empty())
+			{
+				maskDef = &textSet->m_textures[0];
+				maskTileId = maskDef->pickVariation(variationSlot);
+			}
+			if ((maskDef == nullptr || maskTileId == 0xFFFFu) && !textSet->m_texturesSides.empty())
+			{
+				maskDef = &textSet->m_texturesSides[0];
+				maskTileId = maskDef->pickVariation(variationSlot);
+			}
+			if (maskDef != nullptr && maskTileId != 0xFFFFu)
+			{
+				const std::string maskPath = dynLandscape.resolveTransitionMaskPath(*maskDef, tileBank, maskTileId);
+				if (!maskPath.empty())
+				{
+					submesh->m_alphaMaskPath = maskPath;
+					submesh->AlphaMask = _Landscape->getLandscape().findTileTexture(maskPath, true);
+				}
+			}
+
 			// Stage the variation index and repeat factor: write the Empty
 			// channel .y/.z of every vertex (x = alpha untouched —
 			// read-modify-write per vertex, once per generated mesh).
@@ -1098,6 +1125,8 @@ NLMISC_COMMAND(dyn_transitionpools, "Dump the bank-resolved transition metadata 
 		nlinfo("DYNSHADER: no dyn landscape (not in a dyn world session)");
 		return true;
 	}
+	const NL3D::CTileBank& tileBank = dynLandscape->getLandscape()->getLandscape().TileBank;
+	CDynLandscape& dynLand = static_cast<CDynLandscape&>(dynLandscape->getLandscape()->getLandscape());
 	const CMaterialLibrary& lib = CMaterialLibrary::instance();
 	for (uint matId = 0; matId <= lib.getMaxMaterialId(); ++matId)
 	{
@@ -1125,10 +1154,15 @@ NLMISC_COMMAND(dyn_transitionpools, "Dump the bank-resolved transition metadata 
 							displacements += ", ";
 						displacements += def.m_displacementMapNames[d];
 					}
-					nlinfo("DYNTRANSITION: mat=%s(%u) biome=%u %s[%u] base='%s' tileset=%d/'%s' alpha=%s displace=%u [%s]",
+					uint16 maskTileId = def.pickVariation(0);
+					std::string maskPath;
+					if (maskTileId != 0xFFFFu)
+						maskPath = dynLand.resolveTransitionMaskPath(def, tileBank, maskTileId);
+					nlinfo("DYNTRANSITION: mat=%s(%u) biome=%u %s[%u] base='%s' tileset=%d/'%s' alpha=%s maskId=%u mask='%s' displace=%u [%s]",
 						matDef->getName(), matId, biomeId, passName, t, def.m_baseName.c_str(),
 						def.m_tileSetIndex, def.m_tileSetName.c_str(),
 						def.m_alphaSetName.empty() ? "?" : def.m_alphaSetName.c_str(),
+						def.m_alphaMaskId, maskPath.empty() ? "<missing>" : maskPath.c_str(),
 						(uint)def.m_displacementMapIndices.size(), displacements.c_str());
 				}
 			}
@@ -2226,6 +2260,7 @@ void		CDynLandscapeUser::postfixTileFilename (const char *postfix)
 {
 	NL3D_HAUTO_LANDSCAPE_UPDATE_LIGHTING_ALL;
 	_Landscape->getLandscape().TileBank.postfixTileFilename(postfix);
+	static_cast<CDynLandscape&>(_Landscape->getLandscape()).setTransitionSeasonPostfix(postfix);
 }
 // ****************************************************************************
 void		CDynLandscapeUser::postfixTileVegetableDesc (const char *postfix)

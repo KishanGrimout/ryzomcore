@@ -63,6 +63,7 @@ void CRegionSubMesh::reserve(uint verticesCount, uint indicesCount, Voxel::Biome
 	// Overwritten by bindRegionMeshTexture once textures are bound.
 	m_variationIndex = -1.f;
 	m_repeatFactor = 1.f;
+	m_alphaMaskPath.clear();
 }
 
 void CRegionSubMesh::addTriangle(uint* sourceIndices, const TDecodedVertex** vertices)

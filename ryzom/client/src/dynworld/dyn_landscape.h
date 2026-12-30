@@ -23,6 +23,7 @@
 #include "nel/3d/vegetable_def.h"
 
 #include "game_share/dynworld/map_sector.h"
+#include "game_share/dynworld/material_definition.h"
 #include "game_share/dynworld/environment_definition.h"
 
 #include <map>
@@ -247,6 +248,10 @@ public:
 	/// otherwise (loadTileVegetableDesc yields an empty desc on a missing
 	/// file, which would silently unplant the tileset).
 	void setVegetSeasonPostfix(const char* postfix) { m_vegetSeasonPostfix = postfix; }
+	void setTransitionSeasonPostfix(const char* postfix) { m_transitionSeasonPostfix = postfix ? postfix : ""; }
+	const std::string& getTransitionSeasonPostfix() const { return m_transitionSeasonPostfix; }
+	std::string resolveTransitionMaskPath(const CMaterialTextureDef& textDef,
+		const NL3D::CTileBank& tileBank, uint16 tileId) const;
 
 	/// Resolve the tile vegetable desc for a (biome, material, surface
 	/// category) group: the biome's ecosystem bank (environment cfg VegetBank
@@ -331,6 +336,7 @@ private:
 	/// Season postfix ("", "_Sp"/"_Su"/"_Au"/"_Wi") recorded by
 	/// setVegetSeasonPostfix, applied to the vegetable banks at load time.
 	std::string m_vegetSeasonPostfix;
+	std::string m_transitionSeasonPostfix;
 
 	/// Cache of composed 2x2 128px variation atlases, keyed by ordered source
 	/// filenames (season-postfixed). Owns the strong refs while cached;

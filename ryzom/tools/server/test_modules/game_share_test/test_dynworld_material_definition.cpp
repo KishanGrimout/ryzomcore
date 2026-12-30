@@ -438,3 +438,17 @@ TEST(DynworldMaterialDefinition, BindExtractsTilesetAlphaSetAndDisplacements)
 	EXPECT_NE(std::find(def.m_displacementMapNames.begin(), def.m_displacementMapNames.end(),
 		"displace/j-falaisejungle-noise01.png"), def.m_displacementMapNames.end());
 }
+
+TEST(DynworldMaterialDefinition, TransitionMaskRelativeNameIsSeasonAware)
+{
+	CMaterialTextureDef def("j-falaisejungle");
+	def.m_alphaSetName = "C";
+	def.m_alphaMaskId = 13;
+
+	EXPECT_EQ(def.transitionMaskRelativeName("jungle", ""),
+		"jungle/transitions/alphanoisec/alpha_noisec_13.png");
+	EXPECT_EQ(def.transitionMaskRelativeName("jungle", "_Su"),
+		"jungle_su/transitions/alphanoisec/alpha_noisec_13_su.png");
+	EXPECT_EQ(def.transitionMaskRelativeName("jungle_su", "_Au"),
+		"jungle_au/transitions/alphanoisec/alpha_noisec_13_au.png");
+}

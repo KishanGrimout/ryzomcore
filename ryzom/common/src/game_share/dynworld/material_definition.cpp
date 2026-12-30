@@ -19,6 +19,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
+#include <cstdio>
 #include <set>
 
 using namespace NLMISC;
@@ -199,6 +201,53 @@ uint CMaterialTextureDef::tilePixelSize(const CTileBank& tileBank, uint16 tileIn
 		|| tileFilename.find("-256-") != std::string::npos)
 		return 256u;
 	return 128u;
+}
+
+std::string CMaterialTextureDef::transitionMaskRelativeName(const std::string& ecoName, const std::string& seasonPostfix) const
+{
+	if (ecoName.empty() || m_alphaSetName.empty())
+		return std::string();
+
+	std::string eco = ecoName;
+	for (const char* suffix : {"_sp", "_su", "_au", "_wi"})
+	{
+		const size_t length = eco.size();
+		const size_t suffixLength = strlen(suffix);
+		if (length >= suffixLength && eco.compare(length - suffixLength, suffixLength, suffix) == 0)
+		{
+			eco.resize(length - suffixLength);
+			break;
+		}
+	}
+
+	std::string season;
+	if (!seasonPostfix.empty())
+	{
+		season = seasonPostfix;
+		for (char& c : season)
+			c = (char)std::tolower((unsigned char)c);
+		if (!season.empty() && season[0] == '_')
+			season.erase(0, 1);
+	}
+
+	char id[3];
+	snprintf(id, sizeof(id), "%02u", (uint)m_alphaMaskId);
+	const char setLetter = (char)std::tolower((unsigned char)m_alphaSetName[0]);
+	std::string folder = "transitions/alphanoise" + std::string(1, setLetter);
+	std::string file;
+	if (setLetter == 'a')
+		file = std::string("alpha_noise_") + id;
+	else
+		file = std::string("alpha_noise") + setLetter + std::string("_") + id;
+
+	std::string seasonalEco = eco;
+	if (!season.empty())
+		seasonalEco += "_" + season;
+	std::string path = seasonalEco + "/" + folder + "/" + file;
+	if (!season.empty())
+		path += "_" + season;
+	path += ".png";
+	return path;
 }
 
 uint CMaterialTextureDef::variationCount() const
