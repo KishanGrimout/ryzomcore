@@ -1089,6 +1089,54 @@ NLMISC_COMMAND(dyn_variationpools, "Dump the bound texture-variation pools per (
 	return true;
 }
 
+NLMISC_COMMAND(dyn_transitionpools, "Dump the bank-resolved transition metadata per (material, biome) family", "")
+{
+	extern ULandscape *Landscape;
+	CDynLandscapeUser* dynLandscape = dynamic_cast<CDynLandscapeUser*>(Landscape);
+	if (dynLandscape == nullptr)
+	{
+		nlinfo("DYNSHADER: no dyn landscape (not in a dyn world session)");
+		return true;
+	}
+	const CMaterialLibrary& lib = CMaterialLibrary::instance();
+	for (uint matId = 0; matId <= lib.getMaxMaterialId(); ++matId)
+	{
+		const CMaterialDefinition* matDef = lib.getMaterialDef(matId);
+		if (matDef == nullptr)
+			continue;
+		for (uint biomeId = 0; biomeId <= lib.getMaxEnvironmentId(); ++biomeId)
+		{
+			const CMaterialTextureSet* textSet = matDef->getTextureSet(biomeId);
+			if (textSet == nullptr)
+				continue;
+			for (uint pass = 0; pass < 2; ++pass)
+			{
+				const std::vector<CMaterialTextureDef>& defs = (pass == 0) ? textSet->m_textures : textSet->m_texturesSides;
+				const char* passName = (pass == 0) ? "top" : "side";
+				for (uint t = 0; t < defs.size(); ++t)
+				{
+					const CMaterialTextureDef& def = defs[t];
+					if (def.m_variations.empty())
+						continue;
+					std::string displacements;
+					for (uint d = 0; d < def.m_displacementMapNames.size(); ++d)
+					{
+						if (!displacements.empty())
+							displacements += ", ";
+						displacements += def.m_displacementMapNames[d];
+					}
+					nlinfo("DYNTRANSITION: mat=%s(%u) biome=%u %s[%u] base='%s' tileset=%d/'%s' alpha=%s displace=%u [%s]",
+						matDef->getName(), matId, biomeId, passName, t, def.m_baseName.c_str(),
+						def.m_tileSetIndex, def.m_tileSetName.c_str(),
+						def.m_alphaSetName.empty() ? "?" : def.m_alphaSetName.c_str(),
+						(uint)def.m_displacementMapIndices.size(), displacements.c_str());
+				}
+			}
+		}
+	}
+	return true;
+}
+
 // Diagnostic A/B switch for the 128px diffuse work: OFF restores the legacy
 // 256px-only pools (when available) and disables the patch atlas; ON uses one
 // 128px atlas candidate alongside the 256px candidates in mixed families.

@@ -402,3 +402,39 @@ TEST(DynworldMaterialDefinition, BindClassifies256ByNameTokenWithoutXRef)
 	EXPECT_EQ(def.pickVariation(0), def.m_variations[0]);
 	EXPECT_EQ(CMaterialTextureDef::tilePixelSize(bank, def.m_variations[0]), 256u);
 }
+
+TEST(DynworldMaterialDefinition, BindExtractsTilesetAlphaSetAndDisplacements)
+{
+	CTileBank bank;
+	const sint tileSetIndex = bank.addTileSet("falaisejungle");
+	CTileSet* tileSet = bank.getTileSet(tileSetIndex);
+	ASSERT_NE(tileSet, nullptr);
+
+	addTile256(bank, *tileSet, "j-falaisejungle-256-a-01.dds");
+	CTileBorder border;
+	tileSet->setTileTransition(CTileSet::first, "j-transition-test.dds", CTile::diffuse, bank, border);
+	tileSet->setTileTransitionAlpha(CTileSet::first,
+		"jungle/transitions/alphanoise_c/alpha_noise_07.png", bank, border, 2);
+
+	const uint displacementIndex = bank.getDisplacementMap("displace/j-falaisejungle-noise01.png");
+	tileSet->setDisplacement(CTileSet::FirstDisplace,
+		"displace/j-falaisejungle-noise01.png", bank);
+	bank.computeXRef();
+
+	CMaterialTextureSet set;
+	set.m_biomeId = 0;
+	set.m_textures.push_back(CMaterialTextureDef("j-falaisejungle"));
+	set.bindMaterials(bank);
+
+	const CMaterialTextureDef& def = set.m_textures[0];
+	ASSERT_EQ(def.m_variations.size(), 1u);
+	EXPECT_EQ(def.m_tileSetIndex, tileSetIndex);
+	EXPECT_EQ(def.m_tileSetName, "falaisejungle");
+	EXPECT_EQ(def.m_alphaSetName, "C");
+	ASSERT_FALSE(def.m_displacementMapIndices.empty());
+	EXPECT_NE(std::find(def.m_displacementMapIndices.begin(), def.m_displacementMapIndices.end(), displacementIndex),
+		def.m_displacementMapIndices.end());
+	ASSERT_FALSE(def.m_displacementMapNames.empty());
+	EXPECT_NE(std::find(def.m_displacementMapNames.begin(), def.m_displacementMapNames.end(),
+		"displace/j-falaisejungle-noise01.png"), def.m_displacementMapNames.end());
+}

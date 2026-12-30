@@ -30,10 +30,19 @@ class CMaterialTextureDef
 {
 public:
 	CMaterialTextureDef(const std::string& baseName)
-		: m_baseName(baseName) {}
+		: m_baseName(baseName), m_tileSetIndex(-1) {}
 	std::string m_baseName;
 	std::vector<uint16> m_variations; // TileBank tile indices (all resolutions)
 	std::vector<uint16> m_variations256; // Subset of m_variations using 256x256 tiles
+
+	/// Bank-owned transition metadata resolved by CMaterialTextureSet::bindSet.
+	/// m_alphaSetName is "A", "B", "C", or "D"; it is empty when no bank
+	/// transition alpha could be identified.
+	sint m_tileSetIndex;
+	std::string m_tileSetName;
+	std::string m_alphaSetName;
+	std::vector<uint32> m_displacementMapIndices;
+	std::vector<std::string> m_displacementMapNames;
 
 	/// Raw deduplicated bank pool. In normal mode a mixed-resolution family
 	/// treats all its 128px variants as one composed-atlas candidate, alongside

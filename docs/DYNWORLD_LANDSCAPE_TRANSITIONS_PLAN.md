@@ -7,6 +7,12 @@
 > criteria. **Sequencing: implement after `docs/DYNWORLD_LANDSCAPE_DIFFUSE_PLAN.md`**
 > (resolution-aware diffuse repeat) — this plan is resolution-neutral under D2/D3,
 > but shares the per-submesh repeat scale with the diffuse (see diffuse plan Q3).
+>
+> **Implementation status (2026-12-30): P0 implemented on
+> `feature/dyn-landscape-transitions`: bank binding records tile-set, alpha-set,
+> and deduplicated displacement-map metadata; `dyn_transitionpools` dumps it.
+> P0 is green in `ryzom_dynworld_material_definition_test`. P1–P4 are not started.
+>
 > Depends on: `docs/DynLandscapeTextureVariations.md` (current variation
 > system), `docs/DYNWORLD_TEXTURE_VARIATIONS_PLAN.md` (closed, decision history),
 > `docs/DynClientRuntime.md`, `docs/TestEnvironmentNotes.md`, `docs/UnitTesting.md`.
