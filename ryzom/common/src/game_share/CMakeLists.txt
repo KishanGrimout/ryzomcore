@@ -134,6 +134,7 @@ TARGET_LINK_LIBRARIES(ryzom_gameshare
 		PUBLIC
 		NeL::misc
 		NeL::net
+		NeL::3d
 		NeL::ligo
 		NeL::georges
 		Ryzom::sevenzip
