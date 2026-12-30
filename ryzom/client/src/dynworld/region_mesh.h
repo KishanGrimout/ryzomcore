@@ -62,6 +62,10 @@ public:
 	// in the Empty channel .z and multiplied into the VP texture coords.
 	float m_repeatFactor;
 
+	// P1/P2: 1 when the submesh has a bound alpha mask, 0 otherwise.
+	// Staged in the Empty/Tangent .w component and forwarded by texCoord1.w.
+	float m_alphaMaskEnabled;
+
 	NLMISC::CSmartPtr<NL3D::ITexture> DiffuseTop;
 	NLMISC::CSmartPtr<NL3D::ITexture> DiffuseSide;
 	NLMISC::CSmartPtr<NL3D::ITexture> AlphaMask;

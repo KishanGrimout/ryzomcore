@@ -77,5 +77,8 @@ void main()
 	// stage, exactly as in the assembly.
 	float weightSum = w.x + w.y + w.z;
 	w /= vec3(weightSum);
-	texCoord1 = vec4(w, 0.0); // asm o[TEX1].w is garbage; never read
+	// w carries P2's per-submesh alpha-mask enable flag. The FP ignores it
+	// for every debug mode and uses it only to preserve the legacy blend when
+	// no bank mask is bound. No integer or periodic-slot math is used.
+	texCoord1 = vec4(w, empty.w);
 }

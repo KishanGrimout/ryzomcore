@@ -2102,6 +2102,7 @@ void CDynLandscape::endRegionDraw()
 	// reset texture
 	m_Mat.setTexture(0, NULL);
 	m_Mat.setTexture(1, NULL);
+	m_Mat.setTexture(2, NULL);
 
 	// deactivate program
 	_Driver->activeVertexProgram(NULL);
@@ -2236,6 +2237,7 @@ void CDynLandscape::renderRegion(const CRegionMesh* mesh, const CMatrix& matrix)
 			// Setup Diffuse texture of the tile.
 			m_Mat.setTexture(0, diffuse0);
 			m_Mat.setTexture(1, diffuse1);
+			m_Mat.setTexture(2, submesh->AlphaMask != nullptr ? submesh->AlphaMask : diffuse0);
 
 			_Driver->activeVertexBuffer(submesh->m_vb);
 			_Driver->activeIndexBuffer(submesh->m_ib);

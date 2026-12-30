@@ -243,6 +243,20 @@ void main()
 	// the asm's MOV R1.a / MUL R1.a at the end. Mode 6 pins alpha to 1 to
 	// test whether the alpha chain itself is the production blackout.
 	float alpha = texCoord2.w * landscapeParams.z;
+	if (texCoord1.w > 0.5)
+	{
+		// World-aligned triplanar mask fetch, using the same repeat-scaled
+		// object-position basis and triplanar weights as the diffuse. The
+		// mask's luminance perturbs the existing linear alpha ramp into an
+		// organic, bank-authored boundary without changing mesh or geometry.
+		float mask = texture(sampler2, vec2(tp.z, tp.y)).r * texCoord1.x;
+		mask += texture(sampler2, vec2(tp.z, tp.x)).r * texCoord1.y;
+		vec4 zMask = (texCoord2.z > 0.0)
+			? texture(sampler2, vec2(tp.y, tp.x))
+			: texture(sampler2, vec2(tp.y, tp.x));
+		mask += zMask.r * texCoord1.z;
+		alpha = clamp(alpha + (mask - 0.5) * 0.5, 0.0, 1.0);
+	}
 	if (dbg == 6)
 		alpha = 1.0;
 

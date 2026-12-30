@@ -594,9 +594,10 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 			submesh->m_repeatFactor = repeatFactor;
 
 			// P1: resolve one bank-authored alpha mask per submesh family. The
-			// mask is kept as a texture resource now; P2 will sample it in the
+			// mask is kept as a texture resource now; P2 samples it in the
 			// production fragment pass. Missing/unknown masks leave it NULL.
 			submesh->AlphaMask = nullptr;
+			submesh->m_alphaMaskEnabled = 0.f;
 			submesh->m_alphaMaskPath.clear();
 			const CMaterialTextureDef* maskDef = nullptr;
 			uint16 maskTileId = 0xFFFFu;
@@ -617,6 +618,8 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 				{
 					submesh->m_alphaMaskPath = maskPath;
 					submesh->AlphaMask = _Landscape->getLandscape().findTileTexture(maskPath, true);
+					if (submesh->AlphaMask != nullptr)
+						submesh->m_alphaMaskEnabled = 1.f;
 				}
 			}
 
@@ -631,6 +634,7 @@ void CDynLandscapeUser::bindRegionMeshTexture(CRegionMesh* mesh, TGenericSectorI
 				float* values = (float*)vba.getValueEx(NL3D::CVertexBuffer::Empty, i);
 				values[1] = submesh->m_variationIndex;
 				values[2] = submesh->m_repeatFactor;
+				values[3] = submesh->m_alphaMaskEnabled;
 			}
 		}
 	}
