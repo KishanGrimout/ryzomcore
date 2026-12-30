@@ -54,8 +54,9 @@ reference).
 ### 1.1 Resolution-aware world-space repeat
 
 - **Density target**: optional environment cfg var `TextureDensity = <px/m>;`
-  (default 256, parsed by `CEnvironmentDefinition`; all shipped environment
-  cfgs declare 256). The world repeat of a bound tile is
+  (default 256, parsed by `CEnvironmentDefinition`; Forest, Jungle, Desert and
+  Lakes currently set 128 px/m, while Roots sets 256 px/m). The world repeat
+  of a bound tile is
   `boundTilePixels / TextureDensity` metres; pixel density is equal for every
   resolution. At the default 256: 256px repeat = 1 m (former look unchanged,
   factor 1.0), 128px patch atlas repeat = 1 m (factor 1.0).
